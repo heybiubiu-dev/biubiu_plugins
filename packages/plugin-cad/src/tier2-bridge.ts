@@ -32,6 +32,14 @@ export function registerTier2BrepAdapter(adapter: Tier2BrepAdapter | null): void
   registeredTier2Adapter = adapter;
 }
 
+function verifiedIdentity(adapter: Tier2BrepAdapter): boolean {
+  const expected = adapter.expectedSha256;
+  return adapter.license === "LGPL-2.1-only WITH OCCT-exception-1.0"
+    && typeof expected === "string" && /^[a-f0-9]{64}$/i.test(expected)
+    && typeof adapter.actualSha256 === "string"
+    && expected.toLowerCase() === adapter.actualSha256.toLowerCase();
+}
+
 export function getTier2Status(locale?: string): Tier2AvailabilityStatus {
   if (!registeredTier2Adapter) {
     return {
@@ -41,11 +49,7 @@ export function getTier2Status(locale?: string): Tier2AvailabilityStatus {
       reason: tCad("tier2.absent", { feature: "OCCT B-Rep / STEP" }, locale),
     };
   }
-  if (
-    registeredTier2Adapter.expectedSha256 &&
-    registeredTier2Adapter.actualSha256 &&
-    registeredTier2Adapter.expectedSha256.toLowerCase() !== registeredTier2Adapter.actualSha256.toLowerCase()
-  ) {
+  if (!verifiedIdentity(registeredTier2Adapter)) {
     return {
       available: false,
       license: "LGPL-2.1-only WITH OCCT-exception-1.0",
@@ -79,10 +83,7 @@ export function getTier2AdapterIfVerified(feature: string, locale?: string): {
 } {
   const status = getTier2Status(locale);
   if (!status.available || !registeredTier2Adapter) {
-    const isChecksum =
-      registeredTier2Adapter?.expectedSha256 &&
-      registeredTier2Adapter?.actualSha256 &&
-      registeredTier2Adapter.expectedSha256.toLowerCase() !== registeredTier2Adapter.actualSha256.toLowerCase();
+    const isChecksum = registeredTier2Adapter && !verifiedIdentity(registeredTier2Adapter);
     return {
       ok: false,
       diagnostic: {

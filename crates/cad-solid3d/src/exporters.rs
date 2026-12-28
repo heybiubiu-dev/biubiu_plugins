@@ -8,7 +8,18 @@ use mitcad_3mf::{Mesh as M3fMesh, Model as M3fModel, Part as M3fPart, Placement}
 
 use crate::mesh::{SolidMesh, cross3, norm3, sub3};
 
-pub fn export_stl_binary(mesh: &SolidMesh) -> Vec<u8> {
+fn validate_stl(mesh: &SolidMesh) -> Result<(), String> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return Err("mesh must contain at least one triangle".into());
+    }
+    if mesh.indices.iter().flatten().any(|&i| i as usize >= mesh.positions.len()) {
+        return Err("mesh index out of range".into());
+    }
+    Ok(())
+}
+
+pub fn export_stl_binary(mesh: &SolidMesh) -> Result<Vec<u8>, String> {
+    validate_stl(mesh)?;
     let mut out = Vec::with_capacity(84 + mesh.indices.len() * 50);
     let mut header = [0u8; 80];
     let tag = b"biubiu-cad-plugin MIT solid3d binary STL (mm)";
@@ -28,10 +39,11 @@ pub fn export_stl_binary(mesh: &SolidMesh) -> Vec<u8> {
         }
         out.extend_from_slice(&0u16.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
-pub fn export_stl_ascii(mesh: &SolidMesh, name: &str) -> String {
+pub fn export_stl_ascii(mesh: &SolidMesh, name: &str) -> Result<String, String> {
+    validate_stl(mesh)?;
     let safe_name = name.replace(['\r', '\n'], "_");
     let mut s = String::with_capacity(mesh.indices.len() * 200 + 64);
     let _ = writeln!(s, "solid {safe_name}");
@@ -47,29 +59,35 @@ pub fn export_stl_ascii(mesh: &SolidMesh, name: &str) -> String {
         );
     }
     let _ = writeln!(s, "endsolid {safe_name}");
-    s
+    Ok(s)
 }
 
 pub fn export_3mf_bytes(mesh: &SolidMesh, name: &str) -> Result<Vec<u8>, String> {
-    if mesh.indices.is_empty() {
+    export_3mf_parts(std::slice::from_ref(mesh), name)
+}
+
+pub fn export_3mf_parts(meshes: &[SolidMesh], name: &str) -> Result<Vec<u8>, String> {
+    if meshes.is_empty() || meshes.iter().any(|m| m.indices.is_empty()) {
         return Err("cannot export empty mesh to 3MF".to_string());
     }
-    let m3f_mesh = M3fMesh {
-        vertices: mesh.positions.clone(),
-        triangles: mesh.indices.clone(),
-        triangle_colors: Vec::new(),
-        triangle_paint: Vec::new(),
-    };
-    let part = M3fPart {
-        name: name.to_string(),
-        color: Some([0.8, 1.0, 0.0]),
-        mesh: m3f_mesh,
-        placements: vec![Placement::IDENTITY],
-        metadata: Vec::new(),
-    };
+    let parts = meshes
+        .iter()
+        .map(|mesh| M3fPart {
+            name: name.to_string(),
+            color: Some([0.8, 1.0, 0.0]),
+            mesh: M3fMesh {
+                vertices: mesh.positions.clone(),
+                triangles: mesh.indices.clone(),
+                triangle_colors: Vec::new(),
+                triangle_paint: Vec::new(),
+            },
+            placements: vec![Placement::IDENTITY],
+            metadata: Vec::new(),
+        })
+        .collect();
     let model = M3fModel {
         name: name.to_string(),
-        parts: vec![part],
+        parts,
         application: "biubiu-cad-plugin".to_string(),
         metadata: Vec::new(),
         namespaces: Vec::new(),

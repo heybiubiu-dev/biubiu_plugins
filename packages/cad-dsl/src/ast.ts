@@ -15,7 +15,7 @@ export interface Point2DExpr {
 export interface PolylineVertex2D {
   readonly x: CadScalarExpr;
   readonly y: CadScalarExpr;
-  readonly bulge?: number;
+  readonly bulge?: CadScalarExpr;
 }
 
 export interface Point3D {
@@ -33,7 +33,7 @@ export interface BBox2D {
 
 export interface CadVariableDef {
   readonly value: number | boolean | string;
-  readonly unit?: CadLengthUnit | CadAngleUnit;
+  readonly unit?: CadLengthUnit | CadAngleUnit | "scalar" | "count" | "none";
   readonly min?: number;
   readonly max?: number;
   readonly description?: string;
@@ -45,8 +45,7 @@ export type CadLineType =
   | "dashed"
   | "hidden"
   | "center"
-  | "phantom"
-  | "dotted";
+  | "phantom";
 
 export const STANDARD_LINE_WEIGHTS_MM: readonly number[] = [
   0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0,
@@ -141,7 +140,7 @@ export type SketchEntity2D =
       readonly kind: "spline";
       readonly id: string;
       readonly controlPoints: readonly Point2DExpr[];
-      readonly degree?: number;
+      readonly degree?: CadScalarExpr;
       readonly closed?: boolean;
       readonly construction?: boolean;
       readonly layer?: string;
@@ -151,6 +150,7 @@ export type SketchEntity2D =
       readonly id: string;
       readonly position: Point2DExpr;
       readonly content: string;
+      readonly construction?: boolean;
       readonly heightMm: CadScalarExpr;
       readonly rotationDeg?: CadScalarExpr;
       readonly layer?: string;
@@ -177,6 +177,7 @@ export interface SketchConstraint {
   readonly kind: SketchConstraintKind;
   readonly refs: readonly string[];
   readonly value?: CadScalarExpr;
+  readonly valueDeg?: CadScalarExpr;
   readonly axisRef?: string;
 }
 
@@ -187,6 +188,7 @@ export type SketchDofStatus =
   | "unknown";
 
 export interface CadSketch {
+  readonly offsetMm?: CadScalarExpr;
   readonly id: string;
   readonly plane: SketchPlane;
   readonly entities: readonly SketchEntity2D[];
@@ -223,8 +225,8 @@ export interface CadHatch {
   readonly id: string;
   readonly pattern: string;
   readonly boundaryLoops: readonly (readonly Point2DExpr[])[];
-  readonly angleDeg?: number;
-  readonly scale?: number;
+  readonly angleDeg?: CadScalarExpr;
+  readonly scale?: CadScalarExpr;
   readonly layer?: string;
   readonly sketchId?: string;
 }
@@ -248,10 +250,12 @@ export interface CadDimensionTolerance {
 export interface CadDimension {
   readonly id: string;
   readonly kind: CadDimensionKind;
+  readonly axis?: "x" | "y";
+  readonly rotationDeg?: CadScalarExpr;
   readonly anchorPoints: readonly Point2DExpr[];
   readonly textPos: Point2DExpr;
   readonly value?: CadScalarExpr;
-  readonly textHeightMm?: number;
+  readonly textHeightMm?: CadScalarExpr;
   readonly textOverride?: string;
   readonly leaderPoints?: readonly Point2DExpr[];
   readonly tolerance?: CadDimensionTolerance;
@@ -282,12 +286,12 @@ export interface CadGdtFrame {
   readonly characteristic: GdtCharacteristic;
   readonly toleranceValueMm: CadScalarExpr;
   readonly diameterZone?: boolean;
-  readonly materialCondition?: "M" | "L" | "S" | "none";
+  readonly materialCondition?: "MMC" | "LMC" | "RFS";
   readonly datums: readonly string[];
   readonly position: Point2DExpr;
   readonly targetRef?: string;
   readonly leaderPoints?: readonly Point2DExpr[];
-  readonly heightMm?: number;
+  readonly heightMm?: CadScalarExpr;
   readonly layer?: string;
   readonly sheetId?: string;
 }
@@ -312,24 +316,14 @@ export interface CadTitleBlock {
   readonly customFields?: Readonly<Record<string, string>>;
 }
 
-export type SolidFeatureKind =
-  | "extrude"
-  | "revolve"
-  | "sweep"
-  | "loft"
-  | "boolean"
-  | "pattern_linear"
-  | "pattern_circular"
-  | "mirror"
-  | "section_cut"
-  | "fillet"
-  | "chamfer"
-  | "shell"
-  | "draft"
-  | "import_step"
-  | "export_step"
-  | "import_iges"
-  | "export_iges";
+export const SOLID_FEATURE_KINDS = [
+  "extrude", "revolve", "sweep", "loft", "boolean", "pattern_linear", "pattern_circular",
+  "mirror", "section_cut", "fillet", "chamfer", "shell", "draft",
+  "import_step", "export_step", "import_iges", "export_iges",
+  "box", "cone", "cylinder", "sphere", "translate", "rotate", "union", "subtract",
+  "intersect", "linearPattern", "linear_pattern", "circularPattern", "circular_pattern", "mesh",
+] as const;
+export type SolidFeatureKind = typeof SOLID_FEATURE_KINDS[number];
 
 export type BooleanOpKind = "union" | "subtract" | "intersect";
 
@@ -345,6 +339,14 @@ export interface SolidFeatureNode {
   readonly targetFeatureId?: string;
   readonly toolFeatureIds?: readonly string[];
   readonly booleanOp?: BooleanOpKind;
+  /** Primitive placement in document length units (box, cylinder, cone, sphere). */
+  readonly center?: readonly [CadScalarExpr, CadScalarExpr, CadScalarExpr];
+  /** Dimensionless tessellation count (cylinder, cone, sphere, revolve). */
+  readonly segments?: CadScalarExpr;
+  readonly width?: CadScalarExpr;
+  readonly height?: CadScalarExpr;
+  readonly rBottom?: CadScalarExpr;
+  readonly rTop?: CadScalarExpr;
   readonly depth?: CadScalarExpr;
   readonly angleDeg?: CadScalarExpr;
   readonly thickness?: CadScalarExpr;
@@ -353,6 +355,9 @@ export interface SolidFeatureNode {
   readonly distance?: CadScalarExpr;
   readonly count?: CadScalarExpr;
   readonly spacing?: CadScalarExpr;
+  readonly step?: readonly CadScalarExpr[];
+  readonly dir?: readonly CadScalarExpr[];
+  readonly axis?: readonly CadScalarExpr[];
   readonly edgeSelector?: string;
   readonly faceSelector?: string;
   readonly plane?: SketchPlane;
@@ -384,26 +389,19 @@ export const PAPER_SIZES_MM: Readonly<Record<IsoPaperSize, { readonly width: num
   A4: { width: 297, height: 210 },
 };
 
-export type DrawingViewKind =
-  | "front"
-  | "top"
-  | "bottom"
-  | "left"
-  | "right"
-  | "back"
-  | "iso"
-  | "section"
-  | "detail";
+export const DRAWING_VIEW_KINDS = ["front", "top", "bottom", "left", "right", "back", "iso", "section"] as const;
+export type DrawingViewKind = typeof DRAWING_VIEW_KINDS[number];
 
 export interface DrawingView {
   readonly id: string;
   readonly kind: DrawingViewKind;
   readonly sourceFeatureId?: string;
-  readonly scale: number | string;
-  readonly originMm: Point2D;
-  readonly bboxMm: BBox2D;
+  readonly scale?: number | string;
+  readonly originMm?: Point2D;
+  readonly bboxMm?: BBox2D;
   readonly showHiddenLines?: boolean;
   readonly showCenterLines?: boolean;
+  readonly showCenterlines?: boolean;
   readonly sectionLabel?: string;
   readonly label?: string;
 }
@@ -424,6 +422,9 @@ export interface CadDrawingSheet {
   readonly projection?: ProjectionAngle;
   readonly scale?: number | string;
   readonly marginsMm?: SheetMarginsMm;
+  readonly showHiddenLines?: boolean;
+  readonly showCenterlines?: boolean;
+  readonly showCenterLines?: boolean;
   readonly views: readonly DrawingView[];
   readonly titleBlock?: CadTitleBlock;
 }

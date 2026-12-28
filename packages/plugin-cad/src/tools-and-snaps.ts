@@ -94,8 +94,9 @@ export const cadOsnapProvider: SnapProvider = {
       }
     }
 
+    guides.sort((a, b) => Math.hypot(a.x - pointerWorld.x, a.y - pointerWorld.y) - Math.hypot(b.x - pointerWorld.x, b.y - pointerWorld.y));
     if (modifiers.shift) {
-      guides.push({
+      guides.unshift({
         kind: "orthogonal",
         x: pointerWorld.x,
         y: pointerWorld.y,
@@ -113,17 +114,20 @@ function snapOrtho(startX: number, startY: number, x: number, y: number, shift: 
 
 function createTwoPointTool(id: string, shortcut: string, kind: string): CanvasToolContribution {
   let start: { x: number; y: number } | null = null;
+  let ortho = false;
   return {
     id,
     get label() { return tCad(`tool.${id}`); },
     shortcut,
     cursor: "crosshair",
     onPointerDown(ev): ToolStepResult {
+      ortho = ev.shiftKey;
       start = { x: ev.snapped.x, y: ev.snapped.y };
       return { overlayPrimitives: [{ kind: "anchor", x: start.x, y: start.y }], done: false };
     },
     onPointerMove(ev): ToolStepResult {
       if (!start) return { done: false };
+      ortho = ev.shiftKey;
       const pt = snapOrtho(start.x, start.y, ev.snapped.x, ev.snapped.y, ev.shiftKey);
       return {
         overlayPrimitives: [{ kind: "rubber-line", x1: start.x, y1: start.y, x2: pt.x, y2: pt.y, entityKind: kind }],
@@ -134,12 +138,29 @@ function createTwoPointTool(id: string, shortcut: string, kind: string): CanvasT
       if (!start) return { done: true };
       const origin = start;
       start = null;
-      const end = ev.snapped;
-      if (Math.hypot(end.x - origin.x, end.y - origin.y) < 0.5) return { done: true };
-      const minX = Math.min(origin.x, end.x);
-      const minY = Math.min(origin.y, end.y);
-      const w = Math.max(1, Math.abs(end.x - origin.x));
-      const h = Math.max(1, Math.abs(end.y - origin.y));
+      // PointerUp has no modifiers in the SDK; retain the latest preview constraint.
+      const end = snapOrtho(origin.x, origin.y, ev.snapped.x, ev.snapped.y, ortho);
+      const length = Math.hypot(end.x - origin.x, end.y - origin.y);
+      if (length < 0.5) return { done: true };
+      const round = kind === "circle" || kind === "arc";
+      const radius = kind === "circle" ? length : length / 2;
+      const center = kind === "circle" ? origin : { x: (origin.x + end.x) / 2, y: (origin.y + end.y) / 2 };
+      const minX = round ? center.x - radius : Math.min(origin.x, end.x);
+      const minY = round ? center.y - radius : Math.min(origin.y, end.y);
+      const w = round ? 2 * radius : Math.max(1, Math.abs(end.x - origin.x));
+      const h = round ? 2 * radius : Math.max(1, Math.abs(end.y - origin.y));
+      // Pointer positions are world coordinates. Keep geometry and solver points local;
+      // the node carries the translation once for rendering and drawing export.
+      const a = { x: origin.x - minX, y: origin.y - minY };
+      const b = { x: end.x - minX, y: end.y - minY };
+      const startAngleDeg = Math.atan2(origin.y - center.y, origin.x - center.x) * 180 / Math.PI;
+      const entity = round
+        ? { id: "e1", kind, cx: radius, cy: radius, r: radius,
+            ...(kind === "arc" && { startAngleDeg, endAngleDeg: startAngleDeg + 180 }) }
+        : kind === "polyline"
+          ? { id: "e1", kind, points: [a, b], closed: false }
+          : { id: "e1", kind: kind === "dimension" ? kind : "line",
+              x1: a.x, y1: a.y, x2: b.x, y2: b.y };
       return {
         commitOps: [
           {
@@ -150,24 +171,13 @@ function createTwoPointTool(id: string, shortcut: string, kind: string): CanvasT
             y: minY,
             width: w,
             height: h,
-            props:
-              kind === "circle"
-                ? {
-                    name: "Circle",
-                    units: "mm",
-                    entities: [{ id: "c1", kind: "circle", cx: w * 0.5, cy: h * 0.5, r: Math.hypot(end.x - origin.x, end.y - origin.y) }],
-                  }
-                : kind === "arc"
-                  ? {
-                      name: "Arc",
-                      units: "mm",
-                      entities: [{ id: "a1", kind: "arc", cx: w * 0.5, cy: h * 0.5, r: Math.hypot(end.x - origin.x, end.y - origin.y) * 0.5, startAngleDeg: 0, endAngleDeg: 180 }],
-                    }
-                  : {
-                      name: kind,
-                      units: "mm",
-                      entities: [{ id: "e1", kind: "line", x1: origin.x - minX, y1: origin.y - minY, x2: end.x - minX, y2: end.y - minY }],
-                    },
+            props: {
+              name: tCad("tool." + id), units: "mm", entities: [entity],
+              ...(kind === "constraint" && {
+                points: [{ id: "a", ...a }, { id: "b", ...b }],
+                constraints: [{ id: "length", kind: "distance", a: "a", b: "b", value: length }],
+              }),
+            },
           },
         ],
         done: true,

@@ -49,6 +49,8 @@ All Tier-1 Rust, TypeScript, and font dependencies comply strictly with MIT-Perm
 | Package | Scope | License | Notes |
 |---|---|---|---|
 | `typescript` (`5.9.3`) | Root `devDependencies` | `Apache-2.0` | Build-time compiler only; not bundled in runtime `.biupkg` |
+| `ajv` (`8.21.0`) | `packages/plugin-cad` `devDependencies` | `MIT` | Test-only JSON-Schema validator (transitive deps: `fast-deep-equal@3.1.5` `MIT`, `fast-uri@3.1.9` `BSD-3-Clause`, `json-schema-traverse@1.0.0` `MIT`, `require-from-string@2.0.2` `MIT`); excluded from runtime `.biupkg` |
+| `yaml` (`2.9.1`) | `packages/plugin-cad` `devDependencies` | `ISC` | Test-only manifest YAML parser; excluded from runtime `.biupkg` |
 | `@heybiubiu/cad-dsl` | Workspace (`packages/cad-dsl`) | `MIT` | Zero runtime dependencies, zero Node builtins |
 
 ---
@@ -133,7 +135,7 @@ The optional Tier-2 exact B-Rep / STEP / IGES companion module in `packages/cad-
 
 | Package | Version | Unmodified npm SPDX | Artifact | Size (bytes) | SHA-256 |
 |---|---|---|---|---|---|
-| `replicad` | `1.2.2` | `MIT` | JS/TS wrapper (deps: `flatbush@4.10.0` `ISC`, `opentype.js@2.0.2` `MIT`) | — | — |
+| `replicad` | `1.2.2` | `MIT` | JS/TS wrapper (deps: `flatbush@4.10.0` `ISC`, `opentype.js@2.0.0` `MIT`) | — | — |
 | `replicad-opencascadejs` | `1.2.1` | `LGPL-2.1-only` | `dist/replicad_single.wasm` | `22942327` | `a9335919fa64bfeaee3e241d3139ad134022682429c6688e20d8ca12093d33d9` |
 | `replicad-opencascadejs` (optional multi-thread ref) | `1.2.1` | `LGPL-2.1-only` | `dist/replicad_multi.wasm` | `22475349` | `0ef8a780af86de92c4b74a39f27ae6ed9c5c47a7e7003d48331dc3fc196cb70e` |
 | `occt-import-js` | `0.0.23` | `LGPL-2.1` | `dist/occt-import-js.wasm` | `7604031` | `33391fc9d94ea5c869a6718488bf0a9a464222bac9bdc764dfe1690cef281952` |

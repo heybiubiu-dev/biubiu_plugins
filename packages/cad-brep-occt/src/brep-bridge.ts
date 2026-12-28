@@ -257,6 +257,21 @@ function safeSolidShape(shape: unknown, label: string): ReplicadShape3D {
 }
 
 function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadShape3D {
+  const operands: ReplicadShape3D[] = [];
+  const child = (input: BrepSolidOp) => {
+    const shape = evaluateSolidOp(replicad, input);
+    operands.push(shape);
+    return shape;
+  };
+  try {
+    return evaluateNode(replicad, op, child);
+  } finally {
+    // Replicad transformations consume their receiver; wrapper.delete() is idempotent.
+    for (const shape of operands) shape.delete();
+  }
+}
+
+function evaluateNode(replicad: ReplicadModule, op: BrepSolidOp, child: (op: BrepSolidOp) => ReplicadShape3D): ReplicadShape3D {
   switch (op.kind) {
     case "box": {
       assertPositiveFinite(op.widthMm, "box.widthMm");
@@ -309,8 +324,8 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
       return safeSolidShape(revolved, "revolve");
     }
     case "union": {
-      const left = evaluateSolidOp(replicad, op.left);
-      const right = evaluateSolidOp(replicad, op.right);
+      const left = child(op.left);
+      const right = child(op.right);
       try {
         return safeSolidShape(left.fuse(right), "union");
       } catch (err) {
@@ -321,8 +336,8 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
       }
     }
     case "subtract": {
-      const left = evaluateSolidOp(replicad, op.left);
-      const right = evaluateSolidOp(replicad, op.right);
+      const left = child(op.left);
+      const right = child(op.right);
       try {
         return safeSolidShape(left.cut(right), "subtract");
       } catch (err) {
@@ -333,8 +348,8 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
       }
     }
     case "intersect": {
-      const left = evaluateSolidOp(replicad, op.left);
-      const right = evaluateSolidOp(replicad, op.right);
+      const left = child(op.left);
+      const right = child(op.right);
       try {
         return safeSolidShape(left.intersect(right), "intersect");
       } catch (err) {
@@ -345,21 +360,23 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
       }
     }
     case "translate": {
-      const shape = evaluateSolidOp(replicad, op.shape);
+      const shape = child(op.shape);
       return shape.translate(op.offsetMm[0], op.offsetMm[1], op.offsetMm[2]);
     }
     case "rotate": {
-      const shape = evaluateSolidOp(replicad, op.shape);
+      const shape = child(op.shape);
       return shape.rotate(op.angleDeg, op.axisOriginMm ?? [0, 0, 0], op.axisDirection ?? [0, 0, 1]);
     }
     case "mirror": {
-      const shape = evaluateSolidOp(replicad, op.shape);
-      const mirrored = shape.mirror(op.plane, [0, 0, op.offsetMm ?? 0]);
+      const shape = child(op.shape);
+      const offset = op.offsetMm ?? 0;
+      const origin: Vec3 = op.plane === "YZ" ? [offset, 0, 0] : op.plane === "XZ" ? [0, offset, 0] : [0, 0, offset];
+      const mirrored = shape.mirror(op.plane, origin);
       return safeSolidShape(mirrored, "mirror");
     }
     case "fillet": {
       assertPositiveFinite(op.radiusMm, "fillet.radiusMm");
-      const shape = evaluateSolidOp(replicad, op.shape);
+      const shape = child(op.shape);
       const filter = resolveEdgeFilter(replicad, op.edges);
       try {
         return safeSolidShape(filter ? shape.fillet(op.radiusMm, filter) : shape.fillet(op.radiusMm), "fillet");
@@ -377,7 +394,7 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
     }
     case "chamfer": {
       assertPositiveFinite(op.distanceMm, "chamfer.distanceMm");
-      const shape = evaluateSolidOp(replicad, op.shape);
+      const shape = child(op.shape);
       const filter = resolveEdgeFilter(replicad, op.edges);
       try {
         return safeSolidShape(filter ? shape.chamfer(op.distanceMm, filter) : shape.chamfer(op.distanceMm), "chamfer");
@@ -395,7 +412,7 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
     }
     case "shell": {
       assertPositiveFinite(op.thicknessMm, "shell.thicknessMm");
-      const shape = evaluateSolidOp(replicad, op.shape);
+      const shape = child(op.shape);
       const filter = resolveFaceFilter(replicad, op.openFaces);
       if (!filter) {
         throw new BrepOperationError(
@@ -630,7 +647,14 @@ function measureBrepSolidMetrics(
     gprops.delete();
   }
 
-  const [[minX, minY, minZ], [maxX, maxY, maxZ]] = shape.boundingBox.bounds;
+  const bbox = shape.boundingBox;
+  const [[minX, minY, minZ], [maxX, maxY, maxZ]] = (() => {
+    try {
+      return bbox.bounds;
+    } finally {
+      bbox.delete();
+    }
+  })();
   let isValid = true;
   if (typeof oc.BRepCheck_Analyzer === "function") {
     const analyzer = new oc.BRepCheck_Analyzer(shape.wrapped as never, true);
@@ -750,7 +774,7 @@ function readStepToReplicadShape(oc: OcctInstance, replicad: ReplicadModule, byt
       );
     }
     const rawShape = reader.OneShape();
-    const shape = replicad.cast(rawShape as never);
+    const shape = replicad.castAndDelete(rawShape as never);
     return safeSolidShape(shape, "importStep");
   } finally {
     try {
@@ -763,10 +787,15 @@ function readStepToReplicadShape(oc: OcctInstance, replicad: ReplicadModule, byt
 }
 
 function projectSingleView(replicad: ReplicadModule, shape: ReplicadShape3D, view: HlrViewName): BrepHlrProjectionResult {
-  const proj =
-    view === "iso"
-      ? replicad.drawProjection(shape, new replicad.ProjectionCamera([1, -1, 1], [-1, 1, -1], [1, 1, 0]))
-      : replicad.drawProjection(shape, view);
+  const camera = view === "iso"
+    ? new replicad.ProjectionCamera([1, -1, 1], [-1, 1, -1], [1, 1, 0])
+    : replicad.lookFromPlane(view);
+  let proj;
+  try {
+    proj = replicad.drawProjection(shape, camera);
+  } finally {
+    camera.delete();
+  }
 
   const visibleSvg = proj.visible.toSVG();
   const hiddenSvg = proj.hidden.toSVG();
@@ -958,8 +987,10 @@ export class CadBrepEngine {
       );
     }
 
+    // Verify and instantiate the same private snapshot, never a mutable loader view.
+    const wasmBinary = new Uint8Array(loaded.bytes);
     const integrity = await verifyWasmIntegrity(
-      loaded.bytes,
+      wasmBinary,
       TIER2_OCCT_PROVENANCE.replicadOcct.sha256,
       TIER2_OCCT_PROVENANCE.replicadOcct.filename,
       {
@@ -982,7 +1013,7 @@ export class CadBrepEngine {
         initFn = mod.default as unknown as (options: Record<string, unknown>) => Promise<OcctInstance>;
       }
       const oc = await initFn({
-        wasmBinary: loaded.bytes,
+        wasmBinary,
         print: (line: unknown) => this.pushLog(String(line)),
         printErr: (line: unknown) => this.pushLog(String(line)),
       });
@@ -1030,8 +1061,10 @@ export class CadBrepEngine {
       );
     }
 
+    // Verify and instantiate the same private snapshot, never a mutable loader view.
+    const wasmBinary = new Uint8Array(loaded.bytes);
     const integrity = await verifyWasmIntegrity(
-      loaded.bytes,
+      wasmBinary,
       TIER2_OCCT_PROVENANCE.occtImportJs.sha256,
       TIER2_OCCT_PROVENANCE.occtImportJs.filename,
       {
@@ -1056,7 +1089,7 @@ export class CadBrepEngine {
             : (mod as unknown as (options: Record<string, unknown>) => Promise<OcctImportInstance>);
       }
       const occtImport = await initFn({
-        wasmBinary: loaded.bytes,
+        wasmBinary,
         print: (line: unknown) => this.pushLog(String(line)),
         printErr: (line: unknown) => this.pushLog(String(line)),
       });
@@ -1163,9 +1196,12 @@ export class CadBrepEngine {
 
   /** Evaluates a parametric B-Rep solid DAG (including real Fillet/Chamfer/Shell) and returns mesh, edges, metrics, and optional STEP/HLR. */
   async buildSolid(spec: BrepSolidOp, options?: BrepBuildOptions): Promise<BrepResult> {
+    let owned: ReplicadShape3D | undefined;
     try {
       const rt = await this.ensureReplicad();
-      const shape = evaluateSolidOp(rt.replicad, spec);
+      // setOC is module-global. Bind this engine immediately before synchronous work.
+      rt.replicad.setOC(rt.oc);
+      const shape = owned = evaluateSolidOp(rt.replicad, spec);
       const mesh = extractMeshFromReplicad(shape, options);
       const edges = options?.includeEdges === false ? [] : extractAnalyticalEdges(rt.oc, shape.wrapped);
       const { metrics, diagnostics: metricDiags } = measureBrepSolidMetrics(
@@ -1200,15 +1236,20 @@ export class CadBrepEngine {
       return result;
     } catch (err) {
       return this.toFailure(err);
+    } finally {
+      owned?.delete();
     }
   }
 
   /** Imports an ISO 10303-21 STEP solid (AP203/AP214/AP242) via OpenCASCADE STEPControl_Reader. */
   async importStep(input: Uint8Array | ArrayBuffer | string, options?: BrepBuildOptions): Promise<BrepResult> {
+    let owned: ReplicadShape3D | undefined;
     try {
       const rt = await this.ensureReplicad();
+      // setOC is module-global. Bind this engine immediately before synchronous work.
+      rt.replicad.setOC(rt.oc);
       const bytes = toUint8Array(input);
-      const shape = readStepToReplicadShape(rt.oc, rt.replicad, bytes, options?.maxInputBytes ?? DEFAULT_MAX_INPUT_BYTES);
+      const shape = owned = readStepToReplicadShape(rt.oc, rt.replicad, bytes, options?.maxInputBytes ?? DEFAULT_MAX_INPUT_BYTES);
       const mesh = extractMeshFromReplicad(shape, options);
       const edges = options?.includeEdges === false ? [] : extractAnalyticalEdges(rt.oc, shape.wrapped);
       const { metrics, diagnostics: metricDiags } = measureBrepSolidMetrics(
@@ -1242,6 +1283,8 @@ export class CadBrepEngine {
       return result;
     } catch (err) {
       return this.toFailure(err);
+    } finally {
+      owned?.delete();
     }
   }
 
@@ -1250,10 +1293,13 @@ export class CadBrepEngine {
     spec: BrepSolidOp,
     options?: { schema?: StepSchema },
   ): Promise<BrepStepExportResult | BrepFailureResult> {
+    let owned: ReplicadShape3D | undefined;
     try {
       const rt = await this.ensureReplicad();
+      // setOC is module-global. Bind this engine immediately before synchronous work.
+      rt.replicad.setOC(rt.oc);
       const schema: StepSchema = options?.schema ?? "AP242";
-      const shape = evaluateSolidOp(rt.replicad, spec);
+      const shape = owned = evaluateSolidOp(rt.replicad, spec);
       const stepData = writeStepWithSchema(rt.oc, shape, schema);
       const mesh = extractMeshFromReplicad(shape);
       const { metrics, diagnostics: metricDiags } = measureBrepSolidMetrics(rt.oc, rt.replicad, shape, mesh);
@@ -1268,6 +1314,8 @@ export class CadBrepEngine {
       };
     } catch (err) {
       return this.toFailure(err);
+    } finally {
+      owned?.delete();
     }
   }
 
@@ -1405,10 +1453,13 @@ export class CadBrepEngine {
     source: BrepSolidOp | Uint8Array | ArrayBuffer | string,
     views: HlrViewName[] = ["front", "top", "right", "iso"],
   ): Promise<BrepHlrBatchResult | BrepFailureResult> {
+    let owned: ReplicadShape3D | undefined;
     try {
       const rt = await this.ensureReplicad();
+      // setOC is module-global. Bind this engine immediately before synchronous work.
+      rt.replicad.setOC(rt.oc);
       const isRawStep = typeof source === "string" || source instanceof Uint8Array || source instanceof ArrayBuffer;
-      const shape = isRawStep
+      const shape = owned = isRawStep
         ? readStepToReplicadShape(rt.oc, rt.replicad, toUint8Array(source), DEFAULT_MAX_INPUT_BYTES)
         : evaluateSolidOp(rt.replicad, source);
       const projections = views.map((v) => projectSingleView(rt.replicad, shape, v));
@@ -1420,6 +1471,8 @@ export class CadBrepEngine {
       };
     } catch (err) {
       return this.toFailure(err);
+    } finally {
+      owned?.delete();
     }
   }
 

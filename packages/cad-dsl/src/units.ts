@@ -1,6 +1,11 @@
 export type CadLengthUnit = "mm" | "cm" | "m" | "in";
 export type CadAngleUnit = "deg" | "rad";
 
+export function isCadVariableUnit(unit: string): unit is CadLengthUnit | CadAngleUnit | "scalar" | "count" | "none" {
+  return isCadLengthUnit(unit) || unit === "deg" || unit === "rad"
+    || unit === "scalar" || unit === "count" || unit === "none";
+}
+
 export const LENGTH_UNIT_TO_MM: Readonly<Record<CadLengthUnit, number>> = {
   mm: 1,
   cm: 10,
@@ -34,7 +39,9 @@ export function toMillimeters(value: number, unit: CadLengthUnit = "mm"): number
   if (factor === undefined) {
     throw new RangeError(`Unsupported length unit: ${String(unit)}`);
   }
-  return value * factor;
+  const mm = value * factor;
+  if (!Number.isFinite(mm)) throw new RangeError("Length conversion overflow");
+  return mm;
 }
 
 export function fromMillimeters(valueMm: number, targetUnit: CadLengthUnit): number {
@@ -89,7 +96,9 @@ export function normalizeAngleDeg(input: number | string, defaultUnit: CadAngleU
     if (!Number.isFinite(input)) {
       throw new RangeError(`Cannot normalize non-finite angle: ${String(input)}`);
     }
-    return defaultUnit === "rad" ? (input * 180) / Math.PI : input;
+    const deg = defaultUnit === "rad" ? (input * 180) / Math.PI : input;
+    if (!Number.isFinite(deg)) throw new RangeError("Angle conversion overflow");
+    return deg;
   }
   const match = ANGLE_QUANTITY_RE.exec(input);
   if (!match) {
@@ -97,7 +106,7 @@ export function normalizeAngleDeg(input: number | string, defaultUnit: CadAngleU
   }
   const rawNum = Number(match[1]);
   const unit = match[2]?.toLowerCase() ?? defaultUnit;
-  return unit === "rad" ? (rawNum * 180) / Math.PI : rawNum;
+  return normalizeAngleDeg(rawNum, unit === "rad" ? "rad" : "deg");
 }
 
 export function parseScaleRatio(scale: number | string): number {

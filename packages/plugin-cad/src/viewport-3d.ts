@@ -4,17 +4,20 @@ import type {
   PluginViewportHitResult,
   ViewportCameraDto,
 } from "@biubiu/plugin-sdk";
-import type { CadMesh3D } from "./types.js";
-import { renderMeshOrbitToSvg, utf8ByteLength, type OrbitCamera } from "./svg-render.js";
-import { buildSolidViaWasm, hasCadWasm } from "./wasm-bridge.js";
+import type { CadEntity2D, CadMesh3D, CadSketchProps } from "./types.js";
+import { tCad } from "./i18n.js";
+import { solidPreset, escXml, renderEntityPrimitives, renderMeshOrbitToSvg, utf8ByteLength, type OrbitCamera } from "./svg-render.js";
+import { resolveSketchGeometry } from "./compilers.js";
+import { resolveNodeMesh } from "./wasm-bridge.js";
 
 interface AttachedCadView {
   readonly instanceId: string;
   readonly viewId: string;
   bounds: { width: number; height: number };
-  camera: ViewportCameraDto;
+  preset: ReturnType<typeof solidPreset>;
   mesh: CadMesh3D | null;
   showEdges: boolean;
+  primitives: string;
 }
 
 const views = new Map<string, AttachedCadView>();
@@ -23,53 +26,54 @@ function viewKey(instanceId: string, viewId: string): string {
   return `${instanceId}\u0000${viewId}`;
 }
 
-export function resolveOrbitCamera(camera: ViewportCameraDto, mesh: CadMesh3D | null): OrbitCamera {
-  const defaultTarget: readonly [number, number, number] = mesh?.centroid ?? [0, 0, 0];
+export function resolveOrbitCamera(camera: ViewportCameraDto, mesh: CadMesh3D | null,
+    preset: OrbitCamera = solidPreset({},mesh).camera): OrbitCamera {
   if (camera.mode === "3d" && camera.orbit) {
+    // Host pan is always relative in Y-up coordinates, even on re-attach.
+    const [x,y,z] = mesh?.centroid ?? [0,0,0];
+    const [hx,hy,hz] = camera.orbit.target ?? [0,0,0];
     return {
       yawDeg: Number.isFinite(camera.orbit.yawDeg) ? camera.orbit.yawDeg : 35,
-      pitchDeg: Math.max(-89, Math.min(89, Number.isFinite(camera.orbit.pitchDeg) ? camera.orbit.pitchDeg : 30)),
+      pitchDeg: Math.max(-90, Math.min(90, Number.isFinite(camera.orbit.pitchDeg) ? camera.orbit.pitchDeg : 30)),
       distance: Number.isFinite(camera.orbit.distance) && camera.orbit.distance > 0 ? camera.orbit.distance : 0,
-      target: camera.orbit.target ?? defaultTarget,
+      ...("orthoScale" in camera.orbit && typeof camera.orbit.orthoScale === "number" &&
+          Number.isFinite(camera.orbit.orthoScale) && camera.orbit.orthoScale > 0
+        ? { orthoScale: camera.orbit.orthoScale } : {}),
+      target: [x+hx,y-hz,z+hy],
       fovDeg: Number.isFinite(camera.orbit.fovDeg) ? camera.orbit.fovDeg! : 45,
       projection: camera.orbit.projection === "orthographic" ? "orthographic" : "perspective",
     };
   }
-  return {
-    yawDeg: Number.isFinite(camera.rotationDeg) ? camera.rotationDeg! : 35,
-    pitchDeg: 30,
-    distance: 0,
-    target: defaultTarget,
-    fovDeg: 45,
-    projection: "perspective",
-  };
+  return { ...preset, cx:camera.cx, cy:camera.cy, zoom:camera.zoom };
 }
 
 export const cadViewport3d: DomainViewportContribution = {
   attach(view) {
     const props = view.source?.props ?? {};
-    let mesh: CadMesh3D | null =
-      props.mesh && typeof props.mesh === "object" && Array.isArray((props.mesh as CadMesh3D).vertices)
-        ? (props.mesh as CadMesh3D)
-        : null;
-    if (!mesh && hasCadWasm() && Array.isArray(props.features) && props.features.length > 0) {
-      try {
-        mesh = buildSolidViaWasm({
-          features: props.features as Array<Record<string, unknown>>,
-          variables: props.variables as Record<string, number> | undefined,
-        });
-      } catch {
-        mesh = null;
-      }
-    }
+    const mesh = resolveNodeMesh(props) ?? null;
+    const entities = view.source?.nodeType === "cad_sketch"
+      ? resolveSketchGeometry(props as CadSketchProps).entities
+      : (props.entities as CadEntity2D[] | undefined) ?? [];
+    const primitives = renderEntityPrimitives({
+      entities, showCenterlines: props.showCenterlines !== false, showHiddenLines: props.showHiddenLines !== false,
+    });
+    const preset = solidPreset(props,mesh);
     views.set(viewKey(view.instanceId, view.viewId), {
       instanceId: view.instanceId,
       viewId: view.viewId,
       bounds: { ...view.bounds },
-      camera: view.camera,
-      mesh,
+      preset,
+      mesh, primitives,
       showEdges: props.showEdges !== false,
     });
+    const { cx, cy, zoom, mode, orbit } = view.camera;
+    if ((mesh || view.source?.nodeType === "cad_solid_view") && (mode !== "3d" || !orbit)) {
+      const { yawDeg, pitchDeg, distance, projection } = preset.camera;
+      return { ok: true, camera: { cx, cy, zoom, mode: "3d", orbit: {
+        yawDeg, pitchDeg: Math.max(-90, Math.min(90, pitchDeg)), distance: distance > 0 ? distance : 5,
+        target: [0, 0, 0], fovDeg: 45, projection,
+      } } };
+    }
     return { ok: true };
   },
   hitTest(req): PluginViewportHitResult {
@@ -83,7 +87,7 @@ export const cadViewport3d: DomainViewportContribution = {
     return inBounds
       ? {
           hit: true,
-          subObjectId: entry.mesh ? "cad_solid_body" : "cad_viewport_empty",
+          subObjectId: entry.mesh ? "cad_solid_body" : entry.primitives ? "cad_geometry" : "cad_viewport_empty",
           distancePx: 0,
           cursor: "grab",
         }
@@ -94,22 +98,26 @@ export const cadViewport3d: DomainViewportContribution = {
     const entry = views.get(viewKey(req.instanceId, req.viewId));
     if (!entry) return null;
     entry.bounds = { ...req.bounds };
-    entry.camera = req.camera;
     const w = Math.max(16, Math.min(2048, Math.round(req.bounds.width)));
     const h = Math.max(16, Math.min(2048, Math.round(req.bounds.height)));
 
     let svgPayload: string;
     if (entry.mesh && entry.mesh.vertices.length >= 9 && entry.mesh.indices.length >= 3) {
-      const orbit = resolveOrbitCamera(req.camera, entry.mesh);
+      const orbit = resolveOrbitCamera(req.camera, entry.mesh, entry.preset.camera);
       svgPayload = renderMeshOrbitToSvg({
         mesh: entry.mesh,
         width: w,
         height: h,
-        camera: orbit,
+        camera: orbit, sectionPlane:entry.preset.sectionPlane,
         showEdges: entry.showEdges,
       });
+    } else if (entry.primitives) {
+      const { cx, cy, zoom } = req.camera;
+      const x = w / 2 - (w / 2 + cx) * zoom;
+      const y = h / 2 - (h / 2 + cy) * zoom;
+      svgPayload = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}"><g transform="translate(${x} ${y}) scale(${zoom})">${entry.primitives}</g></svg>`;
     } else {
-      svgPayload = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}"><rect x="0" y="0" width="${w}" height="${h}" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1"/><text x="${Math.round(w * 0.5)}" y="${Math.round(h * 0.5)}" fill="#475569" font-family="sans-serif" font-size="12" text-anchor="middle">CAD 3D Viewport</text></svg>`;
+      svgPayload = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}"><rect x="0" y="0" width="${w}" height="${h}" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1"/><text x="${Math.round(w * 0.5)}" y="${Math.round(h * 0.5)}" fill="#475569" font-family="sans-serif" font-size="12" text-anchor="middle">${escXml(tCad("element.cad_solid_view"))}</text></svg>`;
     }
 
     return {

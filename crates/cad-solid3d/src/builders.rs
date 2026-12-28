@@ -6,7 +6,7 @@ use cad_geom2d::signed_area_2d;
 use serde::{Deserialize, Serialize};
 
 use crate::csg::{CsgOp, csg_boolean};
-use crate::mesh::{SolidMesh, add3, cross3, dot3, len3, merge_meshes, norm3, scale3, sub3, transform_mesh, weld_triangles};
+use crate::mesh::{SolidMesh, add3, compute_metrics, cross3, dot3, len3, merge_meshes, norm3, scale3, sub3, transform_mesh, weld_triangles};
 use crate::nurbs::{NurbsCurve3, NurbsSurface3};
 
 pub fn make_box(width: f64, depth: f64, height: f64, center: [f64; 3]) -> SolidMesh {
@@ -91,7 +91,7 @@ pub fn make_cone(
 pub fn make_sphere(radius: f64, segs_u: usize, segs_v: usize, center: [f64; 3]) -> SolidMesh {
     let su = segs_u.max(12);
     let sv = segs_v.max(8);
-    let r = radius.abs().max(1e-4);
+    let r = radius.abs();
     let pt = |u: usize, v: usize| -> [f64; 3] {
         let phi = std::f64::consts::PI * (v as f64 / sv as f64);
         let theta = std::f64::consts::TAU * (u as f64 / su as f64);
@@ -136,9 +136,7 @@ fn ear_clip_2d(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
         c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
     };
 
-    let mut guard = poly.len() * poly.len() + 16;
-    while rem.len() > 3 && guard > 0 {
-        guard -= 1;
+    while rem.len() > 3 {
         let m = rem.len();
         let mut clipped = false;
         for i in 0..m {
@@ -179,7 +177,11 @@ fn ensure_ccw(mut ring: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 }
 
 fn extrude_simple_loop(loop_2d: &[[f64; 2]], height: f64, z0: f64) -> SolidMesh {
-    let ring = ensure_ccw(loop_2d.to_vec());
+    let mut ring = loop_2d.to_vec();
+    if ring.len() > 1 && ring.first() == ring.last() {
+        ring.pop();
+    }
+    let ring = ensure_ccw(ring);
     let z1 = z0 + height;
     let n = ring.len();
     let cap_tris = ear_clip_2d(&ring);
@@ -210,21 +212,20 @@ pub fn extrude_2d(
     if outer.len() < 3 {
         return Err("extrude outer loop needs at least 3 vertices".to_string());
     }
-    if height.abs() < 1e-6 {
-        return Err("extrude height must be non-zero".to_string());
+    if !height.is_finite() || height < 1e-6 {
+        return Err("extrude height must be positive and at least 1e-6".to_string());
     }
-    let (base_z, h) = if height >= 0.0 {
-        (z0, height)
-    } else {
-        (z0 + height, -height)
-    };
-    let mut solid = extrude_simple_loop(outer, h, base_z);
+    let mut solid = extrude_simple_loop(outer, height, z0);
     for hole in holes {
-        if hole.len() >= 3 {
-            // Slightly over-extend hole along Z so top/bottom caps punch cleanly without coplanar ambiguity.
-            let cutter = extrude_simple_loop(hole, h + 0.02, base_z - 0.01);
-            solid = csg_boolean(&solid, &cutter, CsgOp::Subtract);
+        if hole.len() < 3 {
+            return Err("extrude hole loop needs at least 3 vertices".to_string());
         }
+        // Over-extend along Z to avoid coplanar caps during subtraction.
+        let cutter = extrude_simple_loop(hole, height + 0.02, z0 - 0.01);
+        solid = csg_boolean(&solid, &cutter, CsgOp::Subtract);
+    }
+    if !holes.is_empty() {
+        crate::checked_metrics(&solid)?;
     }
     Ok(solid)
 }
@@ -238,8 +239,20 @@ pub fn revolve_2d(
     if profile_rz.len() < 2 {
         return Err("revolve profile needs at least 2 points".to_string());
     }
+    if profile_rz.iter().any(|p| !p[0].is_finite() || p[0] < -1e-9) {
+        return Err("revolve requires non-negative profile radii".into());
+    }
+    if !angle_deg.is_finite() || angle_deg == 0.0 || angle_deg.abs() > 360.0 {
+        return Err("revolve requires a non-zero sweep of at most 360 degrees".into());
+    }
+    let mut ring = profile_rz.to_vec();
+    if ring.first() == ring.last() {
+        ring.pop();
+    }
+    let ring = ensure_ccw(ring);
+    let profile_rz = ring.as_slice();
     let segs = segments.max(12);
-    let full = angle_deg.abs() >= 359.99;
+    let full = angle_deg.abs() == 360.0;
     let sweep = if full {
         std::f64::consts::TAU
     } else {
@@ -269,13 +282,13 @@ pub fn revolve_2d(
         for &[i0, i1, i2] in &cap_tris {
             tris.push([
                 pt(0, profile_rz[i0]),
-                pt(0, profile_rz[i2]),
                 pt(0, profile_rz[i1]),
+                pt(0, profile_rz[i2]),
             ]);
             tris.push([
                 pt(segs, profile_rz[i0]),
-                pt(segs, profile_rz[i1]),
                 pt(segs, profile_rz[i2]),
+                pt(segs, profile_rz[i1]),
             ]);
         }
     }
@@ -295,10 +308,6 @@ fn close_nurbs_loop(pts: &[[f64; 3]]) -> Result<NurbsCurve3, String> {
     NurbsCurve3::clamped_uniform(clean, 1)
 }
 
-fn open_nurbs_curve(pts: &[[f64; 3]]) -> Result<NurbsCurve3, String> {
-    NurbsCurve3::clamped_uniform(pts.to_vec(), 3)
-}
-
 /// Real rational NURBS Loft via Cox-de Boor skinned B-spline surface, sealed with planar end caps.
 pub fn nurbs_loft(profiles: &[Vec<[f64; 3]>], divs_u: usize, divs_v: usize) -> Result<SolidMesh, String> {
     if profiles.len() < 2 {
@@ -311,59 +320,267 @@ pub fn nurbs_loft(profiles: &[Vec<[f64; 3]>], divs_u: usize, divs_v: usize) -> R
     let du = divs_u.max(20);
     let dv = divs_v.max(12);
     let surf = NurbsSurface3::try_loft(&curves, du + 1, 3)?;
-    Ok(tessellate_and_cap_tube(&surf, du, dv))
+    tessellate_and_cap_tube(&surf, dv)
 }
 
-/// Real rational NURBS Sweep via Rotation-Minimizing Parallel-Transport Frames, sealed with end caps.
+// Closed sketch rails have no end caps. Meet adjacent straight spans at their
+// bisector planes so the seam is shared, not two overlapping capped sections.
+fn sweep_closed_rail(profile: &[[f64; 3]], rail: &[[f64; 3]]) -> Result<SolidMesh, String> {
+    let n = rail.len();
+    let profile = if profile.first() == profile.last() && !profile.is_empty() {
+        &profile[..profile.len()-1]
+    } else { profile };
+    let m = profile.len();
+    if m < 3 || n < 3 || n.saturating_mul(m) > MAX_CELLS {
+        return Err("invalid closed sweep or tessellation budget exceeded".into());
+    }
+    let mut tangents = Vec::with_capacity(n);
+    for i in 0..n {
+        let span = sub3(rail[(i + 1) % n], rail[i]);
+        if len3(span) < 1e-9 {
+            return Err("zero-length sweep rail span".into());
+        }
+        tangents.push(norm3(span));
+    }
+    let normal = tangents.windows(2).map(|pair| cross3(pair[0], pair[1]))
+        .find(|v| len3(*v) > 1e-9).map(norm3).ok_or("degenerate sweep rail")?;
+    if tangents.iter().any(|&t| dot3(t, normal).abs() > 1e-8) {
+        return Err("closed sweep requires a planar rail with non-zero spans".into());
+    }
+    let (center, profile_normal, u, v, local) = section_plane(profile)?;
+    if local.is_empty() {
+        return Err("closed sweep requires a planar profile".into());
+    }
+    // Retain the sketch's XY axes for either winding of an XY profile.
+    let v = if profile_normal[2] < 0. { scale3(v, -1.) } else { v };
+    let mut rings = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = tangents[(i+n-1)%n];
+        let next = tangents[i];
+        let denom = 1.0 + dot3(prev, next);
+        if denom < 1e-9 {
+            return Err("sweep rail reverses direction".into());
+        }
+        let miter = scale3(cross3(normal, add3(prev, next)), 1.0 / denom);
+        let ring: Vec<_> = profile.iter().map(|&p| {
+            let local = sub3(p, center);
+            add3(rail[i], add3(scale3(miter, dot3(local, u)), scale3(normal, dot3(local, v))))
+        }).collect();
+        rings.push(ring);
+    }
+    let mut triangles = Vec::with_capacity(2*n*m);
+    for i in 0..n {
+        let a = &rings[i];
+        let b = &rings[(i+1)%n];
+        for j in 0..m {
+            if dot3(sub3(b[j], a[j]), tangents[i]) <= 1e-9 {
+                return Err("sweep profile too large for rail bend".into());
+            }
+            let k = (j+1)%m;
+            triangles.push([a[j], a[k], b[k]]);
+            triangles.push([a[j], b[k], b[j]]);
+        }
+    }
+    finish_sweep(&triangles)
+}
+
+fn finish_sweep(triangles: &[[[f64; 3]; 3]]) -> Result<SolidMesh, String> {
+    let mesh = weld_triangles(triangles, 1e-5);
+    // Welding must not hide coincident spans by cancelling their faces.
+    if mesh.indices.len() != triangles.len() || !compute_metrics(&mesh).is_watertight {
+        return Err("self-intersecting or non-manifold sweep".into());
+    }
+    Ok(mesh)
+}
+
+// Newell normal in a translated frame; the projected polygon is CCW by
+// construction. Return no triangulation for a non-planar loft end.
+type SectionPlane = ([f64; 3], [f64; 3], [f64; 3], [f64; 3], Vec<[f64; 2]>);
+
+fn section_plane(points: &[[f64; 3]]) -> Result<SectionPlane, String> {
+    let origin = *points.first().ok_or("empty profile")?;
+    let offsets: Vec<_> = points.iter().map(|&p| sub3(p, origin)).collect();
+    let mut normal = [0.; 3];
+    for i in 0..points.len() {
+        normal = add3(normal, cross3(offsets[i], offsets[(i + 1) % points.len()]));
+    }
+    if len3(normal) < 1e-12 {
+        return Err("degenerate profile".into());
+    }
+    let normal = norm3(normal);
+    if offsets.iter().any(|&p| dot3(p, normal).abs() > 1e-7) {
+        // A non-planar loft has no planar centroid; preserve its fan center.
+        let mean = scale3(offsets.iter().copied().fold([0.; 3], add3), 1. / points.len() as f64);
+        return Ok((add3(origin, mean), normal, [0.; 3], [0.; 3], Vec::new()));
+    }
+    let axis = if normal[0].abs() < 0.9 {
+        [1., 0., 0.]
+    } else {
+        [0., 1., 0.]
+    };
+    let u = norm3(sub3(axis, scale3(normal, dot3(axis, normal))));
+    let v = cross3(normal, u);
+    let local: Vec<_> = offsets.iter().map(|&p| [dot3(p, u), dot3(p, v)]).collect();
+    // Green's first moments in a translated orthonormal profile plane.
+    let mut area2 = 0.;
+    let mut moment = [0.; 2];
+    for (i, a) in local.iter().enumerate() {
+        let b = local[(i + 1) % local.len()];
+        let weight = a[0] * b[1] - a[1] * b[0];
+        area2 += weight;
+        for d in 0..2 {
+            moment[d] += (a[d] + b[d]) * weight;
+        }
+    }
+    if area2.abs() < 1e-12 {
+        return Err("degenerate profile".into());
+    }
+    let center = add3(origin, add3(scale3(u, moment[0] / (3. * area2)), scale3(v, moment[1] / (3. * area2))));
+    Ok((center, normal, u, v, local))
+}
+
+fn section_frame(points: &[[f64; 3]]) -> Result<([f64; 3], [f64; 3], Vec<[usize; 3]>), String> {
+    let (center, normal, _, _, local) = section_plane(points)?;
+    if local.is_empty() {
+        return Ok((center, normal, Vec::new()));
+    }
+    let caps = ear_clip_2d(&local);
+    if caps.len() + 2 != points.len() {
+        return Err("cannot triangulate profile".into());
+    }
+    Ok((center, normal, caps))
+}
+
+fn sweep_open_rail(profile: &[[f64; 3]], rail: &[[f64; 3]]) -> Result<SolidMesh, String> {
+    let mut points = profile.to_vec();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let m = points.len();
+    if m < 3 || rail.len() < 2 || m.saturating_mul(rail.len()) > MAX_CELLS {
+        return Err("invalid open sweep or tessellation budget exceeded".into());
+    }
+    let mut tangents = Vec::new();
+    for pair in rail.windows(2) {
+        let span = sub3(pair[1], pair[0]);
+        if len3(span) < 1e-9 {
+            return Err("zero-length sweep rail span".into());
+        }
+        tangents.push(norm3(span));
+    }
+    let (center, normal, caps) = section_frame(&points)?;
+    if caps.is_empty() {
+        return Err("open sweep requires a planar profile".into());
+    }
+    // Rodrigues rotation, with a deterministic in-plane half-turn axis
+    // for antiparallel normals (a reflection would reverse winding).
+    let cross = cross3(normal, tangents[0]);
+    let cosine = dot3(normal, tangents[0]).clamp(-1., 1.);
+    let sine = len3(cross);
+    let axis = if sine > 1e-12 {
+        scale3(cross, 1. / sine)
+    } else {
+        norm3(sub3(points[1], points[0]))
+    };
+    let mut offsets: Vec<_> = points
+        .iter()
+        .map(|&p| {
+            let w = sub3(p, center);
+            add3(
+                add3(scale3(w, cosine), scale3(cross3(axis, w), sine)),
+                scale3(axis, dot3(axis, w) * (1. - cosine)),
+            )
+        })
+        .collect();
+    let mut ring: Vec<_> = offsets.iter().map(|&w| add3(rail[0], w)).collect();
+    let mut tris = Vec::new();
+    for &[a, b, c] in &caps {
+        tris.push([ring[a], ring[c], ring[b]]);
+    }
+    for (i, &prev) in tangents.iter().enumerate() {
+        let mut end = Vec::with_capacity(m);
+        if let Some(&next) = tangents.get(i + 1) {
+            let sum = add3(prev, next);
+            let denom = 1. + dot3(prev, next);
+            if denom < 1e-9 {
+                return Err("sweep rail reverses direction".into());
+            }
+            for w in &mut offsets {
+                let ratio = dot3(*w, sum) / denom;
+                end.push(add3(rail[i + 1], sub3(*w, scale3(prev, ratio))));
+                *w = sub3(*w, scale3(sum, ratio));
+            }
+        } else {
+            end.extend(offsets.iter().map(|&w| add3(rail[i + 1], w)));
+        }
+        for j in 0..m {
+            if dot3(sub3(end[j], ring[j]), prev) <= 1e-9 {
+                return Err("sweep profile too large for rail bend".into());
+            }
+            let k = (j + 1) % m;
+            tris.push([ring[j], ring[k], end[k]]);
+            tris.push([ring[j], end[k], end[j]]);
+        }
+        ring = end;
+    }
+    for [a, b, c] in caps {
+        tris.push([ring[a], ring[b], ring[c]]);
+    }
+    finish_sweep(&tris)
+}
+
+/// Sketch rails are polylines, not control points for a smoothed spline.
 pub fn nurbs_sweep(
     profile: &[[f64; 3]],
     rail: &[[f64; 3]],
-    divs_u: usize,
-    divs_v: usize,
+    _divs_u: usize,
+    _divs_v: usize,
 ) -> Result<SolidMesh, String> {
-    let prof_c = close_nurbs_loop(profile)?;
-    let rail_c = open_nurbs_curve(rail)?;
-    let du = divs_u.max(20);
-    let dv = divs_v.max(16);
-    let surf = NurbsSurface3::try_sweep(&prof_c, &rail_c, du + 1, dv + 1)?;
-    Ok(tessellate_and_cap_tube(&surf, du, dv))
+    if rail.len() > 1 && rail.first() == rail.last() {
+        sweep_closed_rail(profile, &rail[..rail.len() - 1])
+    } else {
+        sweep_open_rail(profile, rail)
+    }
 }
 
-fn tessellate_and_cap_tube(surf: &NurbsSurface3, divs_u: usize, divs_v: usize) -> SolidMesh {
+fn tessellate_and_cap_tube(surf: &NurbsSurface3, divs_v: usize) -> Result<SolidMesh, String> {
+    let divs_u = surf.grid[0].len() - 1;
+    if divs_u.saturating_mul(divs_v) > MAX_CELLS {
+        return Err("loft tessellation budget exceeded".into());
+    }
     let mut tris = Vec::new();
-    let sample = |iu: usize, iv: usize| -> [f64; 3] {
-        surf.sample(iu as f64 / divs_u as f64, iv as f64 / divs_v as f64)
-    };
-
-    for iv in 0..divs_v {
-        for iu in 0..divs_u {
-            let p00 = sample(iu, iv);
-            let p10 = sample((iu + 1) % divs_u, iv);
-            let p01 = sample(iu, iv + 1);
-            let p11 = sample((iu + 1) % divs_u, iv + 1);
-            tris.push([p00, p10, p11]);
-            tris.push([p00, p11, p01]);
+    let mut ring = surf.grid[0][..divs_u].to_vec();
+    for iv in 1..=divs_v {
+        let next: Vec<_> = (0..divs_u)
+            .map(|iu| surf.sample(iu as f64 / divs_u as f64, iv as f64 / divs_v as f64))
+            .collect();
+        for i in 0..divs_u {
+            let j = (i + 1) % divs_u;
+            tris.push([ring[i], ring[j], next[j]]);
+            tris.push([ring[i], next[j], next[i]]);
+        }
+        ring = next;
+    }
+    for (end, points) in [(false, &surf.grid[0][..divs_u]), (true, ring.as_slice())] {
+        let (center, _, caps) = section_frame(points)?;
+        if caps.is_empty() {
+            // Retain the 3D fan for non-planar sections only.
+            for i in 0..divs_u {
+                let (a, b) = (points[i], points[(i + 1) % divs_u]);
+                tris.push(if end { [center, a, b] } else { [center, b, a] });
+            }
+        } else {
+            for [a, b, c] in caps {
+                tris.push(if end {
+                    [points[a], points[b], points[c]]
+                } else {
+                    [points[a], points[c], points[b]]
+                });
+            }
         }
     }
-
-    // Seal start (v=0) and end (v=divs_v) caps with centroids.
-    let mut c0 = [0.0; 3];
-    let mut c1 = [0.0; 3];
-    for iu in 0..divs_u {
-        c0 = add3(c0, sample(iu, 0));
-        c1 = add3(c1, sample(iu, divs_v));
-    }
-    c0 = scale3(c0, 1.0 / divs_u as f64);
-    c1 = scale3(c1, 1.0 / divs_u as f64);
-    for iu in 0..divs_u {
-        let a0 = sample(iu, 0);
-        let b0 = sample((iu + 1) % divs_u, 0);
-        tris.push([c0, b0, a0]);
-        let a1 = sample(iu, divs_v);
-        let b1 = sample((iu + 1) % divs_u, divs_v);
-        tris.push([c1, a1, b1]);
-    }
-    weld_triangles(&tris, 1e-5)
+    Ok(weld_triangles(&tris, 1e-5))
 }
 
 /// Real 3D plane-mesh slicing returning 2D cross-section loops in plane-local `(u, v)` coordinates.
@@ -373,7 +590,7 @@ pub fn section_cut_2d(
     plane_normal: [f64; 3],
 ) -> Vec<Vec<[f64; 2]>> {
     let n = norm3(plane_normal);
-    let ref_up = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let ref_up = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
     let u_axis = norm3(cross3(ref_up, n));
     let v_axis = norm3(cross3(n, u_axis));
 
@@ -594,7 +811,113 @@ fn default_360() -> f64 {
     360.0
 }
 
+// Rotations of symmetric solids may permute the vertices. Match in a
+// tolerance-sized grid rather than depending on vertex or triangle order.
+fn same_vertices(a: &SolidMesh, b: &SolidMesh, eps: f64) -> bool {
+    let cell = |p: [f64; 3]| p.map(|v| (v / eps).floor() as i64);
+    let mut grid = std::collections::HashMap::new();
+    for &p in &a.positions {
+        grid.entry(cell(p)).or_insert_with(Vec::new).push(p);
+    }
+    for &q in &b.positions {
+        let [x,y,z] = cell(q);
+        let mut matched = false;
+        'search: for i in -1..=1 {
+            for j in -1..=1 {
+                for k in -1..=1 {
+                    let key = [x.saturating_add(i), y.saturating_add(j), z.saturating_add(k)];
+                    if let Some(points) = grid.get_mut(&key) {
+                        if let Some(n) = points.iter().position(|&p| len3(sub3(p,q)) < eps) {
+                            points.swap_remove(n);
+                            matched = true;
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched { return false; }
+    }
+    true
+}
+
+fn combine_pattern(instances: Vec<SolidMesh>) -> Result<SolidMesh, String> {
+    const EPS: f64 = 1e-5;
+    let bounds: Vec<_> = instances.iter().map(|m| {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &m.positions {
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        (lo,hi)
+    }).collect();
+    let mut overlap = false;
+    for (i, &(lo, hi)) in bounds.iter().enumerate() {
+        for (j, &(min, max)) in bounds[..i].iter().enumerate() {
+            if (0..3).all(|k| (lo[k]-min[k]).abs() < EPS && (hi[k]-max[k]).abs() < EPS)
+                && same_vertices(&instances[i], &instances[j], EPS) {
+                return Err("pattern produces coincident duplicate solids".into());
+            }
+            overlap |= (0..3).all(|k| lo[k] <= max[k] && min[k] <= hi[k]);
+        }
+    }
+    if !overlap { return Ok(merge_meshes(&instances)); }
+    let mut iter = instances.into_iter();
+    let mut acc = iter.next().ok_or("empty pattern")?;
+    for inst in iter {
+        acc = csg_boolean(&acc, &inst, CsgOp::Union);
+        crate::checked_metrics(&acc)?;
+    }
+    Ok(acc)
+}
+
+fn pattern_count(count: usize) -> Result<usize, String> {
+    match count {
+        0 => Err("pattern count must be at least 1".into()),
+        1..=64 => Ok(count),
+        _ => Err("solid pattern count exceeds maximum (64)".into()),
+    }
+}
+
+const MIN_PRIMITIVE_DIM_MM: f64 = 1e-4;
+pub(crate) const MAX_CELLS: usize = 250_000;
+
 pub fn evaluate_feature(feat: &SolidFeature) -> Result<SolidMesh, String> {
+    let dimensions: &[f64] = match feat {
+        SolidFeature::Box { width, depth, height, .. } => &[*width, *depth, *height],
+        SolidFeature::Cylinder { radius, height, .. } => &[*radius, *height],
+        SolidFeature::Cone { r_bottom, r_top, height, .. } => {
+            if !r_bottom.is_finite() || !r_top.is_finite() || *r_bottom < 0.0 || *r_top < 0.0
+                || (*r_bottom == 0.0 && *r_top == 0.0)
+            {
+                return Err("cone requires non-negative finite radii and at least one positive radius".into());
+            }
+            if [*r_bottom, *r_top].iter().any(|&r| r != 0.0 && r < MIN_PRIMITIVE_DIM_MM) {
+                return Err("cone radius below precision (1e-4 mm)".into());
+            }
+            &[*height]
+        }
+        SolidFeature::Sphere { radius, .. } => &[*radius],
+        _ => &[],
+    };
+    if dimensions.iter().any(|d| !d.is_finite() || *d < MIN_PRIMITIVE_DIM_MM) {
+        return Err("primitive dimensions must be positive and finite (minimum 1e-4 mm)".into());
+    }
+    // Bound computed grid sizes before loops, capacity arithmetic and BSP expansion.
+    let cells = match feat {
+        SolidFeature::Sphere { segments, .. } => (*segments).max(12).saturating_mul((segments / 2).max(8)),
+        SolidFeature::Cylinder { segments, .. } | SolidFeature::Cone { segments, .. } => *segments,
+        SolidFeature::Revolve { segments, profile_rz, .. } => (*segments).max(12).saturating_mul(profile_rz.len()),
+        SolidFeature::Loft { divs_u, divs_v, profiles } => (*divs_u).max(20).saturating_mul((*divs_v).max(12).max(profiles.len())),
+        SolidFeature::Sweep { divs_u, divs_v, .. } => (*divs_u).max(20).saturating_mul((*divs_v).max(16)),
+        _ => 0,
+    };
+    if cells > MAX_CELLS {
+        return Err("solid tessellation budget exceeded".into());
+    }
     match feat {
         SolidFeature::Box { width, depth, height, center } => {
             Ok(make_box(*width, *depth, *height, *center))
@@ -618,52 +941,84 @@ pub fn evaluate_feature(feat: &SolidFeature) -> Result<SolidMesh, String> {
         SolidFeature::Sweep { profile, rail, divs_u, divs_v } => {
             nurbs_sweep(profile, rail, *divs_u, *divs_v)
         }
-        SolidFeature::Union { a, b } => {
+        SolidFeature::Union { a, b } | SolidFeature::Subtract { a, b } | SolidFeature::Intersect { a, b } => {
+            let op = match feat {
+                SolidFeature::Union { .. } => CsgOp::Union,
+                SolidFeature::Subtract { .. } => CsgOp::Subtract,
+                _ => CsgOp::Intersect,
+            };
             let ma = evaluate_feature(a)?;
             let mb = evaluate_feature(b)?;
-            Ok(csg_boolean(&ma, &mb, CsgOp::Union))
-        }
-        SolidFeature::Subtract { a, b } => {
-            let ma = evaluate_feature(a)?;
-            let mb = evaluate_feature(b)?;
-            Ok(csg_boolean(&ma, &mb, CsgOp::Subtract))
-        }
-        SolidFeature::Intersect { a, b } => {
-            let ma = evaluate_feature(a)?;
-            let mb = evaluate_feature(b)?;
-            Ok(csg_boolean(&ma, &mb, CsgOp::Intersect))
+            let result = csg_boolean(&ma, &mb, op);
+            // A later union must not mask an invalid intermediate boolean.
+            crate::checked_metrics(&result)?;
+            Ok(result)
         }
         SolidFeature::Translate { target, offset } => {
+            let offset_sq = dot3(*offset, *offset);
+            if !offset_sq.is_finite() || offset_sq <= 1e-18 {
+                return Err("translate offset must be finite and non-zero".into());
+            }
             let m = evaluate_feature(target)?;
             Ok(transform_mesh(&m, |p| add3(p, *offset)))
         }
         SolidFeature::Rotate { target, axis, angle_deg } => {
+            let axis_sq = dot3(*axis, *axis);
+            if !angle_deg.is_finite() || !axis_sq.is_finite() || axis_sq <= 1e-18 {
+                return Err("rotation requires a finite angle and non-zero finite axis".into());
+            }
             let m = evaluate_feature(target)?;
             let rad = angle_deg.to_radians();
             Ok(transform_mesh(&m, |p| rotate_point_axis(p, *axis, rad)))
         }
         SolidFeature::LinearPattern { target, step, count } => {
+            let n = pattern_count(*count)?;
+            if n > 1 && len3(*step) < 1e-6 {
+                return Err("linear pattern step must be non-zero when count > 1".into());
+            }
+            if step.iter().any(|v| !v.is_finite()) {
+                return Err("linear pattern step must be finite".into());
+            }
             let base = evaluate_feature(target)?;
-            let n = (*count).clamp(1, 64);
+            if base.indices.len().saturating_mul(n) > MAX_CELLS * 4 {
+                return Err("solid pattern budget exceeded".into());
+            }
             let mut instances = Vec::with_capacity(n);
             for i in 0..n {
                 let off = scale3(*step, i as f64);
                 instances.push(transform_mesh(&base, |p| add3(p, off)));
             }
-            Ok(merge_meshes(&instances))
+            combine_pattern(instances)
         }
         SolidFeature::CircularPattern { target, axis, count, total_angle_deg } => {
+            let n = pattern_count(*count)?;
+            if !total_angle_deg.is_finite() || *total_angle_deg == 0. || total_angle_deg.abs() > 360. {
+                return Err("circular pattern angle must be non-zero and at most 360 degrees".into());
+            }
+            if n > 1 && total_angle_deg.abs() < 1e-6 {
+                return Err("circular pattern angle below precision".into());
+            }
+            let axis_sq = dot3(*axis, *axis);
+            if !axis_sq.is_finite() || axis_sq <= 1e-18 {
+                return Err("circular pattern requires a non-zero finite axis".into());
+            }
             let base = evaluate_feature(target)?;
-            let n = (*count).clamp(1, 64);
+            if base.indices.len().saturating_mul(n) > MAX_CELLS * 4 {
+                return Err("solid pattern budget exceeded".into());
+            }
             let step_rad = total_angle_deg.to_radians() / n as f64;
             let mut instances = Vec::with_capacity(n);
             for i in 0..n {
                 let ang = step_rad * i as f64;
                 instances.push(transform_mesh(&base, |p| rotate_point_axis(p, *axis, ang)));
             }
-            Ok(merge_meshes(&instances))
+            combine_pattern(instances)
         }
         SolidFeature::Mirror { target, plane_point, plane_normal } => {
+            let normal_sq = dot3(*plane_normal, *plane_normal);
+            if !plane_point.iter().all(|v| v.is_finite()) || !normal_sq.is_finite() || normal_sq <= 1e-18 {
+                return Err("mirror requires a finite point and non-zero finite normal".into());
+            }
             let base = evaluate_feature(target)?;
             Ok(mirror_mesh(&base, *plane_point, *plane_normal))
         }

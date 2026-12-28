@@ -24,7 +24,12 @@ fn sample_drawing() -> CadDrawing {
                 locked: false,
             },
         ],
-        blocks: vec![],
+        blocks: vec![cad_io::CadBlockDef {
+            name: "BOLT_M6".into(), base: [0., 0.], entity_count: 1,
+            entities: vec![CadEntity::Circle {
+                handle: "AB".into(), layer: "WALLS".into(), color: None, center: [0., 0.], radius: 3.,
+            }],
+        }],
         entities: vec![
             CadEntity::Line {
                 handle: "10".to_string(),
@@ -111,10 +116,14 @@ fn sample_drawing() -> CadDrawing {
                 layer: "DIMS".to_string(),
                 color: None,
                 dim_kind: "linear".to_string(),
+                ordinate_x: false,
+                rotation: 0.0,
                 definition: [120.0, -10.0],
                 text_at: [60.0, -10.0],
                 p13: Some([0.0, 0.0]),
                 p14: Some([120.0, 0.0]),
+                p15: None,
+                p16: None,
                 text: "120.00".to_string(),
                 measurement: Some(120.0),
             },
@@ -128,6 +137,7 @@ fn sample_drawing() -> CadDrawing {
                 rotation: 0.0,
                 width_factor: 1.0,
                 shx_width: 0.0,
+                flags: 0,
             },
             CadEntity::MText {
                 handle: "1A".to_string(),
@@ -149,7 +159,7 @@ fn sample_drawing() -> CadDrawing {
 #[test]
 fn dxf_round_trip_preserves_modern_entities() {
     let src = sample_drawing();
-    let dxf = export_dxf_string(&src);
+    let dxf = export_dxf_string(&src).unwrap();
     assert!(dxf.contains("LWPOLYLINE") && dxf.contains("SPLINE") && dxf.contains("HATCH"));
     let parsed = import_dxf_bytes(dxf.as_bytes()).expect("dxf import failed");
     assert!(parsed.entity_counts.get("LINE").copied().unwrap_or(0) >= 1);
@@ -255,4 +265,113 @@ END-ISO-10303-21;
     assert_eq!(ast.face_count, 1);
     assert_eq!(ast.point_count, 1);
     assert_eq!(ast.entity_count, 5);
+}
+
+#[test]
+fn step_rejects_unbounded_depth_overflow_and_truncated_tokens() {
+    let nested = format!("DATA;#1=X({}1{});ENDSEC;", "(".repeat(80), ")".repeat(80));
+    for input in [nested.as_str(), "DATA;#1=X(1.E999);", "DATA;/*", "DATA;'bad", "DATA;.BAD"] {
+        assert!(parse_step_ast(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn non_ascii_six_byte_color_does_not_split_utf8() {
+    let mut d = sample_drawing();
+    d.layers[0].color_hex = Some("#一二".into());
+    let out = export_dxf_string(&d).unwrap();
+    assert_eq!(import_dxf_bytes(out.as_bytes()).unwrap().entities.len(), d.entities.len());
+}
+
+#[test]
+fn block_geometry_base_and_units_survive_export_and_unknowns_fail_closed() {
+    let mut d = sample_drawing();
+    d.units = "inches".into();
+    let name = d.entities.iter().find_map(|ent| match ent {
+        CadEntity::Insert { block_name, .. } => Some(block_name.clone()),
+        _ => None,
+    }).unwrap();
+    d.blocks[0] = cad_io::CadBlockDef {
+        name: name.clone(), base: [2., 3.], entity_count: 1, entities: vec![d.entities[0].clone()],
+    };
+    let text = export_dxf_string(&d).unwrap();
+    for parsed in [import_dxf_bytes(text.as_bytes()).unwrap(),
+                   import_dwg_bytes(&export_dwg_bytes(&d, 2018).unwrap()).unwrap()] {
+        assert_eq!(parsed.units, "inches");
+        let block = parsed.blocks.iter().find(|b| b.name == name).unwrap();
+        assert_eq!(block.base, [2., 3.]);
+        assert!(matches!(block.entities.as_slice(), [CadEntity::Line { end: [120., 0.], .. }]));
+    }
+    d.entities.push(CadEntity::Unknown { handle: "ff".into(), layer: "0".into(), dxf_type: "PROXY".into() });
+    assert!(export_dxf_string(&d).unwrap_err().contains("PROXY"));
+    assert!(export_dwg_bytes(&d, 2018).unwrap_err().contains("PROXY"));
+}
+
+#[test]
+fn missing_insert_target_rejects_dxf_and_dwg_including_nested_inserts() {
+    let mut drawing = sample_drawing();
+    drawing.blocks.clear();
+    for nested in [false, true] {
+        if nested {
+            drawing.blocks.push(cad_io::CadBlockDef {
+                name: "assembly".into(), base: [0., 0.], entity_count: drawing.entities.len(),
+                entities: std::mem::take(&mut drawing.entities),
+            });
+        }
+        assert!(export_dxf_string(&drawing).unwrap_err().contains("missing block 'BOLT_M6'"));
+        assert!(export_dwg_bytes(&drawing, 2018).unwrap_err().contains("missing block 'BOLT_M6'"));
+    }
+}
+
+#[test]
+fn r10_step_requires_complete_sections_and_valid_records() {
+    let valid = "ISO-10303-21;HEADER;ENDSEC;DATA;#1=X();ENDSEC;END-ISO-10303-21;";
+    assert_eq!(parse_step_ast(valid).unwrap().entity_count, 1);
+    let mut accepted = Vec::new();
+    for (from, to) in [
+        ("ISO-10303-21;", ""), ("HEADER;", ""), ("HEADER;", "HEADER"),
+        ("ENDSEC;DATA;", "DATA;"), ("DATA;", ""), ("#1=X();", ""),
+        ("#1=X();", "#1=;"), ("#1=X();", "#1 X();"), ("#1=X();", "#1=42;"),
+        ("#1=X();", "#1=X()"), ("#1=X();", "#1=();"), ("#1=X();", "#1=@X();"),
+        ("ENDSEC;END-ISO-10303-21;", "END-ISO-10303-21;"),
+        ("END-ISO-10303-21;", ""), ("END-ISO-10303-21;", "END-ISO-10303-21"),
+        ("END-ISO-10303-21;", "END-ISO-10303-21;X;"),
+    ] {
+        let input = valid.replacen(from, to, 1);
+        if parse_step_ast(&input).is_ok() {
+            accepted.push(input);
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:#?}");
+}
+
+#[test]
+fn r11_step_enumeration_cannot_swallow_the_next_entity() {
+    let bracket = include_str!("../../../fixtures/step/l_bracket_ap242.step");
+    for step in [
+        bracket,
+        include_str!("../../../fixtures/step/l_bracket_ap214.step"),
+        include_str!("../../../fixtures/step/flanged_housing_shell_ap242.step"),
+        include_str!("../../../fixtures/step/stepped_shaft_revolve_ap242.step"),
+    ] {
+        let records = step
+            .lines()
+            .filter_map(|line| line.strip_prefix('#')?.split_once('='))
+            .filter(|(id, _)| id.trim().parse::<u64>().is_ok())
+            .count();
+        assert_eq!(parse_step_ast(step).unwrap().entity_count, records);
+    }
+    let broken = bracket
+        .replacen("#32,.T.);", "#32,.T);", 1)
+        .replacen("#19,.T.);", "#19,T.);", 1);
+    assert!(broken.contains("#32,.T);") && broken.contains("#19,T.);"));
+    for input in [
+        broken,
+        bracket.replacen("#32,.T.", "#32,..", 1),
+        bracket.replacen("#32,.T.", "#32,.1T.", 1),
+        bracket.replacen("#32,.T.", "#32,.T-F.", 1),
+    ] {
+        let parsed = parse_step_ast(&input).map(|ast| ast.entity_count);
+        assert_eq!(parsed, Err("malformed STEP enumeration token".into()));
+    }
 }

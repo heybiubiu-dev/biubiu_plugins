@@ -116,12 +116,20 @@ pub enum CadEntity {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
         dim_kind: String,
+        #[serde(default)]
+        ordinate_x: bool,
+        #[serde(default)]
+        rotation: f64,
         definition: [f64; 2],
         text_at: [f64; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p13: Option<[f64; 2]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p14: Option<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p15: Option<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p16: Option<[f64; 2]>,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         measurement: Option<f64>,
@@ -138,6 +146,8 @@ pub enum CadEntity {
         width_factor: f64,
         #[serde(default)]
         shx_width: f64,
+        #[serde(default)]
+        flags: u16,
     },
     MText {
         handle: String,
@@ -176,6 +186,10 @@ pub struct CadLayer {
 pub struct CadBlockDef {
     pub name: String,
     pub entity_count: usize,
+    #[serde(default)]
+    pub base: [f64; 2],
+    #[serde(default)]
+    pub entities: Vec<CadEntity>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,7 +217,7 @@ fn color_to_hex(c: &MitColor) -> Option<String> {
 
 fn parse_hex_color(hex: &str) -> Option<MitColor> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if s.len() != 6 || !s.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -347,27 +361,12 @@ pub fn drafting_to_cad_drawing(
         })
         .collect();
 
-    let blocks: Vec<CadBlockDef> = d
-        .tables
-        .blocks
-        .iter()
-        .map(|b| CadBlockDef {
-            name: b.name.clone(),
-            entity_count: b.entities.len(),
-        })
-        .collect();
-
-    let mut entities = Vec::new();
     let mut entity_counts: BTreeMap<String, usize> = BTreeMap::new();
-
-    for e in d.model.iter() {
+    let mut map_entity = |e: &Entity| {
         let h = handle_hex(e.handle);
         let layer = layer_name(d, e.common.layer);
         let color = color_to_hex(&e.common.color);
-        let type_name = e.kind.dxf_name().to_string();
-        *entity_counts.entry(type_name.clone()).or_insert(0) += 1;
-
-        let mapped = match &e.kind {
+        match &e.kind {
             EntityKind::Line(l) => CadEntity::Line {
                 handle: h,
                 layer,
@@ -451,10 +450,23 @@ pub fn drafting_to_cad_drawing(
                 layer,
                 color,
                 dim_kind: format!("{:?}", dm.kind).to_ascii_lowercase(),
+                ordinate_x: dm.ordinate_x,
+                // For ordinates, the UCS is stored as the negative horizontal
+                // direction (DXF 51, degrees), not a linear dimension angle (50).
+                rotation: if dm.kind == DimKind::Ordinate {
+                    dm.extra.iter().find(|g| g.0 == 51)
+                        .and_then(|g| g.1.trim().parse::<f64>().ok())
+                        .filter(|angle| angle.is_finite())
+                        .map_or(dm.rotation, |degrees| -degrees.to_radians())
+                } else {
+                    dm.rotation
+                },
                 definition: dm.definition,
                 text_at: dm.text_at,
                 p13: dm.p13,
                 p14: dm.p14,
+                p15: dm.p15,
+                p16: dm.p16,
                 text: dm.text.clone(),
                 measurement: dm.measurement,
             },
@@ -467,6 +479,7 @@ pub fn drafting_to_cad_drawing(
                 shx_width: measure_shx_width(&t.text, t.height, t.width_factor),
                 text: t.text.clone(),
                 rotation: t.rotation,
+                flags: t.flags.into(),
                 width_factor: t.width_factor,
             },
             EntityKind::MText(mt) => CadEntity::MText {
@@ -499,13 +512,22 @@ pub fn drafting_to_cad_drawing(
                     dxf_type,
                 }
             }
-        };
-        entities.push(mapped);
-    }
+        }
+    };
+    let blocks = d.tables.blocks.iter().map(|b| CadBlockDef {
+        name: b.name.clone(),
+        entity_count: b.entities.len(),
+        base: b.base,
+        entities: b.entities.iter().map(|e| map_entity(e)).collect(),
+    }).collect();
+    let entities = d.model.iter().map(|e| {
+        *entity_counts.entry(e.kind.dxf_name().to_string()).or_default() += 1;
+        map_entity(e)
+    }).collect();
 
     CadDrawing {
         version: version_label,
-        units: format!("{:?}", d.header.units.unit).to_ascii_lowercase(),
+        units: mitcad_drafting::units::unit_name(d.header.units.unit).to_string(),
         layers,
         blocks,
         entities,
@@ -562,8 +584,17 @@ fn parse_dim_kind(s: &str) -> DimKind {
     }
 }
 
-pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
+pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Result<Drafting, String> {
     let mut d = Drafting::new();
+    let unit = match drawing.units.as_str() {
+        "mm" => "millimeters",
+        "cm" => "centimeters",
+        "m" => "meters",
+        "in" => "inches",
+        other => other,
+    };
+    d.header_mut().units.unit = mitcad_drafting::units::unit_by_name(unit)
+        .ok_or_else(|| format!("unsupported drawing unit '{unit}'"))?;
     let default_text_style = d
         .tables
         .text_styles
@@ -582,15 +613,41 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
     for l in &drawing.layers {
         let lh = ensure_layer(&mut d, &l.name, l.color_hex.as_deref());
         if let Some(entry) = d.tables_mut().layers.get_mut(lh) {
+            if let Some(color) = l.color_hex.as_deref().and_then(parse_hex_color) {
+                entry.color = color;
+            }
             entry.frozen = l.frozen;
             entry.locked = l.locked;
         }
     }
 
-    for ent in &drawing.entities {
+    // Reserve every handle before resolving nested INSERTs, including forward references.
+    let mut block_handles = std::collections::BTreeMap::new();
+    for block in &drawing.blocks {
+        if block.entities.len() != block.entity_count {
+            return Err(format!("incomplete block definition '{}'", block.name));
+        }
+        let handle = d.next_handle();
+        d.tables_mut().blocks.insert(mitcad_drafting::tables::BlockDef::new(handle, &block.name, block.base));
+        if block_handles.insert(block.name.as_str(), handle).is_some() {
+            return Err(format!("duplicate block definition '{}'", block.name));
+        }
+    }
+    for block in &drawing.blocks {
+        let handle = block_handles[block.name.as_str()];
+        write_entities(&mut d, &block_handles, &block.entities, default_text_style, default_dim_style)?;
+        let contents = std::mem::take(&mut d.model);
+        d.tables_mut().blocks.get_mut(handle).ok_or("missing block")?.entities = contents;
+    }
+    write_entities(&mut d, &block_handles, &drawing.entities, default_text_style, default_dim_style)?;
+    Ok(d)
+}
+
+fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&str, Handle>, entities: &[CadEntity], default_text_style: Handle, default_dim_style: Handle) -> Result<(), String> {
+    for ent in entities {
         match ent {
             CadEntity::Line { layer, color, start, end, .. } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -601,7 +658,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 );
             }
             CadEntity::Arc { layer, color, center, radius, start_angle, end_angle, .. } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -614,7 +671,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 );
             }
             CadEntity::Circle { layer, color, center, radius, .. } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -625,7 +682,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 );
             }
             CadEntity::LwPolyline { layer, color, vertices, closed, width, .. } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 let mut pl = MitPolyline::new(
                     vertices
                         .iter()
@@ -651,7 +708,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 end_param,
                 ..
             } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -674,7 +731,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 closed,
                 ..
             } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -689,7 +746,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 );
             }
             CadEntity::Hatch { layer, color, pattern, solid, scale, angle, loops, .. } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 let mit_loops = loops
                     .iter()
                     .map(|verts| mitcad_drafting::entity::HatchLoop {
@@ -737,15 +794,9 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 rotation,
                 ..
             } => {
-                let block_handle = if let Some(b) = d.tables.blocks.iter().find(|b| b.name == *bname) {
-                    b.handle
-                } else {
-                    let bh = d.next_handle();
-                    let blk = mitcad_drafting::tables::BlockDef::new(bh, bname, [0.0, 0.0]);
-                    d.tables_mut().blocks.insert(blk);
-                    bh
-                };
-                let c = make_common(&mut d, layer, color.as_deref());
+                let block_handle = *block_handles.get(bname.as_str())
+                    .ok_or_else(|| format!("INSERT references missing block '{bname}'"))?;
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -767,15 +818,19 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 layer,
                 color,
                 dim_kind,
+                ordinate_x,
+                rotation,
                 definition,
                 text_at,
                 p13,
                 p14,
+                p15,
+                p16,
                 text,
                 measurement,
                 ..
             } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -785,9 +840,9 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                         text_at: *text_at,
                         p13: *p13,
                         p14: *p14,
-                        p15: None,
-                        p16: None,
-                        rotation: 0.0,
+                        p15: *p15,
+                        p16: *p16,
+                        rotation: *rotation,
                         oblique: 0.0,
                         text_rotation: 0.0,
                         text: text.clone(),
@@ -795,9 +850,13 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                         block: None,
                         measurement: *measurement,
                         leader_length: 0.0,
-                        ordinate_x: false,
+                        ordinate_x: *ordinate_x,
                         text_moved: false,
-                        extra: Vec::new(),
+                        extra: if dim_kind.eq_ignore_ascii_case("ordinate") && *rotation != 0.0 {
+                            vec![mitcad_drafting::RawGroup(51, (-rotation.to_degrees()).to_string())]
+                        } else {
+                            Vec::new()
+                        },
                         links: Vec::new(),
                     })),
                 );
@@ -810,9 +869,10 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 text,
                 rotation,
                 width_factor,
+                flags,
                 ..
             } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -827,7 +887,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                         style: default_text_style,
                         halign: 0,
                         valign: 0,
-                        flags: 0,
+                        flags: u8::try_from(*flags).map_err(|_| "invalid text flags")?,
                     }),
                 );
             }
@@ -841,7 +901,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                 rotation,
                 ..
             } => {
-                let c = make_common(&mut d, layer, color.as_deref());
+                let c = make_common(d, layer, color.as_deref());
                 d.add(
                     &SpaceId::Model,
                     c,
@@ -861,10 +921,12 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Drafting {
                     }),
                 );
             }
-            CadEntity::Unknown { .. } => {}
+            CadEntity::Unknown { handle, dxf_type, .. } => {
+                return Err(format!("cannot export unsupported entity {dxf_type} ({handle})"));
+            }
         }
     }
-    d
+    Ok(())
 }
 
 // Keep unused Entity import warning-free in case tests reference it directly.

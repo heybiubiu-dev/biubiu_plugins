@@ -45,9 +45,22 @@ pub struct SolidBuildResult {
     pub section_loops_2d: Vec<Vec<[f64; 2]>>,
 }
 
+pub fn checked_metrics(mesh: &SolidMesh) -> Result<SolidMetrics, String> {
+    if mesh.indices.iter().flatten().any(|&i| i as usize >= mesh.positions.len()) {
+        return Err("mesh index out of range".into());
+    }
+    let metrics = compute_metrics(mesh);
+    if mesh.positions.is_empty() || mesh.indices.is_empty() || !metrics.is_watertight
+        || !metrics.area_mm2.is_finite() || !metrics.volume_mm3.is_finite() || metrics.volume_mm3 <= 0.0
+    {
+        return Err("expected a non-empty watertight solid with positive volume".into());
+    }
+    Ok(metrics)
+}
+
 pub fn build_solid(req: &SolidBuildRequest) -> Result<SolidBuildResult, String> {
     let mesh = evaluate_feature(&req.feature)?;
-    let metrics = compute_metrics(&mesh);
+    let metrics = checked_metrics(&mesh)?;
     let section_loops_2d = req
         .section_plane
         .as_ref()

@@ -1,8 +1,9 @@
+import { resolveNodeMesh } from "./wasm-bridge.js";
 import type { DomainLintContribution, DomainLintFinding } from "@biubiu/plugin-sdk";
 import { detectTier2Promotion, verifyCadDocument } from "@heybiubiu/cad-dsl";
 import { tCad } from "./i18n.js";
 import { getTier2Status } from "./tier2-bridge.js";
-import { SHEET_DIMENSIONS_MM, type CadMesh3D, type CadSheetSize } from "./types.js";
+import { sheetDimensions, type CadMesh3D, type CadSheetSize } from "./types.js";
 
 interface WalkNode {
   id: string;
@@ -50,7 +51,7 @@ export const cadLint: DomainLintContribution = {
 
       if (n.nodeType === "cad_sheet") {
         const sizeKey = (props.sheetSize as CadSheetSize) || "A3";
-        const [defW, defH] = SHEET_DIMENSIONS_MM[sizeKey] ?? SHEET_DIMENSIONS_MM.A3;
+        const [defW, defH] = sheetDimensions(sizeKey, props.orientation === "portrait" ? "portrait" : "landscape");
         const w = Number(n.width ?? defW);
         const h = Number(n.height ?? defH);
         if (w < 100 || h < 100) {
@@ -63,7 +64,7 @@ export const cadLint: DomainLintContribution = {
             scaleRatio: unitSystem.scaleRatio,
           });
         }
-        const solid = props.solid as CadMesh3D | undefined;
+        const solid = (props.features === undefined ? props.solid ?? props.metrics : resolveNodeMesh(props)) as CadMesh3D | undefined;
         if (solid) {
           if (!solid.isWatertight) {
             findings.push({
@@ -105,7 +106,7 @@ export const cadLint: DomainLintContribution = {
       }
 
       if (n.nodeType === "cad_solid_view") {
-        const mesh = props.mesh as CadMesh3D | undefined;
+        const mesh = (props.features === undefined ? props.mesh ?? props.metrics : resolveNodeMesh(props)) as CadMesh3D | undefined;
         if (mesh) {
           if (!mesh.isWatertight) {
             findings.push({

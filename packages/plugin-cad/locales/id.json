@@ -34,6 +34,8 @@
   "tier2.checksum_mismatch": "Verifikasi SHA-256 Tier-2 OCCT WASM gagal. Pemuatan ditolak.",
   "tier2.step_export_unavailable": "Ekspor solid STEP memerlukan modul opsional Tier-2 OCCT B-Rep. Gunakan STL, 3MF, DWG, atau DXF dari kernel MIT Tier-1, atau pasang @heybiubiu/cad-brep-occt.",
   "wasm.unavailable": "Kernel Rust WASM Tier-1 (cad_core_wasm.wasm) belum dimuat di lingkungan ini.",
+  "diag.view_overlap": "Tampilan {view} bertumpang tindih dengan tampilan lain.",
+  "diag.view_overflow": "Tampilan {view} ({widthMm} × {heightMm} mm) melebihi area yang tersedia di lembar.",
   "diag.unsupported_entity": "Entitas {entityType} tidak didukung (handle {handle}) pada layer {layer}: {reason}",
   "diag.proxy_decoded": "Entitas proxy arsitektur {entityType} pada layer {layer} berhasil didekode melalui kode grup bersih.",
   "diag.missing_xref": "Referensi eksternal '{name}' tidak terikat dan hanya disimpan sebagai metadata.",
@@ -63,5 +65,13 @@
   "bom.col_qty": "Jml",
   "bom.col_dimensions": "Dimensi (mm)",
   "bom.col_volume": "Volume (mm³)",
-  "bom.col_notes": "Catatan"
+  "bom.col_notes": "Catatan",
+  "solid.closed": "kedap",
+  "solid.open": "terbuka",
+  "exporter.no_solid": "Tidak ada solid 3D untuk diekspor sebagai {format}.",
+  "exporter.no_2d_geometry": "Tidak ada geometri 2D untuk diekspor.",
+  "exporter.multiple_solids_unsupported": "Ekspor STEP hanya mendukung satu benda padat.",
+  "sheet.view.left": "KIRI",
+  "sheet.view.back": "BELAKANG",
+  "sheet.view.bottom": "BAWAH"
 }

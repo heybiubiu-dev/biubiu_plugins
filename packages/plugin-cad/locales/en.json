@@ -34,6 +34,8 @@
   "tier2.checksum_mismatch": "Tier-2 OCCT WASM SHA-256 verification failed. Refusing to load untrusted binary.",
   "tier2.step_export_unavailable": "STEP solid export requires the optional Tier-2 OCCT B-Rep module. Use STL, 3MF, DWG, or DXF from Tier-1 MIT kernel, or install @heybiubiu/cad-brep-occt.",
   "wasm.unavailable": "Tier-1 Rust WASM kernel (cad_core_wasm.wasm) is not loaded in this environment.",
+  "diag.view_overlap": "View {view} overlaps another view.",
+  "diag.view_overflow": "View {view} ({widthMm} × {heightMm} mm) exceeds the available sheet area.",
   "diag.unsupported_entity": "Unsupported entity {entityType} (handle {handle}) on layer {layer}: {reason}",
   "diag.proxy_decoded": "Decoded architectural proxy entity {entityType} on layer {layer} via clean-room group codes.",
   "diag.missing_xref": "External reference '{name}' is unbound and was preserved as metadata only.",
@@ -63,5 +65,13 @@
   "bom.col_qty": "Qty",
   "bom.col_dimensions": "Dimensions (mm)",
   "bom.col_volume": "Volume (mm³)",
-  "bom.col_notes": "Notes"
+  "bom.col_notes": "Notes",
+  "solid.closed": "watertight",
+  "solid.open": "open",
+  "exporter.no_solid": "No 3D solid to export as {format}.",
+  "exporter.no_2d_geometry": "No 2D geometry to export.",
+  "exporter.multiple_solids_unsupported": "STEP export supports only one solid.",
+  "sheet.view.left": "LEFT",
+  "sheet.view.back": "BACK",
+  "sheet.view.bottom": "BOTTOM"
 }

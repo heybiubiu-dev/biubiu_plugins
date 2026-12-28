@@ -1,4 +1,4 @@
-import { isCadLengthUnit, LENGTH_UNIT_TO_MM } from "./units.js";
+import { isCadLengthUnit, LENGTH_UNIT_TO_MM, toMillimeters } from "./units.js";
 
 export type CadScalarValue = number | boolean | string;
 
@@ -311,6 +311,7 @@ class ExprParser {
     const tok = this.consume();
     if (tok.kind === "number") {
       const value = Number(tok.text);
+      if (!Number.isFinite(value)) throw new RangeError("Non-finite expression literal");
       return tok.unit === undefined ? { kind: "number", value } : { kind: "number", value, unit: tok.unit };
     }
     if (tok.kind === "var") {
@@ -319,7 +320,6 @@ class ExprParser {
     if (tok.kind === "ident") {
       if (tok.text === "true") return { kind: "boolean", value: true };
       if (tok.text === "false") return { kind: "boolean", value: false };
-      if (tok.text === "PI" || tok.text === "pi") return { kind: "number", value: Math.PI };
       if (this.match("punct", "(")) {
         const args: ExprAst[] = [];
         if (!this.match("punct", ")")) {
@@ -332,6 +332,7 @@ class ExprParser {
         }
         return { kind: "call", name: tok.text.toLowerCase(), args };
       }
+      if (tok.text === "PI" || tok.text === "pi") return { kind: "number", value: Math.PI };
       throw new SyntaxError(`Unexpected identifier "${tok.text}" (use "$${tok.text}" for variable references)`);
     }
     if (tok.kind === "punct" && tok.text === "(") {
@@ -395,7 +396,7 @@ export function evaluateExpressionAst(
     case "number": {
       if (ast.unit === undefined) return ast.value;
       if (isCadLengthUnit(ast.unit)) {
-        return ast.value * LENGTH_UNIT_TO_MM[ast.unit];
+        return toMillimeters(ast.value, ast.unit);
       }
       if (ast.unit === "rad") {
         return (ast.value * 180) / Math.PI;
@@ -405,7 +406,7 @@ export function evaluateExpressionAst(
     case "boolean":
       return ast.value;
     case "var": {
-      if (!(ast.name in env)) {
+      if (!Object.hasOwn(env, ast.name)) {
         throw new ReferenceError(`Undefined variable "$${ast.name}"`);
       }
       const val = env[ast.name];
@@ -576,9 +577,92 @@ export function evaluateExpressionAst(
 
 export interface EvaluableVariableDef {
   readonly value: number | boolean | string;
-  readonly unit?: "mm" | "cm" | "m" | "in" | "deg" | "rad";
+  readonly unit?: "mm" | "cm" | "m" | "in" | "deg" | "rad" | "scalar" | "count" | "none";
   readonly min?: number;
   readonly max?: number;
+}
+
+// Explicit angles and evaluated angular references are already in degrees.
+// A bare product/quotient is a single radian quantity, not radians per factor.
+const DEGREE_RESULTS = new Set(["deg", "asin", "acos", "atan", "atan2"]);
+const ANGLE_PRESERVING = new Set(["abs", "min", "max", "clamp", "hypot"]);
+const ANGLE_ARGUMENT = new Set(["sin", "cos", "tan", "rad"]);
+const COMPARISONS = new Set(["==", "!=", "<", "<=", ">", ">="]);
+
+// Classify the result, not just the presence of an angle below it. Ratios,
+// comparisons and trig calls consume angles without returning an angle.
+function angleResult(ast: ExprAst, angles: ReadonlySet<string>): boolean {
+  const angle = (node: ExprAst) => angleResult(node, angles);
+  switch (ast.kind) {
+    case "number": return ast.unit === "rad" || ast.unit === "deg";
+    case "boolean": return false;
+    case "var": return angles.has(ast.name);
+    case "unary": return ast.op !== "!" && angle(ast.operand);
+    case "ternary": return angle(ast.consequent) || angle(ast.alternate);
+    case "binary":
+      if (ast.op === "/") return angle(ast.left) && !angle(ast.right);
+      return ["+", "-", "*", "%"].includes(ast.op) && (angle(ast.left) || angle(ast.right));
+    case "call": return DEGREE_RESULTS.has(ast.name) ||
+      (ANGLE_PRESERVING.has(ast.name) && ast.args.some(angle));
+  }
+}
+
+function convertRadExpr(ast: ExprAst, expected: "angle" | "scalar", angles: ReadonlySet<string>): ExprAst {
+  const angle = (node: ExprAst) => convertRadExpr(node, "angle", angles);
+  const scalar = (node: ExprAst) => convertRadExpr(node, "scalar", angles);
+  const deg = (node: ExprAst): ExprAst => ({kind:"call", name:"deg", args:[node]});
+  const angular = expected === "angle";
+  const convert = angular ? angle : scalar;
+  const mismatch = () => { throw new RangeError("DIMENSION_MISMATCH: invalid angular expression"); };
+
+  switch (ast.kind) {
+    case "number": case "var":
+      if (angleResult(ast, angles)) {
+        if (!angular) mismatch();
+        return ast;
+      }
+      return angular ? deg(ast) : ast;
+    case "boolean": return ast;
+    case "unary": return {...ast, operand:ast.op === "!" ? scalar(ast.operand) : convert(ast.operand)};
+    case "ternary": return {...ast, test:scalar(ast.test),
+      consequent:convert(ast.consequent), alternate:convert(ast.alternate)};
+    case "call": {
+      if (DEGREE_RESULTS.has(ast.name)) {
+        if (!angular) mismatch();
+        return {...ast, args:ast.args.map(scalar)};
+      }
+      if (ANGLE_PRESERVING.has(ast.name)) return {...ast, args:ast.args.map(convert)};
+      const call = {...ast, args:ast.args.map(ANGLE_ARGUMENT.has(ast.name) ? angle : scalar)};
+      return angular ? deg(call) : call;
+    }
+    case "binary": {
+      const {op,left,right} = ast;
+      if (op === "+" || op === "-" || op === "%") return {...ast,left:convert(left),right:convert(right)};
+      if (angular && op === "/") {
+        if (angleResult(right, angles)) mismatch();
+        return {...ast,left:angle(left),right:scalar(right)};
+      }
+      if (angular && op === "*") {
+        const a = angleResult(left, angles), b = angleResult(right, angles);
+        if (a && b) mismatch();
+        if (a) return {...ast,left:angle(left),right:scalar(right)};
+        if (b) return {...ast,left:scalar(left),right:angle(right)};
+        return deg({...ast,left:scalar(left),right:scalar(right)});
+      }
+      if (op === "/" || COMPARISONS.has(op)) {
+        const operand = angleResult(left, angles) || angleResult(right, angles) ? angle : scalar;
+        return {...ast,left:operand(left),right:operand(right)};
+      }
+      const expr = {...ast,left:scalar(left),right:scalar(right)};
+      return angular ? deg(expr) : expr;
+    }
+  }
+}
+
+export function hasInvalidBounds({ min, max }: Pick<EvaluableVariableDef, "min" | "max">): boolean {
+  return (min !== undefined && !Number.isFinite(min)) ||
+    (max !== undefined && !Number.isFinite(max)) ||
+    (min !== undefined && max !== undefined && min > max);
 }
 
 export function evaluateVariables(
@@ -590,6 +674,9 @@ export function evaluateVariables(
   const deps = new Map<string, string[]>();
 
   for (const [name, def] of Object.entries(variables)) {
+    if (hasInvalidBounds(def)) {
+      diagnostics.push({ code: "VAR_OUT_OF_RANGE", message: `Variable "${name}" has invalid bounds`, variable: name });
+    }
     if (typeof def.value === "number") {
       if (!Number.isFinite(def.value)) {
         diagnostics.push({
@@ -605,6 +692,10 @@ export function evaluateVariables(
           : def.unit === "rad"
             ? (def.value * 180) / Math.PI
             : def.value;
+      if (!Number.isFinite(scaled)) {
+        diagnostics.push({ code: "EXPR_NON_FINITE", message: "Variable unit conversion overflow", variable: name });
+        continue;
+      }
       rawValues.set(name, scaled);
       deps.set(name, []);
     } else if (typeof def.value === "boolean") {
@@ -651,7 +742,7 @@ export function evaluateVariables(
     state.set(name, 1);
     stack.push(name);
     for (const d of deps.get(name) ?? []) {
-      if (d in variables) {
+      if (Object.hasOwn(variables, d)) {
         visit(d, stack);
       }
     }
@@ -667,10 +758,12 @@ export function evaluateVariables(
   const values: Record<string, CadScalarValue> = {};
   const numericMm: Record<string, number> = {};
 
+  const angles = new Set<string>();
   for (const name of order) {
     if (cyclic.has(name)) continue;
     const def = variables[name];
     if (def === undefined) continue;
+    if (def.unit === "rad" || def.unit === "deg") angles.add(name);
     if (rawValues.has(name)) {
       const val = rawValues.get(name);
       if (val !== undefined) {
@@ -681,7 +774,8 @@ export function evaluateVariables(
       const ast = parsed.get(name);
       if (!ast) continue;
       try {
-        const val = evaluateExpressionAst(ast, values);
+        if (!def.unit && angleResult(ast, angles)) angles.add(name);
+        const val = evaluateExpressionAst(def.unit === "rad" ? convertRadExpr(ast, "angle", angles) : ast, values);
         values[name] = val;
         if (typeof val === "number") numericMm[name] = val;
       } catch (err) {
@@ -705,18 +799,28 @@ export function evaluateVariables(
     }
 
     const finalVal = values[name];
-    if (typeof finalVal === "number") {
-      if (def.min !== undefined && finalVal < def.min - 1e-9) {
+    if (typeof finalVal === "number" && !hasInvalidBounds(def)) {
+      const boundScale = def.unit !== undefined && isCadLengthUnit(def.unit)
+        ? LENGTH_UNIT_TO_MM[def.unit] : def.unit === "rad" ? 180 / Math.PI : 1;
+      const minVal = def.min === undefined ? undefined : def.min * boundScale;
+      const maxVal = def.max === undefined ? undefined : def.max * boundScale;
+      if ((minVal !== undefined && !Number.isFinite(minVal)) ||
+          (maxVal !== undefined && !Number.isFinite(maxVal))) {
         diagnostics.push({
           code: "VAR_OUT_OF_RANGE",
-          message: `Variable "$${name}" = ${finalVal} is below minimum ${def.min}`,
+          message: `Variable "${name}" has invalid bounds`,
           variable: name,
         });
-      }
-      if (def.max !== undefined && finalVal > def.max + 1e-9) {
+      } else if (minVal !== undefined && finalVal < minVal - 1e-9) {
         diagnostics.push({
           code: "VAR_OUT_OF_RANGE",
-          message: `Variable "$${name}" = ${finalVal} exceeds maximum ${def.max}`,
+          message: `Variable "$${name}" = ${finalVal} is below minimum ${minVal}`,
+          variable: name,
+        });
+      } else if (maxVal !== undefined && finalVal > maxVal + 1e-9) {
+        diagnostics.push({
+          code: "VAR_OUT_OF_RANGE",
+          message: `Variable "$${name}" = ${finalVal} exceeds maximum ${maxVal}`,
           variable: name,
         });
       }
@@ -735,9 +839,10 @@ export function resolveNumericParam(
     if (!Number.isFinite(value)) {
       throw new RangeError(`Non-finite numeric parameter: ${String(value)}`);
     }
-    if (isCadLengthUnit(defaultUnit)) return value * LENGTH_UNIT_TO_MM[defaultUnit];
-    if (defaultUnit === "rad") return (value * 180) / Math.PI;
-    return value;
+    const converted = isCadLengthUnit(defaultUnit) ? value * LENGTH_UNIT_TO_MM[defaultUnit]
+      : defaultUnit === "rad" ? (value * 180) / Math.PI : value;
+    if (!Number.isFinite(converted)) throw new RangeError("Numeric parameter conversion overflow");
+    return converted;
   }
   const ast = parseExpression(value);
   const res = evaluateExpressionAst(ast, env);
@@ -759,6 +864,162 @@ const TRIG_OR_SCALAR_FNS = new Set([
   "rad",
   "pi",
 ]);
+
+export type ExpressionSlot = "length" | "angular" | "dimensionless" | "direction";
+
+// Bare literals adopt the surrounding units in sums, but are multipliers in products.
+export function inferExpressionDimensions(
+  expressions: readonly [ExprAst, ExpressionSlot][],
+  variables: Readonly<Record<string, EvaluableVariableDef>>,
+  strictProducts: boolean,
+): Set<string> {
+  type Slot = ExpressionSlot;
+  const known = new Map<string, Slot>();
+  const definitions = new Map<string, ExprAst>();
+  const radianDefinitions: ExprAst[] = [];
+  const scalar = "dimensionless";
+  for (const [name, def] of Object.entries(variables)) {
+    if (def.unit) known.set(name, isCadLengthUnit(def.unit) ? "length"
+      : def.unit === "deg" || def.unit === "rad" ? "angular" : scalar);
+    if (typeof def.value === "boolean") known.set(name, scalar);
+    if (typeof def.value === "string") {
+      const ast = parseExpression(def.value.trim().replace(/^=/, ""));
+      if (def.unit === "rad") radianDefinitions.push(ast);
+      else definitions.set(name, ast);
+    }
+  }
+
+  function conflict(name: string): never {
+    throw new RangeError("AMBIGUOUS_VARIABLE_DIMENSION: $" + name);
+  }
+  function bind(name: string, slot: Slot) {
+    const before = known.get(name);
+    if (before && before !== slot) conflict(name);
+    if (!before) known.set(name, slot);
+  }
+  function literalSlot(unit: string): Slot {
+    return isCadLengthUnit(unit) ? "length" : unit === "deg" || unit === "rad" ? "angular" : scalar;
+  }
+  function result(ast: ExprAst): Slot | undefined {
+    switch (ast.kind) {
+      case "var": return known.get(ast.name);
+      case "number": return ast.unit === undefined ? undefined : literalSlot(ast.unit);
+      case "boolean": return scalar;
+      case "unary": return ast.op === "!" ? scalar : result(ast.operand);
+      case "ternary": return result(ast.consequent) ?? result(ast.alternate);
+      case "call": return DEGREE_RESULTS.has(ast.name) ? "angular"
+        : TRIG_OR_SCALAR_FNS.has(ast.name) ? scalar : ast.args.map(result).find(Boolean);
+      case "binary": {
+        const a = result(ast.left), b = result(ast.right);
+        switch (ast.op) {
+          case "+": case "-": case "%": return a ?? b;
+          case "*": return a === "length" || b === "length" ? "length"
+            : a === scalar ? b : b === scalar ? a : undefined;
+          case "/": return b === "length" || (a === "angular" && b === "angular") ? scalar : a === scalar ? scalar
+            : ast.right.kind === "number" || b === scalar ? a : undefined;
+          case "^": return a;
+          default: return scalar;
+        }
+      }
+    }
+  }
+  let unresolved: string | undefined;
+  let defaultRatios = false;
+  function check(ast: ExprAst, expected: Slot): void {
+    switch (ast.kind) {
+      case "var": return bind(ast.name, expected);
+      case "boolean": return;
+      case "number":
+        if (ast.unit !== undefined && literalSlot(ast.unit) !== expected) {
+          throw new RangeError("DIMENSION_MISMATCH: " + ast.value + ast.unit + " in " + expected + " slot");
+        }
+        return;
+      case "unary": return check(ast.operand, ast.op === "!" ? scalar : expected);
+      case "ternary":
+        check(ast.test, scalar);
+        check(ast.consequent, expected);
+        return check(ast.alternate, expected);
+      case "call": {
+        if (DEGREE_RESULTS.has(ast.name) && expected !== "angular") {
+          throw new RangeError("DIMENSION_MISMATCH: angle in " + expected + " slot");
+        }
+        const slot = ["sin","cos","tan","rad"].includes(ast.name) ? "angular"
+          : TRIG_OR_SCALAR_FNS.has(ast.name) ? scalar : expected;
+        for (const arg of ast.args) check(arg, slot);
+        return;
+      }
+      case "binary": {
+        const {left, right, op} = ast;
+        // Sums, differences and remainders require the same dimension on both sides.
+        let l: Slot = expected, r: Slot = expected;
+        if (op === "*" && expected === "length") {
+          const a = result(left), b = result(right);
+          if (a === "length" && b === "length") {
+            const name = collectExpressionVars(ast).values().next().value;
+            if (name) conflict(name);
+            throw new RangeError("Cannot multiply two lengths");
+          }
+          if (a === scalar && b === scalar) throw new RangeError("DIMENSION_MISMATCH: scalar product is not a length");
+          if (a === "length" || b === scalar) r = scalar;
+          else if (b === "length" || a === scalar) l = scalar;
+          else if (right.kind === "number" && !right.unit) r = scalar;
+          else if (left.kind === "number" && !left.unit) l = scalar;
+          else {
+            unresolved ??= collectExpressionVars(ast).values().next().value;
+            return;
+          }
+        } else if (op === "*" && expected === "angular") {
+          if (result(right) === "angular" || result(left) === scalar) l = scalar;
+          else r = scalar;
+        } else if (op === "/" && (expected === "length" || expected === "angular")) {
+          r = scalar;
+        } else if ((op === "/" && expected === scalar) || ["==","!=","<",">","<=",">="].includes(op)) {
+          // A ratio or comparison relates its operands, not their result.
+          const common = result(left) ?? result(right) ?? (defaultRatios ? scalar : undefined);
+          if (!common) return;
+          l = r = common;
+        } else if (op === "^") {
+          r = scalar;
+          if (expected === "length" && !(right.kind === "number" && right.value === 1 && !right.unit)) {
+            const name = collectExpressionVars(ast).values().next().value;
+            if (name) conflict(name);
+            throw new RangeError("Invalid length exponent");
+          }
+        } else if (op === "&&" || op === "||") l = r = scalar;
+        check(left, l);
+        check(right, r);
+      }
+    }
+  }
+  // No recursive alias expansion: each productive pass fixes at least one new variable.
+  let previous: number;
+  do {
+    previous = known.size;
+    unresolved = undefined;
+    for (const [ast, slot] of expressions) check(ast, slot);
+    for (const [name, ast] of definitions) {
+      const slot = known.get(name) ?? result(ast);
+      if (slot) {
+        bind(name, slot);
+        check(ast, slot);
+      }
+    }
+    if (known.size !== previous) continue;
+    // Check the same normalized slots as evaluation, after resolving angular
+    // aliases. A scalar ratio can be on either side of a bare radian product.
+    if (radianDefinitions.length) {
+      const angles = new Set<string>();
+      for (const [name, slot] of known) if (slot === "angular") angles.add(name);
+      for (const ast of radianDefinitions) check(convertRadExpr(ast, "angle", angles), "angular");
+      if (known.size !== previous) continue;
+    }
+    // Defer the scalar default until all independent evidence for length ratios is known.
+    if (defaultRatios) break;
+    defaultRatios = true;
+  } while (true);
+  if (strictProducts && unresolved) conflict(unresolved);
+  return new Set(Object.keys(variables).filter(name => !known.has(name) || known.get(name) === "length"));
+}
 
 function formatCleanNumber(value: number): string {
   if (Object.is(value, -0)) return "0";
@@ -783,8 +1044,15 @@ export function formatExpressionAst(ast: ExprAst): string {
       return `(${formatExpressionAst(ast.left)} ${ast.op} ${formatExpressionAst(ast.right)})`;
     case "ternary":
       return `(${formatExpressionAst(ast.test)} ? ${formatExpressionAst(ast.consequent)} : ${formatExpressionAst(ast.alternate)})`;
-    case "call":
+    case "call": {
+      // The parentheses of a single-argument call already delimit its expression.
+      // Don't spend another level of the parser's nesting budget on grouping it.
+      const arg = ast.args[0];
+      if (ast.args.length === 1 && (arg?.kind === "binary" || arg?.kind === "ternary")) {
+        return ast.name + formatExpressionAst(arg);
+      }
       return `${ast.name}(${ast.args.map(formatExpressionAst).join(", ")})`;
+    }
   }
 }
 
@@ -802,6 +1070,7 @@ export function isLengthBearingAst(ast: ExprAst, lengthVars: ReadonlySet<string>
       if (ast.op === "==" || ast.op === "!=" || ast.op === "<" || ast.op === "<=" || ast.op === ">" || ast.op === ">=" || ast.op === "&&" || ast.op === "||") {
         return false;
       }
+      if (ast.op === "/") return isLengthBearingAst(ast.left, lengthVars) && !isLengthBearingAst(ast.right, lengthVars);
       return isLengthBearingAst(ast.left, lengthVars) || isLengthBearingAst(ast.right, lengthVars);
     case "ternary":
       return isLengthBearingAst(ast.consequent, lengthVars) || isLengthBearingAst(ast.alternate, lengthVars);
@@ -834,7 +1103,7 @@ function scaleAstNode(
         : { node: ast, changed: false };
     }
     case "binary": {
-      if (ast.op === "+" || ast.op === "-") {
+      if (ast.op === "+" || ast.op === "-" || ast.op === "%") {
         const l = scaleAstNode(ast.left, factor, lengthVars, expectLength);
         const r = scaleAstNode(ast.right, factor, lengthVars, expectLength);
         return l.changed || r.changed
@@ -856,47 +1125,21 @@ function scaleAstNode(
           ? { node: { kind: "binary", op: ast.op, left: l.node, right: r.node }, changed: true }
           : { node: ast, changed: false };
       }
-      // *, /, %, ^
-      if (!expectLength) {
-        return { node: ast, changed: false };
-      }
+      // Even a scalar multiplier can contain lengths, e.g. w * ((w + 1) / w).
       const leftIsLen = isLengthBearingAst(ast.left, lengthVars);
       const rightIsLen = isLengthBearingAst(ast.right, lengthVars);
-      if (ast.op === "*") {
-        if (leftIsLen && !rightIsLen) {
-          const l = scaleAstNode(ast.left, factor, lengthVars, true);
-          return l.changed
-            ? { node: { kind: "binary", op: "*", left: l.node, right: ast.right }, changed: true }
-            : { node: ast, changed: false };
-        }
-        if (rightIsLen && !leftIsLen) {
-          const r = scaleAstNode(ast.right, factor, lengthVars, true);
-          return r.changed
-            ? { node: { kind: "binary", op: "*", left: ast.left, right: r.node }, changed: true }
-            : { node: ast, changed: false };
-        }
-        if (!leftIsLen && !rightIsLen) {
-          return {
-            node: { kind: "binary", op: "*", left: ast, right: { kind: "number", value: factor } },
-            changed: true,
-          };
-        }
-        return { node: ast, changed: false };
-      }
-      // /, %, ^
-      if (leftIsLen) {
-        const l = scaleAstNode(ast.left, factor, lengthVars, true);
-        return l.changed
-          ? { node: { kind: "binary", op: ast.op, left: l.node, right: ast.right }, changed: true }
-          : { node: ast, changed: false };
-      }
-      if (!rightIsLen) {
+      const ratio = ast.op === "/" && !expectLength && (leftIsLen || rightIsLen);
+      const left = scaleAstNode(ast.left, factor, lengthVars, ratio || leftIsLen);
+      const right = scaleAstNode(ast.right, factor, lengthVars, ratio || rightIsLen);
+      const changed = left.changed || right.changed;
+      const node = changed ? { ...ast, left:left.node, right:right.node } : ast;
+      if (expectLength && !leftIsLen && !rightIsLen) {
         return {
-          node: { kind: "binary", op: "*", left: ast, right: { kind: "number", value: factor } },
+          node: { kind: "binary", op: "*", left: node, right: { kind: "number", value: factor } },
           changed: true,
         };
       }
-      return { node: ast, changed: false };
+      return { node, changed };
     }
     case "ternary": {
       const test = scaleAstNode(ast.test, factor, lengthVars, false);
@@ -915,24 +1158,22 @@ function scaleAstNode(
         : { node: ast, changed: false };
     }
     case "call": {
-      if (TRIG_OR_SCALAR_FNS.has(ast.name) || ast.name === "sqrt") {
-        if (expectLength && !isLengthBearingAst(ast, lengthVars)) {
-          return {
-            node: { kind: "binary", op: "*", left: ast, right: { kind: "number", value: factor } },
-            changed: true,
-          };
-        }
-        return { node: ast, changed: false };
-      }
+      const scalarCall = TRIG_OR_SCALAR_FNS.has(ast.name) || ast.name === "sqrt";
+      const argExpectLength = scalarCall ? false : expectLength;
       let anyChanged = false;
       const args = ast.args.map((arg) => {
-        const res = scaleAstNode(arg, factor, lengthVars, expectLength);
+        const res = scaleAstNode(arg, factor, lengthVars, argExpectLength);
         if (res.changed) anyChanged = true;
         return res.node;
       });
-      return anyChanged
-        ? { node: { kind: "call", name: ast.name, args }, changed: true }
-        : { node: ast, changed: false };
+      const callNode: ExprAst = anyChanged ? { kind: "call", name: ast.name, args } : ast;
+      if (scalarCall && expectLength && !isLengthBearingAst(ast, lengthVars)) {
+        return {
+          node: { kind: "binary", op: "*", left: callNode, right: { kind: "number", value: factor } },
+          changed: true,
+        };
+      }
+      return { node: callNode, changed: anyChanged };
     }
   }
 }
@@ -941,6 +1182,7 @@ export function scaleLengthExpression(
   expr: string,
   factor: number,
   lengthVars: ReadonlySet<string> = new Set(),
+  expectLength = true,
 ): string {
   if (Math.abs(factor - 1) < 1e-12) return expr;
   const trimmed = expr.trim();
@@ -952,7 +1194,7 @@ export function scaleLengthExpression(
   } catch {
     return expr;
   }
-  const res = scaleAstNode(ast, factor, lengthVars, true);
+  const res = scaleAstNode(ast, factor, lengthVars, expectLength);
   if (!res.changed) return expr;
   const formatted = formatExpressionAst(res.node);
   return hasLeadingEq ? `=${formatted}` : formatted;

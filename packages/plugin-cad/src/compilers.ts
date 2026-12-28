@@ -5,11 +5,10 @@ import type {
 } from "@biubiu/plugin-sdk";
 import {
   DEFAULT_CAD_CMYK_COLOR_MAPPINGS,
-  SHEET_DIMENSIONS_MM,
+  sheetDimensions, sheetOptions, isViewKind,
   type CadEntity2D,
   type CadMesh3D,
   type CadSheetProps,
-  type CadSheetSize,
   type CadSketchProps,
   type CadSolidViewProps,
   type CadStandard,
@@ -20,22 +19,19 @@ import { foldCadNodeToJsx } from "./jsx-fold.js";
 import {
   buildPortableFallbackNodes,
   escXml,
+  entityPathData,
   fmtNum,
   fnv1aHex,
-  renderEntitiesToMmSvg,
-  renderMeshOrbitToSvg,
+  renderEntitiesToMmSvg, renderEntityPrimitives,
+  renderMeshOrbitToSvg, solidPreset, isSectionPlane,
 } from "./svg-render.js";
 import {
-  buildSolidViaWasm,
+  deriveFeatureBodiesFromFeatures, resolveNodeMesh, validateStoredMeshes,
   hasCadWasm,
   invokeCadWasmJson,
   projectViewsViaWasm,
 } from "./wasm-bridge.js";
 import { tCad } from "./i18n.js";
-
-function asSheetSize(raw: unknown): CadSheetSize {
-  return raw === "A4" || raw === "A3" || raw === "A2" || raw === "A1" ? raw : "A3";
-}
 
 function asStandard(raw: unknown): CadStandard {
   return raw === "ISO" || raw === "GB" || raw === "ASME" ? raw : "ISO";
@@ -43,12 +39,6 @@ function asStandard(raw: unknown): CadStandard {
 
 function asUnit(raw: unknown): CadUnit {
   return raw === "mm" || raw === "cm" || raw === "m" || raw === "in" ? raw : "mm";
-}
-
-function asViewKind(raw: unknown): CadViewKind {
-  return raw === "front" || raw === "top" || raw === "right" || raw === "iso" || raw === "section"
-    ? raw
-    : "iso";
 }
 
 function mergeColorMappings(
@@ -60,11 +50,38 @@ function mergeColorMappings(
   };
 }
 
+function validateGeometry(obj: Record<string, unknown>) {
+  try {
+    const stored = validateStoredMeshes(obj);
+    if (obj.features === undefined) return { stored };
+    if (!Array.isArray(obj.features)) return { error:"Invalid features" };
+    const sources = deriveFeatureBodiesFromFeatures(obj.features);
+    return { stored:obj.features.length ? stored : undefined, sources };
+  } catch (err) { return { error:String(err) }; }
+}
+
 export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
   nodeType: "cad_sheet",
   currentPropsVersion: 1,
   validateProps(raw) {
     const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    const geometry = validateGeometry(obj);
+    if (geometry.error !== undefined) return { ok:false, error:geometry.error };
+    const { stored } = geometry;
+    const options = sheetOptions(obj);
+    if (!options) return { ok: false, error: "Invalid sheetSize, orientation or views" };
+    const bodies = obj.features === undefined ? obj.viewFeatureBodies : undefined;
+    if (bodies !== undefined && (!bodies || typeof bodies !== "object" || Array.isArray(bodies) ||
+        Object.values(bodies).some(body => !body || typeof body !== "object" || Array.isArray(body)))) {
+      return { ok:false, error:"Invalid viewFeatureBodies" };
+    }
+    const viewFeatureBodies = bodies as CadSheetProps["viewFeatureBodies"];
+    const sources = geometry.sources ?? viewFeatureBodies;
+    for (const { sourceFeatureId: id } of options.viewSpecs ?? []) {
+      if (id !== undefined && (!sources || !Object.hasOwn(sources, id))) {
+        return { ok:false, error:"Missing solid for view sourceFeatureId: " + id };
+      }
+    }
     const scaleRatio = Number(obj.scaleRatio ?? 1);
     if (!Number.isFinite(scaleRatio) || scaleRatio <= 0) {
       return { ok: false, error: "scaleRatio must be a positive finite number" };
@@ -73,62 +90,69 @@ export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
       ok: true,
       value: {
         title: typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : tCad("sheet.title_default"),
+        ...(typeof obj.partId === "string" && { partId:obj.partId }),
         sheetNumber: typeof obj.sheetNumber === "string" ? obj.sheetNumber.trim() : "CAD-001",
-        sheetSize: asSheetSize(obj.sheetSize),
+        ...options,
         standard: asStandard(obj.standard),
         scaleRatio,
         units: asUnit(obj.units),
         ctbProfile: typeof obj.ctbProfile === "string" ? obj.ctbProfile : "monochrome-cmyk",
         showHiddenLines: obj.showHiddenLines !== false,
-        showCenterlines: obj.showCenterlines !== false,
+        showCenterlines: (obj.showCenterlines ?? obj.showCenterLines) !== false,
         ...(typeof obj.sourceCode === "string" ? { sourceCode: obj.sourceCode } : {}),
-        ...(typeof obj.svgPayload === "string" ? { svgPayload: obj.svgPayload } : {}),
+        ...(obj.variables && typeof obj.variables === "object" ? { variables: obj.variables as Record<string, number> } : {}),
         ...(obj.colorMappings && typeof obj.colorMappings === "object"
           ? { colorMappings: obj.colorMappings as Record<string, IslandColorMappingSpec> }
           : {}),
         ...(Array.isArray(obj.entities) ? { entities: obj.entities as CadEntity2D[] } : {}),
-        ...(Array.isArray(obj.views) ? { views: obj.views as CadViewKind[] } : {}),
-        ...(obj.solid && typeof obj.solid === "object" ? { solid: obj.solid as CadMesh3D } : {}),
+        ...(stored && { solid: stored }),
+        ...(viewFeatureBodies && { viewFeatureBodies }),
+        ...(obj.features === undefined && !stored && obj.metrics && typeof obj.metrics === "object" ? { metrics: obj.metrics } : {}),
         ...(Array.isArray(obj.features) ? { features: obj.features as Array<Record<string, unknown>> } : {}),
         ...(Array.isArray(obj.diagnostics) ? { diagnostics: obj.diagnostics as CadSheetProps["diagnostics"] } : {}),
       },
     };
   },
   async compileGeometry({ props, sourceCode }): Promise<ParametricNodeCompileResult> {
-    const [sheetW, sheetH] = SHEET_DIMENSIONS_MM[props.sheetSize] ?? SHEET_DIMENSIONS_MM.A3;
+    const [sheetW, sheetH] = sheetDimensions(props.sheetSize, props.orientation);
     const views: CadViewKind[] = Array.isArray(props.views) && props.views.length > 0
       ? [...props.views]
       : ["front", "top", "right", "iso"];
-    let svgPayload = props.svgPayload;
+    // Reproject from validated inputs; a persisted display list cannot track inspector edits.
+    let svgPayload: string | undefined;
     let colorMappings = mergeColorMappings(props.colorMappings);
 
-    if (!svgPayload && hasCadWasm() && (props.solid || (Array.isArray(props.features) && props.features.length > 0))) {
-      const solid = props.solid ?? buildSolidViaWasm({ features: props.features ?? [] });
+    const solid = resolveNodeMesh(props);
+    if (solid && hasCadWasm()) {
       const projected = projectViewsViaWasm({
         solid,
-        views,
+        views, viewSpecs: props.viewSpecs, features: props.features,
+        viewFeatureBodies: props.viewFeatureBodies, variables: props.variables,
         standard: props.standard,
-        sheetSize: props.sheetSize,
+        sheetSize: props.sheetSize, orientation: props.orientation,
         scaleRatio: props.scaleRatio,
         title: props.title,
         sheetNumber: props.sheetNumber,
         showHiddenLines: props.showHiddenLines,
         showCenterlines: props.showCenterlines,
       });
-      svgPayload = projected.svg;
+      const overlay = renderEntityPrimitives({ entities:props.entities ?? [],
+        showHiddenLines:props.showHiddenLines, showCenterlines:props.showCenterlines });
+      svgPayload = projected.svg.replace(/<\/svg>\s*$/, () => overlay + "</svg>");
       if (projected.colorMappings) {
-        colorMappings = mergeColorMappings(projected.colorMappings as Record<string, IslandColorMappingSpec>);
+        colorMappings = mergeColorMappings({ ...projected.colorMappings, ...props.colorMappings });
       }
     }
 
     if (!svgPayload) {
       svgPayload = renderEntitiesToMmSvg({
-        sheetSize: props.sheetSize,
+        sheetSize: props.sheetSize, orientation: props.orientation,
         standard: props.standard,
         scaleRatio: props.scaleRatio,
         title: props.title,
         sheetNumber: props.sheetNumber,
         entities: props.entities ?? [],
+        showHiddenLines: props.showHiddenLines,
         showCenterlines: props.showCenterlines,
       });
     }
@@ -211,6 +235,65 @@ export function resolveSketchEntitiesForSolver(
   return out;
 }
 
+export function resolveSketchGeometry(props: CadSketchProps) {
+  let solvedStatus = props.dofStatus;
+  let remainingDof = props.remainingDof;
+  let points = props.points ?? [];
+  let entities = props.entities ?? [];
+  let refs: Array<Record<string, unknown>> = [];
+  let circles: Array<{ id: string; radius: number }> = [];
+  if (points.length > 0) {
+    refs = props.constraints?.length
+      ? resolveSketchEntitiesForSolver(entities, points)
+      : entities.map((e, i) => ({ ...e, id: e.id || "e" + i, p1: e.p1 ?? e.start, p2: e.p2 ?? e.end }));
+  }
+  if (hasCadWasm() && Array.isArray(props.constraints) && props.constraints.length > 0 && points.length > 0) {
+    const solvedResp = invokeCadWasmJson<{
+      ok: true;
+      result: {
+        status: "fully_constrained" | "under_constrained" | "over_constrained";
+        dof: number;
+        points: Record<string, [number, number]>;
+        circles: Array<{ id: string; radius: number }>;
+      };
+    }>("solver.solve", {
+      points: points.map((p, i) => ({ id: p.id ?? `p${i}`, x: p.x, y: p.y })),
+      entities: refs,
+      constraints: props.constraints,
+      toleranceMm: 1e-6,
+    });
+    circles = solvedResp.result.circles;
+    solvedStatus = solvedResp.result.status;
+    remainingDof = solvedResp.result.dof;
+    points = points.map((p, i) => {
+      const pid = p.id ?? `p${i}`;
+      const coords = solvedResp.result.points[pid];
+      return coords ? { ...p, x: coords[0], y: coords[1] } : p;
+    });
+  }
+
+  const byPoint = new Map(points.map((p, i) => [p.id ?? "p" + i, p]));
+  const byId = new Map(refs.map((r) => [r.id, r]));
+  const radii = new Map(circles.map((c) => [c.id, c.radius]));
+  entities = entities.map((e, i) => {
+    const id = e.id || "e" + i;
+    const ref = byId.get(id);
+    if (!ref) return e;
+    const a = typeof ref.p1 === "string" ? byPoint.get(ref.p1) : undefined;
+    const b = typeof ref.p2 === "string" ? byPoint.get(ref.p2) : undefined;
+    const c = typeof ref.center === "string" ? byPoint.get(ref.center) : undefined;
+    if (e.kind === "line" && a && b) return { ...e, x1: a.x, y1: a.y, x2: b.x, y2: b.y };
+    if (e.kind === "circle" && c) return { ...e, cx: c.x, cy: c.y, r: radii.get(id) ?? e.radius ?? e.r };
+    if (e.kind === "arc" && a && b && c) {
+      const angle = (p: { x: number; y: number }) => Math.atan2(p.y - c.y, p.x - c.x) * 180 / Math.PI;
+      return { ...e, cx: c.x, cy: c.y, r: radii.get(id) ?? Math.hypot(a.x - c.x, a.y - c.y),
+        startAngleDeg: angle(a), endAngleDeg: angle(b) };
+    }
+    return e;
+  });
+  return { solvedStatus, remainingDof, points, entities };
+}
+
 export const cadSketchCompiler: ParametricNodeCompiler<CadSketchProps> = {
   nodeType: "cad_sketch",
   currentPropsVersion: 1,
@@ -227,7 +310,7 @@ export const cadSketchCompiler: ParametricNodeCompiler<CadSketchProps> = {
     return {
       ok: true,
       value: {
-        name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : "Base Sketch",
+        name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : tCad("element.cad_sketch"),
         units: asUnit(obj.units),
         dofStatus,
         ...(typeof obj.remainingDof === "number" ? { remainingDof: obj.remainingDof } : {}),
@@ -242,32 +325,7 @@ export const cadSketchCompiler: ParametricNodeCompiler<CadSketchProps> = {
     };
   },
   async compileGeometry({ props, bounds, sourceCode }): Promise<ParametricNodeCompileResult> {
-    let solvedStatus = props.dofStatus;
-    let remainingDof = props.remainingDof;
-    let points = props.points ?? [];
-    if (hasCadWasm() && Array.isArray(props.constraints) && props.constraints.length > 0 && points.length > 0) {
-      const solvedResp = invokeCadWasmJson<{
-        ok: true;
-        result: {
-          status: "fully_constrained" | "under_constrained" | "over_constrained";
-          dof: number;
-          points: Record<string, [number, number]>;
-        };
-      }>("solver.solve", {
-        points: points.map((p, i) => ({ id: p.id ?? `p${i}`, x: p.x, y: p.y })),
-        entities: resolveSketchEntitiesForSolver(props.entities ?? [], points),
-        constraints: props.constraints,
-        toleranceMm: 1e-6,
-      });
-      solvedStatus = solvedResp.result.status;
-      remainingDof = solvedResp.result.dof;
-      points = points.map((p, i) => {
-        const pid = p.id ?? `p${i}`;
-        const coords = solvedResp.result.points[pid];
-        return coords ? { ...p, x: coords[0], y: coords[1] } : p;
-      });
-    }
-
+    const { solvedStatus, remainingDof, points, entities } = resolveSketchGeometry(props);
     const w = Math.max(40, bounds.width || 200);
     const h = Math.max(40, bounds.height || 140);
     const strokeColor =
@@ -290,8 +348,17 @@ export const cadSketchCompiler: ParametricNodeCompiler<CadSketchProps> = {
     for (const p of points) {
       svgLines.push(`<circle cx="${fmtNum(p.x, 2)}" cy="${fmtNum(p.y, 2)}" r="1.4" fill="${strokeColor}"/>`);
     }
-    for (const e of props.entities ?? []) {
-      if (e.kind === "line" && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+    for (const e of entities) {
+      if (e.kind === "arc" || e.kind === "polyline") {
+        const path = entityPathData(e);
+        if (path) svgLines.push(`<path d="${path}" fill="none" stroke="${strokeColor}" stroke-width="0.5"/>`);
+      } else if ((e.kind === "line" || e.kind === "dimension") && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+        if (e.kind === "dimension") {
+          const value = Math.hypot(e.x2 - e.x1, e.y2 - e.y1);
+          const x = fmtNum((e.x1 + e.x2) / 2);
+          const y = fmtNum(Math.max(4, (e.y1 + e.y2) / 2 - 1));
+          svgLines.push('<text x="' + x + '" y="' + y + '" text-anchor="middle" font-size="3.5">' + fmtNum(value) + '</text>');
+        }
         svgLines.push(`<line x1="${fmtNum(e.x1)}" y1="${fmtNum(e.y1)}" x2="${fmtNum(e.x2)}" y2="${fmtNum(e.y2)}" stroke="${strokeColor}" stroke-width="0.5"/>`);
       } else if (e.kind === "circle" && typeof e.cx === "number" && typeof e.cy === "number" && typeof e.r === "number") {
         svgLines.push(`<circle cx="${fmtNum(e.cx)}" cy="${fmtNum(e.cy)}" r="${fmtNum(e.r)}" fill="none" stroke="${strokeColor}" stroke-width="0.5"/>`);
@@ -307,7 +374,7 @@ export const cadSketchCompiler: ParametricNodeCompiler<CadSketchProps> = {
         subtitle: statusLabel,
         width: w,
         height: h,
-        entities: props.entities,
+        entities,
         accentColor: strokeColor,
       }),
       computedBounds: { width: w, height: h },
@@ -328,6 +395,12 @@ export const cadSolidViewCompiler: ParametricNodeCompiler<CadSolidViewProps> = {
   currentPropsVersion: 1,
   validateProps(raw) {
     const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    const geometry = validateGeometry(obj);
+    if (geometry.error !== undefined) return { ok:false, error:geometry.error };
+    const { stored } = geometry;
+    const viewMode = obj.viewMode === undefined ? "iso" : obj.viewMode;
+    if (!isViewKind(viewMode)) return { ok: false, error: "Invalid viewMode" };
+    if (obj.sectionPlane !== undefined && !isSectionPlane(obj.sectionPlane)) return { ok:false, error:"Invalid sectionPlane" };
     const tierPreference =
       obj.tierPreference === "tier1-mit" || obj.tierPreference === "tier2-occt"
         ? obj.tierPreference
@@ -335,15 +408,18 @@ export const cadSolidViewCompiler: ParametricNodeCompiler<CadSolidViewProps> = {
     return {
       ok: true,
       value: {
-        name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : "Solid Part",
+        name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : tCad("element.cad_solid_view"),
         units: asUnit(obj.units),
-        viewMode: asViewKind(obj.viewMode),
+        ...(typeof obj.partId === "string" && { partId:obj.partId }),
+        viewMode,
+        ...(isSectionPlane(obj.sectionPlane) && { sectionPlane:obj.sectionPlane }),
         projection: obj.projection === "orthographic" ? "orthographic" : "perspective",
         showEdges: obj.showEdges !== false,
         tierPreference,
+        ...(obj.features === undefined && !stored && obj.metrics && typeof obj.metrics === "object" ? { metrics: obj.metrics } : {}),
         ...(Array.isArray(obj.features) ? { features: obj.features as Array<Record<string, unknown>> } : {}),
         ...(obj.variables && typeof obj.variables === "object" ? { variables: obj.variables as Record<string, number> } : {}),
-        ...(obj.mesh && typeof obj.mesh === "object" ? { mesh: obj.mesh as CadMesh3D } : {}),
+        ...(stored && { mesh: stored }),
         ...(typeof obj.sourceCode === "string" ? { sourceCode: obj.sourceCode } : {}),
         ...(typeof obj.yawDeg === "number" ? { yawDeg: obj.yawDeg } : {}),
         ...(typeof obj.pitchDeg === "number" ? { pitchDeg: obj.pitchDeg } : {}),
@@ -354,26 +430,12 @@ export const cadSolidViewCompiler: ParametricNodeCompiler<CadSolidViewProps> = {
   async compileGeometry({ props, bounds, sourceCode }): Promise<ParametricNodeCompileResult> {
     const w = Math.max(80, Math.round(bounds.width || 320));
     const h = Math.max(60, Math.round(bounds.height || 240));
-    let mesh = props.mesh;
-    if (!mesh && hasCadWasm() && Array.isArray(props.features) && props.features.length > 0) {
-      mesh = buildSolidViaWasm({ features: props.features, variables: props.variables });
-    }
+    const mesh = resolveNodeMesh(props);
 
-    const presetAngles: Record<CadViewKind, readonly [number, number]> = {
-      iso: [35, 30],
-      front: [0, 0],
-      top: [0, 90],
-      right: [90, 0],
-      section: [25, 20],
-    };
-    const [defYaw, defPitch] = presetAngles[props.viewMode] ?? presetAngles.iso;
-    const yawDeg = props.yawDeg ?? defYaw;
-    const pitchDeg = props.pitchDeg ?? defPitch;
-    const target: readonly [number, number, number] = mesh?.centroid ?? [0, 0, 0];
-    const distance = props.distance ?? 0;
+    const { camera, sectionPlane } = solidPreset(props,mesh);
 
     const subtitle = mesh
-      ? `${mesh.tier} · ${mesh.isWatertight ? "watertight" : "open"} · V=${fmtNum(mesh.volumeMm3, 1)} mm³`
+      ? `${mesh.tier} · ${tCad(mesh.isWatertight ? "solid.closed" : "solid.open")} · V=${fmtNum(mesh.volumeMm3, 1)} mm³`
       : `${props.tierPreference} · ${props.viewMode}`;
 
     const sourceIR = {
@@ -381,7 +443,7 @@ export const cadSolidViewCompiler: ParametricNodeCompiler<CadSolidViewProps> = {
       name: props.name,
       viewMode: props.viewMode,
       projection: props.projection,
-      camera: { yawDeg, pitchDeg, distance, target, fovDeg: 45, projection: props.projection },
+      camera, sectionPlane,
       featureCount: props.features?.length ?? 0,
       tier: mesh?.tier ?? props.tierPreference,
       isWatertight: mesh?.isWatertight ?? null,
@@ -406,7 +468,7 @@ export const cadSolidViewCompiler: ParametricNodeCompiler<CadSolidViewProps> = {
         mesh,
         width: w,
         height: h,
-        camera: { yawDeg, pitchDeg, distance, target, fovDeg: 45, projection: props.projection },
+        camera, sectionPlane,
         showEdges: props.showEdges,
       });
       return {

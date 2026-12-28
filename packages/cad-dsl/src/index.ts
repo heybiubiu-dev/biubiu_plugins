@@ -99,6 +99,7 @@ export {
   polygonSignedArea,
   segmentsIntersect,
   tessellateBulgeSegment,
+  stitchLineLoop, dimensionAxis,
   tessellatePolyline,
   type SegmentIntersectionPair,
 } from "./geometry2d.js";
@@ -116,6 +117,14 @@ export {
 } from "./dag.js";
 
 export {
+  assertConstraintValues,
+  isValidDslIdent,
+  isValidViewIdent,
+  isValidVariableName,
+  validFeatureIdentifiers, sameJsonValue,
+} from "./dsl-validation.js";
+
+export {
   formatCadDsl,
   parseCadDsl,
   type DslParseError,
@@ -123,7 +132,9 @@ export {
 } from "./dsl-parser.js";
 
 export {
+  assertFeatureFlags,
   normalizeDocumentToMm,
+  normalizeAndEvaluateDocument,
   staggerOverlappingDimensions,
   verifyCadDocument,
   type CadLayerResult,

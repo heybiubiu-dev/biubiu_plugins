@@ -4,7 +4,7 @@
 //! frames, R-Tree label anti-overlap, and millimeter `viewBox` self-contained SVG
 //! emission with layer / CTB / Spot `colorMappings`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use cad_solid3d::mesh::{SolidMesh, cross3, dot3, norm3, sub3};
@@ -18,6 +18,9 @@ pub enum ProjectionView {
     Front,
     Top,
     Right,
+    Left,
+    Back,
+    Bottom,
     Iso,
     Section,
 }
@@ -77,12 +80,15 @@ fn camera_basis(view: ProjectionView, section_normal: Option<[f64; 3]>) -> ([f64
         ProjectionView::Front => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]),
         ProjectionView::Top => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
         ProjectionView::Right => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ProjectionView::Left => ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]),
+        ProjectionView::Back => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ProjectionView::Bottom => ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
         ProjectionView::Iso => {
-            let fwd = norm3([1.0, -1.0, 0.816_496_58]);
+            let fwd = norm3([1.0, -1.0, 1.0]);
             let right = norm3(cross3([0.0, 0.0, 1.0], fwd));
             let up = norm3(cross3(fwd, right));
             // Standard front-right-top isometric view
-            (norm3([-right[0], -right[1], -right[2]]), up, fwd)
+            (right, up, fwd)
         }
         ProjectionView::Section => {
             let cam = norm3(section_normal.unwrap_or([0.0, -1.0, 0.0]));
@@ -94,46 +100,30 @@ fn camera_basis(view: ProjectionView, section_normal: Option<[f64; 3]>) -> ([f64
     }
 }
 
-fn point_in_tri_depth(sx: f64, sy: f64, tri: &ProjTri) -> Option<f64> {
-    let (ax, ay, az) = (tri.a[0], tri.a[1], tri.a[2]);
-    let (bx, by, bz) = (tri.b[0], tri.b[1], tri.b[2]);
-    let (cx, cy, cz) = (tri.c[0], tri.c[1], tri.c[2]);
-    let denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-    if denom.abs() < 1e-10 {
-        return None;
-    }
-    let w1 = ((by - cy) * (sx - cx) + (cx - bx) * (sy - cy)) / denom;
-    let w2 = ((cy - ay) * (sx - cx) + (ax - cx) * (sy - cy)) / denom;
-    let w3 = 1.0 - w1 - w2;
-    if w1 >= -1e-6 && w2 >= -1e-6 && w3 >= -1e-6 {
-        Some(w1 * az + w2 * bz + w3 * cz)
-    } else {
-        None
-    }
-}
-
-fn is_point_occluded(
-    tree: &RTree<ProjTri>,
-    sx: f64,
-    sy: f64,
-    depth: f64,
-    edge_v0: u32,
-    edge_v1: u32,
-    eps: f64,
-) -> bool {
-    let env = AABB::from_corners([sx - 1e-5, sy - 1e-5], [sx + 1e-5, sy + 1e-5]);
-    for tri in tree.locate_in_envelope_intersecting(env) {
-        let shares_edge = tri.vidx.contains(&edge_v0) && tri.vidx.contains(&edge_v1);
-        if shares_edge {
-            continue;
+// Barycentric weights and depth separation are affine along an edge.
+// Clip against all four half-spaces instead of sampling past thin occluders.
+fn hidden_interval(p0: [f64; 3], p1: [f64; 3], tri: &ProjTri, eps: f64) -> Option<(f64, f64)> {
+    let a = sub3(tri.a, tri.c);
+    let b = sub3(tri.b, tri.c);
+    let det = a[0] * b[1] - a[1] * b[0];
+    let constraints = |p| {
+        let d = sub3(p, tri.c);
+        let u = (d[0] * b[1] - d[1] * b[0]) / det;
+        let v = (a[0] * d[1] - a[1] * d[0]) / det;
+        [u, v, 1.0 - u - v, u * a[2] + v * b[2] - d[2] - eps]
+    };
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for (left, right) in constraints(p0).into_iter().zip(constraints(p1)) {
+        if left < 0.0 && right < 0.0 {
+            return None;
         }
-        if let Some(tri_z) = point_in_tri_depth(sx, sy, tri)
-            && tri_z > depth + eps
-        {
-            return true;
+        if left < 0.0 {
+            lo = lo.max(left / (left - right));
+        } else if right < 0.0 {
+            hi = hi.min(left / (left - right));
         }
     }
-    false
+    (lo < hi).then_some((lo, hi))
 }
 
 /// Projects a 3D `SolidMesh` into 2D paths with real R-Tree depth occlusion HLR.
@@ -142,7 +132,13 @@ pub fn project_hlr_view(
     view: ProjectionView,
     section_point: Option<[f64; 3]>,
     section_normal: Option<[f64; 3]>,
-) -> ProjectedViewResult {
+) -> Result<ProjectedViewResult, String> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return Err("cannot project empty mesh".into());
+    }
+    if mesh.indices.iter().flatten().any(|&i| i as usize >= mesh.positions.len()) {
+        return Err("mesh index out of range".into());
+    }
     let (right, up, cam) = camera_basis(view, section_normal);
     let proj = |p: [f64; 3]| -> [f64; 3] { [dot3(p, right), dot3(p, up), dot3(p, cam)] };
 
@@ -150,7 +146,7 @@ pub fn project_hlr_view(
 
     let mut face_normals: Vec<[f64; 3]> = Vec::with_capacity(mesh.indices.len());
     let mut rtree_tris: Vec<ProjTri> = Vec::with_capacity(mesh.indices.len());
-    let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut edge_faces: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
 
     for (fi, &tri) in mesh.indices.iter().enumerate() {
         let a3 = mesh.positions[tri[0] as usize];
@@ -193,9 +189,8 @@ pub fn project_hlr_view(
         bmax[0] = bmax[0].max(pv[0]);
         bmax[1] = bmax[1].max(pv[1]);
     }
-    if !bmin[0].is_finite() {
-        bmin = [0.0, 0.0];
-        bmax = [100.0, 100.0];
+    if !bmin.iter().chain(&bmax).all(|v| v.is_finite()) {
+        return Err("non-finite projection bounds".into());
     }
     let diag = (bmax[0] - bmin[0]).hypot(bmax[1] - bmin[1]).max(1.0);
     let depth_eps = diag * 1e-4;
@@ -226,63 +221,31 @@ pub fn project_hlr_view(
             continue;
         }
 
-        // Adaptive subdivision along edge to split exact visible / hidden transitions.
-        let samples = ((seg_len / (diag / 40.0)).ceil() as usize).clamp(4, 32);
-        let mut run_start_t = 0.0_f64;
-        let eval_occ = |t: f64| -> bool {
-            let sx = p0[0] + (p1[0] - p0[0]) * t;
-            let sy = p0[1] + (p1[1] - p0[1]) * t;
-            let dz = p0[2] + (p1[2] - p0[2]) * t;
-            is_point_occluded(&tri_tree, sx, sy, dz, u, v, depth_eps)
-        };
-        let mut prev_occ = eval_occ(0.5 / samples as f64);
-
-        for s in 1..samples {
-            let t_mid = (s as f64 + 0.5) / samples as f64;
-            let cur_occ = eval_occ(t_mid);
-            if cur_occ != prev_occ {
-                // Binary search transition boundary.
-                let mut lo = (s as f64 - 0.5) / samples as f64;
-                let mut hi = t_mid;
-                for _ in 0..6 {
-                    let mid = 0.5 * (lo + hi);
-                    if eval_occ(mid) == prev_occ {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let t_split = 0.5 * (lo + hi);
-                let seg = PathSegment2D {
-                    start: [
-                        p0[0] + (p1[0] - p0[0]) * run_start_t,
-                        p0[1] + (p1[1] - p0[1]) * run_start_t,
-                    ],
-                    end: [
-                        p0[0] + (p1[0] - p0[0]) * t_split,
-                        p0[1] + (p1[1] - p0[1]) * t_split,
-                    ],
-                };
-                if prev_occ {
-                    hidden.push(seg);
-                } else {
-                    visible.push(seg);
-                }
-                run_start_t = t_split;
-                prev_occ = cur_occ;
+        let env = AABB::from_corners([p0[0], p0[1]], [p1[0], p1[1]]);
+        let mut intervals: Vec<_> = tri_tree.locate_in_envelope_intersecting(env)
+            .filter(|tri| !(tri.vidx.contains(&u) && tri.vidx.contains(&v)))
+            .filter_map(|tri| hidden_interval(p0, p1, tri, depth_eps))
+            .collect();
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let at = |t: f64| [
+            p0[0] + (p1[0] - p0[0]) * t,
+            p0[1] + (p1[1] - p0[1]) * t,
+        ];
+        let mut cursor = 0.0_f64;
+        let mut spans = intervals.into_iter().peekable();
+        while let Some((start, mut end)) = spans.next() {
+            while let Some(&(_, next_end)) = spans.peek().filter(|i| i.0 <= end + 1e-10) {
+                end = end.max(next_end);
+                spans.next();
             }
+            if start > cursor + 1e-10 {
+                visible.push(PathSegment2D { start: at(cursor), end: at(start) });
+            }
+            hidden.push(PathSegment2D { start: at(start), end: at(end) });
+            cursor = end;
         }
-        let seg = PathSegment2D {
-            start: [
-                p0[0] + (p1[0] - p0[0]) * run_start_t,
-                p0[1] + (p1[1] - p0[1]) * run_start_t,
-            ],
-            end: [p1[0], p1[1]],
-        };
-        if prev_occ {
-            hidden.push(seg);
-        } else {
-            visible.push(seg);
+        if cursor < 1.0 - 1e-10 {
+            visible.push(PathSegment2D { start: at(cursor), end: at(1.0) });
         }
     }
 
@@ -306,7 +269,13 @@ pub fn project_hlr_view(
     if matches!(view, ProjectionView::Section) {
         let sp = section_point.unwrap_or([0.0, 0.0, 0.0]);
         let sn = section_normal.unwrap_or([0.0, -1.0, 0.0]);
-        let loops = section_cut_2d(mesh, sp, sn);
+        // Cuts are plane-local, whereas projected edges are world-relative.
+        let mut loops = section_cut_2d(mesh, sp, sn);
+        let offset = proj(sp);
+        for p in loops.iter_mut().flatten() {
+            p[0] += offset[0];
+            p[1] += offset[1];
+        }
         for lp in &loops {
             for i in 0..lp.len() {
                 let a = lp[i];
@@ -319,7 +288,7 @@ pub fn project_hlr_view(
         }
     }
 
-    ProjectedViewResult {
+    Ok(ProjectedViewResult {
         view,
         visible,
         hidden,
@@ -327,7 +296,7 @@ pub fn project_hlr_view(
         section_hatch,
         bbox_min: bmin,
         bbox_max: bmax,
-    }
+    })
 }
 
 fn generate_45_hatch(loops: &[Vec<[f64; 2]>], spacing: f64) -> Vec<PathSegment2D> {
@@ -418,7 +387,27 @@ fn default_stroke_mm() -> f64 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ViewSpec {
+    pub scale_ratio: Option<f64>,
+    pub origin_mm: Option<SheetPoint>,
+    pub show_hidden_lines: Option<bool>,
+    #[serde(alias = "showCenterLines")]
+    pub show_centerlines: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SheetPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SheetSvgRequest {
+    #[serde(default)]
+    pub view_specs: Vec<ViewSpec>,
+    #[serde(default = "full_scale")]
+    pub scale_ratio: f64,
     pub title: String,
     #[serde(default = "default_standard")]
     pub standard: String,
@@ -436,6 +425,17 @@ pub struct SheetSvgRequest {
     pub title_block_fields: BTreeMap<String, String>,
 }
 
+fn full_scale() -> f64 { 1.0 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetDiagnostic {
+    pub code: String,
+    pub view_index: usize,
+    pub width_mm: f64,
+    pub height_mm: f64,
+}
+
 fn default_standard() -> String {
     "GB/T".to_string()
 }
@@ -443,6 +443,9 @@ fn default_standard() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SheetSvgResult {
+    /// Paper center, projected model center and reciprocal scale, shared with CAD exporters.
+    pub view_cells: Vec<[f64; 5]>,
+    pub diagnostics: Vec<SheetDiagnostic>,
     pub svg: String,
     pub width_mm: f64,
     pub height_mm: f64,
@@ -540,7 +543,7 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
             .spot_name
             .map(|s| format!(" data-spot-color=\"{}\"", xml_esc(&s)))
             .unwrap_or_default();
-        (entry.stroke_hex, entry.stroke_width_mm, spot)
+        (xml_esc(&entry.stroke_hex), entry.stroke_width_mm, spot)
     };
 
     let mut svg = String::with_capacity(8192);
@@ -583,20 +586,53 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
     let cell_w = avail_w / cols as f64;
     let cell_h = avail_h / rows as f64;
 
+    let mut diagnostics = Vec::new();
+    let mut view_cells = Vec::with_capacity(req.views.len());
+    let mut footprints: Vec<LabelRect> = Vec::with_capacity(req.views.len());
     for (idx, view) in req.views.iter().enumerate() {
         let col = idx % cols;
         let row = idx / cols;
-        let vw = (view.bbox_max[0] - view.bbox_min[0]).max(1.0);
-        let vh = (view.bbox_max[1] - view.bbox_min[1]).max(1.0);
-        let scale = ((cell_w * 0.78) / vw).min((cell_h * 0.72) / vh);
-        let cx = 15.0 + cell_w * (col as f64 + 0.5);
-        let cy = 15.0 + cell_h * (row as f64 + 0.5);
+        let vw = view.bbox_max[0] - view.bbox_min[0];
+        let vh = view.bbox_max[1] - view.bbox_min[1];
+        let spec = req.view_specs.get(idx);
+        let scale = spec.and_then(|s| s.scale_ratio).unwrap_or(req.scale_ratio).recip();
+        let origin = spec.and_then(|s| s.origin_mm.as_ref());
+        let cx = origin.map_or(15.0 + cell_w * (col as f64 + 0.5), |p| p.x);
+        let cy = origin.map_or(15.0 + cell_h * (row as f64 + 0.5), |p| p.y);
+        // Compare actual projected extents in paper space; touching edges are not overlap.
+        let bounds = LabelRect {
+            min: [cx - vw * scale / 2., cy - vh * scale / 2.],
+            max: [cx + vw * scale / 2., cy + vh * scale / 2.],
+        };
+        if footprints.iter().any(|prev| (0..2).all(|i|
+            prev.min[i] < bounds.max[i] && bounds.min[i] < prev.max[i]
+        )) {
+            diagnostics.push(SheetDiagnostic {
+                code: "VIEW_OVERLAPS_VIEW".into(), view_index: idx,
+                width_mm: vw * scale, height_mm: vh * scale,
+            });
+        }
+        footprints.push(bounds);
+        let exceeds_cell = if origin.is_some() {
+            cx - vw * scale / 2. < 15. || cx + vw * scale / 2. > w - 15.
+                || cy - vh * scale / 2. < 15. || cy + vh * scale / 2. + 8. > h - 33.
+        } else {
+            vw * scale > cell_w || vh * scale + 8.0 > cell_h
+        };
+        if exceeds_cell {
+            diagnostics.push(SheetDiagnostic {
+                code: "VIEW_EXCEEDS_CELL".into(), view_index: idx,
+                width_mm: vw * scale, height_mm: vh * scale,
+            });
+        }
         let mx = 0.5 * (view.bbox_min[0] + view.bbox_max[0]);
         let my = 0.5 * (view.bbox_min[1] + view.bbox_max[1]);
+        view_cells.push([cx, cy, mx, my, scale]);
         let tx = |p: [f64; 2]| -> [f64; 2] { [cx + (p[0] - mx) * scale, cy - (p[1] - my) * scale] };
 
         let vname = format!("{:?}", view.view).to_ascii_uppercase();
-        let _ = writeln!(svg, "  <g id=\"view-{idx}-{vname}\" data-view=\"{vname}\">");
+        let warning = if exceeds_cell { r#" data-diagnostic="VIEW_EXCEEDS_CELL""# } else { "" };
+        let _ = writeln!(svg, "  <g id=\"view-{idx}-{vname}\" data-view=\"{vname}\"{warning}>");
 
         if !view.section_hatch.is_empty() {
             let _ = writeln!(
@@ -614,7 +650,7 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
             }
             let _ = writeln!(svg, "    </g>");
         }
-        if !view.hidden.is_empty() {
+        if !view.hidden.is_empty() && spec.and_then(|s| s.show_hidden_lines) != Some(false) {
             let _ = writeln!(
                 svg,
                 "    <g data-layer=\"HIDDEN\" fill=\"none\" stroke=\"{hid_col}\" stroke-width=\"{hid_sw:.2}\" stroke-dasharray=\"2.4 1.4\"{hid_spot}>"
@@ -645,7 +681,7 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         }
         let _ = writeln!(svg, "    </g>");
 
-        if !view.centerlines.is_empty() {
+        if !view.centerlines.is_empty() && spec.and_then(|s| s.show_centerlines) != Some(false) {
             let _ = writeln!(
                 svg,
                 "    <g data-layer=\"CENTER\" fill=\"none\" stroke=\"{ctr_col}\" stroke-width=\"{ctr_sw:.2}\" stroke-dasharray=\"5 1.2 0.8 1.2\"{ctr_spot}>"
@@ -718,6 +754,7 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
                 min: [lx - tw * 0.5, ly - th],
                 max: [lx + tw * 0.5, ly + 0.8],
             });
+            let off = off + step as f64 * 5.0;
             let d1 = [d.p1[0] + nx * off, d.p1[1] + ny * off];
             let d2 = [d.p2[0] + nx * off, d.p2[1] + ny * off];
             let _ = writeln!(
@@ -831,11 +868,8 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
     let tb_h = 22.0;
     let tb_x = w - 10.0 - tb_w;
     let tb_y = h - 10.0 - tb_h;
-    let scale_label = req
-        .title_block_fields
-        .get("scale")
-        .map(String::as_str)
-        .unwrap_or("1:1");
+    let scale_label = format!("1:{}", req.scale_ratio);
+    let number = req.title_block_fields.get("sheetNumber").map(String::as_str).unwrap_or("");
     let mat_label = req
         .title_block_fields
         .get("material")
@@ -861,7 +895,7 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"sans-serif\" font-size=\"4.0\" fill=\"#111317\" stroke=\"none\">{}</text>",
         tb_x + 4.0,
         tb_y + 7.2,
-        xml_esc(&req.title)
+        xml_esc(&format!("{}  {}", req.title, number))
     );
     let _ = writeln!(
         svg,
@@ -869,13 +903,15 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         tb_x + 4.0,
         tb_y + 17.5,
         xml_esc(&req.standard),
-        xml_esc(scale_label),
+        xml_esc(&scale_label),
         xml_esc(mat_label)
     );
     let _ = writeln!(svg, "  </g>");
     let _ = writeln!(svg, "</svg>");
 
     SheetSvgResult {
+        view_cells,
+        diagnostics,
         svg,
         width_mm: w,
         height_mm: h,

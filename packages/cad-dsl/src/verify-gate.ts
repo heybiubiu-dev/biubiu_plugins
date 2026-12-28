@@ -1,4 +1,10 @@
 import {
+  assertAliases, assertConstraintValues, assertDocumentIdentifiers, assertDocumentValues,
+  assertFeatureValues, assertVariableValues, isValidViewIdent, validFeatureIdentifiers,
+} from "./dsl-validation.js";
+import {
+  createCadDocument,
+  SOLID_FEATURE_KINDS, DRAWING_VIEW_KINDS, PAPER_SIZES_MM,
   getSheetDimensionsMm,
   type BBox2D,
   type CadCorridor,
@@ -14,10 +20,10 @@ import {
   type Point2DExpr,
   type SketchEntity2D,
 } from "./ast.js";
-import { detectTier2Promotion, sortFeatureTimeline, type Tier2PromotionResult } from "./dag.js";
+import { detectTier2Promotion, sortFeatureTimeline, type FeatureDagDiagnostic, type Tier2PromotionResult } from "./dag.js";
 import {
-  evaluateVariables,
-  isProbablyScalarOnlyExpression,
+  evaluateVariables, hasInvalidBounds, type ExpressionDiagnostic, type VariableEvalResult,
+  inferExpressionDimensions, parseExpression, type ExpressionSlot, type ExprAst,
   resolveNumericParam,
   scaleLengthExpression,
   type CadScalarValue,
@@ -33,11 +39,12 @@ import {
   padBBox,
   pointsToBBox,
   polygonArea,
+  stitchLineLoop, dimensionAxis,
   tessellatePolyline,
 } from "./geometry2d.js";
 import {
   formatScaleRatio,
-  LENGTH_UNIT_TO_MM,
+  LENGTH_UNIT_TO_MM, isCadLengthUnit, isCadVariableUnit,
   parseScaleRatio,
   recommendStandardScale,
   type CadAngleUnit,
@@ -122,6 +129,7 @@ export interface CadVerificationReport {
   readonly hotspotCrops: HotspotCropRegion[];
   readonly healedDocument: CadDocumentAst;
   readonly evaluatedVariables: Record<string, CadScalarValue>;
+  readonly dagDiagnostics?: readonly FeatureDagDiagnostic[];
   readonly featureOrder: string[];
 }
 
@@ -165,6 +173,19 @@ function tryResolvePoint(
   return { x, y };
 }
 
+function resolvePolyline(
+  vertices: readonly (Point2DExpr & { bulge?: CadScalarExpr })[],
+  env: Readonly<Record<string, CadScalarValue>>,
+) {
+  const points: (Point2D & { bulge?: number })[] = [];
+  for (const vertex of vertices) {
+    const p = tryResolvePoint(vertex, env, "mm");
+    const bulge = vertex.bulge === undefined ? undefined : tryResolveNumber(vertex.bulge, env, "mm");
+    if (p) points.push(bulge === undefined ? p : { ...p, bulge });
+  }
+  return points;
+}
+
 function scaleExprValue(
   expr: CadScalarExpr,
   factor: number,
@@ -185,28 +206,171 @@ function scalePointExpr(
   };
 }
 
-export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
-  if (doc.unit === "mm") return doc;
-  const factor = LENGTH_UNIT_TO_MM[doc.unit];
+// Check the entire converted tree before any geometry, healing, or JSON serialization.
+function assertFiniteValues(value: unknown, path: string): void {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new RangeError("Non-finite CAD value at " + path);
+  }
+  if (value && typeof value === "object") {
+    for (const [key, child] of Object.entries(value)) assertFiniteValues(child, path + "." + key);
+  }
+}
 
-  // Collect variables that carry length dimension so expressions like "$w * 2" keep
-  // the dimensionless multiplier 2 untouched while "$w + 1" and "2 + 3" scale to mm.
-  const lengthVars = new Set<string>();
-  for (const [k, v] of Object.entries(doc.variables)) {
-    if (v.unit === "deg" || v.unit === "rad") continue;
-    if (v.unit !== undefined) {
-      lengthVars.add(k);
-    } else if (typeof v.value === "number") {
-      lengthVars.add(k);
-    } else if (typeof v.value === "string" && !isProbablyScalarOnlyExpression(v.value)) {
-      lengthVars.add(k);
+function assertFlags(item: object, ...keys: string[]): void {
+  for (const key of keys) {
+    const value = (item as Record<string, unknown>)[key];
+    if (value !== undefined && typeof value !== "boolean") throw new TypeError(key + " must be boolean");
+  }
+}
+
+const featureAliases = [
+  ["op", "kind"], ["booleanOp", "operation"], ["rBottom", "r_bottom"], ["rTop", "r_top"],
+  ["totalAngleDeg", "total_angle_deg", "angleDeg", "angle_deg", "angle"],
+  ["profileRz", "profile_rz"], ["planePoint", "plane_point"], ["planeNormal", "plane_normal", "normal"],
+  ["dir", "direction"], ["divsU", "divs_u"], ["divsV", "divs_v"],
+];
+
+// Check raw descriptors before scaling, resolving references or dropping suppressed nodes.
+// A timeline may be an array, but each individual operand must be an object.
+export function assertFeatureFlags(input: unknown, requireKind = false): void {
+  function visit(value: unknown): void {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Expected a solid feature");
+    const feature = value as Record<string, unknown>;
+    assertFeatureValues(feature);
+    if (!validFeatureIdentifiers(feature)) throw new TypeError("Invalid feature identifier or reference");
+    for (const keys of featureAliases) assertAliases(feature, keys);
+    const kind = feature.op ?? feature.kind;
+    if (requireKind && (typeof kind !== "string" || !kind.trim())) throw new TypeError("Expected a feature kind");
+    // Box depth and height are independent dimensions.
+    if (typeof kind === "string" && kind.toLowerCase() === "extrude") assertAliases(feature, ["depth", "height"]);
+    for (const key of ["target", "a", "b"]) {
+      if (feature[key] !== undefined) visit(feature[key]);
     }
   }
+  if (Array.isArray(input)) input.forEach(visit);
+  else visit(input);
+}
 
+export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
+  assertFeatureFlags(doc.features);
+  for (const layer of doc.layers) assertFlags(layer, "visible", "locked", "printable");
+  for (const sketch of doc.sketches) {
+    assertFlags(sketch, "expectedClosed");
+    for (const c of sketch.constraints) assertConstraintValues(c);
+  }
+  for (const group of [...doc.sketches, ...doc.blocks ?? []]) {
+    for (const entity of group.entities) assertFlags(entity, "construction", "closed");
+  }
+  const viewFlags = ["showHiddenLines", "showCenterlines", "showCenterLines"];
+  for (const sheet of doc.sheets) {
+    assertFlags(sheet, ...viewFlags);
+    assertAliases(sheet, ["showCenterlines", "showCenterLines"]);
+    for (const view of sheet.views) {
+      assertFlags(view, ...viewFlags);
+      assertAliases(view, ["showCenterlines", "showCenterLines"]);
+    }
+  }
+  for (const metric of doc.solidMetrics ?? []) assertFlags(metric, "isWatertight");
+  for (const corridor of doc.corridors ?? []) assertFlags(corridor, "accessible");
+  for (const frame of doc.gdtFrames ?? []) assertFlags(frame, "diameterZone");
+  const normalized = convertDocumentToMm(doc);
+  assertFiniteValues(normalized, "document");
+  return normalized;
+}
+
+// Declared bounds must be checked before conversion can turn them into a generic
+// non-finite value error. Compare actual values only in canonical units.
+export function normalizeAndEvaluateDocument(raw: CadDocumentAst) {
+  if (Object.values(raw.variables).some(hasInvalidBounds)) {
+    return { doc: null, evaluated: evaluateVariables(raw.variables) };
+  }
+  assertVariableValues(raw.variables);
+  const doc = normalizeDocumentToMm(raw);
+  return { doc, evaluated: evaluateVariables(doc.variables) };
+}
+
+const featureLengths = new Set([
+  "width", "height", "depth", "thickness", "radius", "rBottom", "r_bottom", "rTop", "r_top",
+  "bendRadius", "distance", "spacing", "z0", "center", "offset", "step", "planePoint", "plane_point",
+  "outer", "holes", "profileRz", "profile_rz", "profiles", "rail", "positions",
+]);
+
+const featureScalars = ["count", "segments", "divsU", "divsV", "divs_u", "divs_v"];
+const directionFields = new Set([
+  "dir", "direction", "axis", "normal", "planeNormal", "plane_normal", "sectionNormal", "section_normal", "xAxis",
+]);
+const featureAngles = ["angle", "angleDeg", "angle_deg", "totalAngleDeg", "total_angle_deg"];
+
+function inferLengthVariables(doc: CadDocumentAst): Set<string> {
+  type Slot = ExpressionSlot;
+  const slots = new Map<string, Slot>();
+  function register(slot: Slot, keys: string[]) {
+    for (const key of keys) slots.set(key, slot);
+  }
+  register("length", [...featureLengths, "x", "y", "z", "rx", "ry", "cornerRadius", "profile",
+    "offsetMm", "heightMm", "textHeightMm", "clearWidthMm", "diameterMm", "toleranceValueMm", "widthMm",
+    "requiredDiameterMm", "minX", "maxX", "minY", "maxY", "plusMm", "minusMm"]);
+  register("dimensionless", [...featureScalars, "scaleX", "scaleY", "scale", "degree", "bulge"]);
+  register("angular", [...featureAngles, "valueDeg", "rotationDeg",
+    "startAngleDeg", "endAngleDeg"]);
+  register("direction", [...directionFields]);
+
+  const expressions: [ExprAst, Slot][] = [];
+  function mark(expr: string, slot: Slot) {
+    expressions.push([parseExpression(expr.trim().replace(/^=/, "")), slot]);
+  }
+  function visit(value: unknown, slot?: Slot): void {
+    if (typeof value === "string" && slot) mark(value, slot);
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child, slot);
+    } else if (value && typeof value === "object") {
+      const kind = "kind" in value ? value.kind : undefined;
+      for (const [key, child] of Object.entries(value)) {
+        if (key === "attributes" || key === "customFields") continue;
+        // Axis labels and drawing ratios (e.g. 1:2) are not scalar expressions.
+        if (key === "axis" && (child === "x" || child === "y")) continue;
+        if (key === "scale" && typeof child === "string" && child.includes(":") && !child.includes("?")) continue;
+        const field = key === "value" ? (kind === "angular" || kind === "angle" ? "angular" : "length")
+          : slot === "direction" ? slot : slots.get(key);
+        visit(child, field);
+      }
+    }
+  }
+  for (const branch of [doc.sketches, doc.features, doc.dimensions, doc.corridors, doc.turningCircles,
+    doc.gdtFrames, doc.blocks, doc.blockInserts, doc.hatches, doc.sheets]) visit(branch);
+  return inferExpressionDimensions(expressions, doc.variables, true);
+}
+
+function convertDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
+  if (!isCadLengthUnit(doc.unit)) throw new RangeError("Unsupported document unit: " + doc.unit);
+  for (const [name, variable] of Object.entries(doc.variables)) {
+    if (variable.unit !== undefined && !isCadVariableUnit(variable.unit)) {
+      throw new RangeError("Unsupported unit for $" + name + ": " + variable.unit);
+    }
+  }
+  for (const dim of doc.dimensions ?? []) {
+    const tol = dim.tolerance;
+    if (tol === undefined) continue;
+    if (!tol || typeof tol !== "object" || Array.isArray(tol) ||
+        (tol.fitClass !== undefined && (typeof tol.fitClass !== "string" || !tol.fitClass.trim())) ||
+        (tol.plusMm !== undefined && !Number.isFinite(tol.plusMm)) ||
+        (tol.minusMm !== undefined && !Number.isFinite(tol.minusMm)) ||
+        (tol.plusMm ?? 0) < -(tol.minusMm ?? 0)) {
+      throw new RangeError("Invalid dimension tolerance: " + dim.id);
+    }
+  }
+  const lengthVars = inferLengthVariables(doc);
+  const factor = LENGTH_UNIT_TO_MM[doc.unit];
+  if (!doc.features.length && doc.unit === "mm" && !Object.values(doc.variables).some(v =>
+    v.unit && isCadLengthUnit(v.unit) && v.unit !== "mm")) return doc;
   const variables = Object.fromEntries(
     Object.entries(doc.variables).map(([k, v]) => {
-      if (v.unit === "deg" || v.unit === "rad") return [k, v];
-      const varFactor = v.unit !== undefined ? LENGTH_UNIT_TO_MM[v.unit] : factor;
+      if (!lengthVars.has(k)) {
+        // Scalar results can still contain dimensional operands (e.g. a pitch ratio).
+        return [k, typeof v.value === "string"
+          ? { ...v, value: scaleLengthExpression(v.value, factor, lengthVars, false) } : v];
+      }
+      const varFactor = v.unit !== undefined && isCadLengthUnit(v.unit) ? LENGTH_UNIT_TO_MM[v.unit] : factor;
       if (typeof v.value === "number") {
         return [
           k,
@@ -235,6 +399,13 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
     }),
   );
 
+  // Angles and ratios keep their result unit, but may contain document lengths.
+  const scalar = (value: CadScalarExpr): CadScalarExpr =>
+    typeof value === "string" ? scaleLengthExpression(value, factor, lengthVars, false) : value;
+
+  const drawingScale = (value: CadScalarExpr) =>
+    typeof value === "string" && value.includes(":") && !value.includes("?") ? value : scalar(value);
+
   const scaleEntity = (e: SketchEntity2D): SketchEntity2D => {
     switch (e.kind) {
       case "point":
@@ -250,6 +421,8 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
           ...e,
           center: scalePointExpr(e.center, factor, lengthVars),
           radius: scaleExprValue(e.radius, factor, lengthVars),
+          startAngleDeg: scalar(e.startAngleDeg),
+          endAngleDeg: scalar(e.endAngleDeg),
         };
       case "circle":
         return {
@@ -263,6 +436,7 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
           center: scalePointExpr(e.center, factor, lengthVars),
           rx: scaleExprValue(e.rx, factor, lengthVars),
           ry: scaleExprValue(e.ry, factor, lengthVars),
+          ...(e.rotationDeg !== undefined && { rotationDeg: scalar(e.rotationDeg) }),
         };
       case "polyline":
         return {
@@ -271,6 +445,7 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
             ...v,
             x: scaleExprValue(v.x, factor, lengthVars),
             y: scaleExprValue(v.y, factor, lengthVars),
+            ...(v.bulge !== undefined && { bulge: scalar(v.bulge) }),
           })),
         };
       case "rect":
@@ -287,35 +462,81 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
         return {
           ...e,
           controlPoints: e.controlPoints.map((p) => scalePointExpr(p, factor, lengthVars)),
+          ...(e.degree !== undefined && { degree: scalar(e.degree) }),
         };
       case "text":
         return {
           ...e,
           position: scalePointExpr(e.position, factor, lengthVars),
           heightMm: scaleExprValue(e.heightMm, factor, lengthVars),
+          ...(e.rotationDeg !== undefined && { rotationDeg: scalar(e.rotationDeg) }),
         };
     }
   };
 
   const sketches: CadSketch[] = doc.sketches.map((sk) => ({
     ...sk,
+    ...(sk.offsetMm !== undefined && { offsetMm: scaleExprValue(sk.offsetMm, factor, lengthVars) }),
     entities: sk.entities.map(scaleEntity),
-    constraints: sk.constraints.map((c) =>
-      c.value !== undefined && (c.kind === "distance" || c.kind === "radius" || c.kind === "diameter")
-        ? { ...c, value: scaleExprValue(c.value, factor, lengthVars) }
-        : c,
-    ),
+    constraints: sk.constraints.map(c => ({
+      ...c,
+      ...(c.value !== undefined && { value: c.kind === "angle" ? scalar(c.value)
+        : scaleExprValue(c.value, factor, lengthVars) }),
+      ...(c.valueDeg !== undefined && { valueDeg: scalar(c.valueDeg) }),
+    })),
   }));
 
-  const features = doc.features.map((f) => ({
-    ...f,
-    ...(f.depth !== undefined ? { depth: scaleExprValue(f.depth, factor, lengthVars) } : {}),
-    ...(f.thickness !== undefined ? { thickness: scaleExprValue(f.thickness, factor, lengthVars) } : {}),
-    ...(f.radius !== undefined ? { radius: scaleExprValue(f.radius, factor, lengthVars) } : {}),
-    ...(f.bendRadius !== undefined ? { bendRadius: scaleExprValue(f.bendRadius, factor, lengthVars) } : {}),
-    ...(f.distance !== undefined ? { distance: scaleExprValue(f.distance, factor, lengthVars) } : {}),
-    ...(f.spacing !== undefined ? { spacing: scaleExprValue(f.spacing, factor, lengthVars) } : {}),
-  }));
+  // Only length-bearing fields are dimensional. In particular never scale
+  // normals, angles, tessellation counts, indices or pattern counts.
+  const lengths = featureLengths;
+  const kinds = new Set<string>(SOLID_FEATURE_KINDS);
+  function scaleCoordinates(input: unknown): unknown {
+    if (Array.isArray(input)) return input.map(scaleCoordinates);
+    if (typeof input === "number" || typeof input === "string") return scaleExprValue(input, factor, lengthVars);
+    if (input && typeof input === "object" && "x" in input && "y" in input) {
+      return { ...input, x: scaleCoordinates(input.x), y: scaleCoordinates(input.y),
+        ...("z" in input && { z: scaleCoordinates(input.z) }) };
+    }
+    throw new RangeError("Invalid length or coordinate in solid feature");
+  }
+  function scaleDirection(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(scaleDirection);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, scaleDirection(v)]));
+    }
+    return typeof value === "string" ? scalar(value) : value;
+  }
+  function scaleFeature<T extends object>(feature: T): T {
+    if (Array.isArray(feature)) return feature.map(scaleFeature) as T;
+    const out: Record<string, unknown> = { ...feature } as Record<string, unknown>;
+    const name = out.op ?? out.kind;
+    if (doc.unit !== "mm" && (typeof name !== "string" || !kinds.has(name))) {
+      throw new RangeError("Unsupported non-mm solid feature: " + String(name));
+    }
+    for (const [key, value] of Object.entries(out)) {
+      if (value === undefined) continue;
+      if (lengths.has(key)) out[key] = scaleCoordinates(value);
+      if (directionFields.has(key)) out[key] = scaleDirection(value);
+      if (typeof value === "string" && (featureScalars.includes(key) || featureAngles.includes(key))) {
+        out[key] = scalar(value);
+      }
+      if (key === "profile") {
+        if (Array.isArray(value)) out[key] = scaleCoordinates(value);
+        else if (value && typeof value === "object" && "kind" in value && value.kind === "rect") {
+          const rect: Record<string, unknown> = { ...value };
+          for (const field of ["width", "height", "cornerRadius", "origin"]) {
+            if (rect[field] !== undefined) rect[field] = scaleCoordinates(rect[field]);
+          }
+          out[key] = rect;
+        } else if (doc.unit !== "mm") throw new RangeError("Unsupported non-mm inline profile");
+      }
+      if ((key === "target" || key === "a" || key === "b") && value && typeof value === "object") {
+        out[key] = scaleFeature(value);
+      }
+    }
+    return out as T;
+  }
+  const features = doc.features.map(scaleFeature);
 
   const corridors: CadCorridor[] | undefined = doc.corridors?.map((c) => ({
     ...c,
@@ -332,9 +553,11 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
     ...d,
     anchorPoints: d.anchorPoints.map((p) => scalePointExpr(p, factor, lengthVars)),
     textPos: scalePointExpr(d.textPos, factor, lengthVars),
-    ...(d.value !== undefined && d.kind !== "angular"
-      ? { value: scaleExprValue(d.value, factor, lengthVars) }
-      : {}),
+    ...(d.textHeightMm !== undefined && { textHeightMm: scaleExprValue(d.textHeightMm, factor, lengthVars) }),
+    ...(d.rotationDeg !== undefined && { rotationDeg: scalar(d.rotationDeg) }),
+    ...(d.value !== undefined && {
+      value: d.kind === "angular" ? scalar(d.value) : scaleExprValue(d.value, factor, lengthVars),
+    }),
     ...(d.leaderPoints !== undefined
       ? { leaderPoints: d.leaderPoints.map((p) => scalePointExpr(p, factor, lengthVars)) }
       : {}),
@@ -343,6 +566,7 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
   const gdtFrames: CadGdtFrame[] | undefined = doc.gdtFrames?.map((g) => ({
     ...g,
     position: scalePointExpr(g.position, factor, lengthVars),
+    ...(g.heightMm !== undefined && { heightMm: scaleExprValue(g.heightMm, factor, lengthVars) }),
     toleranceValueMm: scaleExprValue(g.toleranceValueMm, factor, lengthVars),
     ...(g.leaderPoints !== undefined
       ? { leaderPoints: g.leaderPoints.map((p) => scalePointExpr(p, factor, lengthVars)) }
@@ -355,6 +579,28 @@ export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
     variables,
     sketches,
     features,
+    sheets: doc.sheets.map(sheet => ({
+      ...sheet,
+      ...(sheet.scale !== undefined && { scale: drawingScale(sheet.scale) }),
+      views: sheet.views.map(view => view.scale === undefined ? view : { ...view, scale: drawingScale(view.scale) }),
+    })),
+    ...(doc.blocks && { blocks: doc.blocks.map((block) => ({
+      ...block,
+      ...(block.basePoint && { basePoint: scalePointExpr(block.basePoint, factor, lengthVars) }),
+      entities: block.entities.map(scaleEntity),
+    })) }),
+    ...(doc.blockInserts && { blockInserts: doc.blockInserts.map((insert) => ({
+      ...insert, position: scalePointExpr(insert.position, factor, lengthVars),
+      ...(insert.rotationDeg !== undefined && { rotationDeg: scalar(insert.rotationDeg) }),
+      ...(insert.scaleX !== undefined && { scaleX: scalar(insert.scaleX) }),
+      ...(insert.scaleY !== undefined && { scaleY: scalar(insert.scaleY) }),
+    })) }),
+    ...(doc.hatches && { hatches: doc.hatches.map((hatch) => ({
+      ...hatch,
+      ...(hatch.scale !== undefined && { scale: scalar(hatch.scale) }),
+      ...(hatch.angleDeg !== undefined && { angleDeg: scalar(hatch.angleDeg) }),
+      boundaryLoops: hatch.boundaryLoops.map((loop) => loop.map((p) => scalePointExpr(p, factor, lengthVars))),
+    })) }),
     ...(corridors !== undefined ? { corridors } : {}),
     ...(turningCircles !== undefined ? { turningCircles } : {}),
     ...(dimensions !== undefined ? { dimensions } : {}),
@@ -417,11 +663,7 @@ function sketchLoopClosureCheck(
         includeBBox({ minX: c.x - maxR, minY: c.y - maxR, maxX: c.x + maxR, maxY: c.y + maxR });
       }
     } else if (e.kind === "polyline") {
-      const pts: { x: number; y: number; bulge?: number }[] = [];
-      for (const v of e.vertices) {
-        const p = tryResolvePoint(v, env, "mm");
-        if (p) pts.push(v.bulge !== undefined ? { ...p, bulge: v.bulge } : p);
-      }
+      const pts = resolvePolyline(e.vertices, env);
       if (pts.length >= 2) {
         const tess = tessellatePolyline(pts, e.closed);
         includeBBox(pointsToBBox(tess));
@@ -486,6 +728,13 @@ function sketchLoopClosureCheck(
   }
 
   const stitchedClosed = openPts.length > 0 && unpaired === 0;
+  if (stitchedClosed && nonConstruction.every(e => e.kind === "line")) {
+    const segments = nonConstruction.map((_,i) => [openPts[2*i]!,openPts[2*i+1]!] as const);
+    if (openPts.length === 2*segments.length) {
+      const loop = stitchLineLoop(segments,tol);
+      if (loop) totalArea += polygonArea(loop);
+    }
+  }
   const closed = (hasClosedPrimitive || stitchedClosed) && unpaired === 0;
 
   return {
@@ -499,7 +748,7 @@ function sketchLoopClosureCheck(
 
 function estimateDimensionBBox(dim: CadDimension, env: Readonly<Record<string, CadScalarValue>>): BBox2D {
   const pos = tryResolvePoint(dim.textPos, env, "mm") ?? { x: 0, y: 0 };
-  const h = dim.textHeightMm ?? 3.5;
+  const h = tryResolveNumber(dim.textHeightMm ?? 3.5, env, "mm") ?? 3.5;
   const label =
     dim.textOverride ??
     (dim.value !== undefined ? String(tryResolveNumber(dim.value, env, "mm")?.toFixed(2) ?? dim.value) : "00.00");
@@ -522,7 +771,7 @@ function estimateDimensionBBox(dim: CadDimension, env: Readonly<Record<string, C
 
 function estimateGdtBBox(frame: CadGdtFrame, env: Readonly<Record<string, CadScalarValue>>): BBox2D {
   const pos = tryResolvePoint(frame.position, env, "mm") ?? { x: 0, y: 0 };
-  const h = frame.heightMm ?? 7;
+  const h = tryResolveNumber(frame.heightMm ?? 7, env, "mm") ?? 7;
   const cells = 2 + frame.datums.length;
   const width = cells * (h * 1.6);
   return {
@@ -589,10 +838,17 @@ export function staggerOverlappingDimensions(
           const dim = mutableDims[b.idx]!;
           const oldPt = tryResolvePoint(dim.textPos, env, "mm") ?? { x: 0, y: 0 };
           const newPt: Point2D = { x: oldPt.x, y: Number((oldPt.y + shiftY).toFixed(3)) };
+          // Moving the label must not change which dimension is being measured.
+          const first = dim.anchorPoints[0], last = dim.anchorPoints[1] ?? first;
+          const start = first && tryResolvePoint(first,env,"mm"), end = last && tryResolvePoint(last,env,"mm");
+          const leader = dim.kind === "ordinate" && dim.leaderPoints?.[0];
+          const label = leader ? tryResolvePoint(leader,env,"mm") : oldPt;
           mutableDims[b.idx] = {
             ...dim,
+            ...(!dim.axis && (dim.kind === "linear" || dim.kind === "ordinate") && start && end && label
+              && { axis: dimensionAxis(dim.kind,start,end,label) }),
             textPos: newPt,
-            ...(dim.leaderPoints && dim.leaderPoints.length > 0
+            ...(dim.leaderPoints && dim.leaderPoints.length > (dim.kind === "ordinate" ? 1 : 0)
               ? {
                   leaderPoints: [
                     ...dim.leaderPoints.slice(0, -1),
@@ -927,7 +1183,58 @@ export function verifyCadDocument(
     maxHotspotCrops: options.maxHotspotCrops ?? DEFAULT_OPTS.maxHotspotCrops,
   };
 
-  let doc = normalizeDocumentToMm(rawDoc);
+  function variableIssue(diag: ExpressionDiagnostic): VerificationIssue {
+    return {
+      code: diag.code, layer: 1, severity: "error", message: diag.message,
+      i18nKey: `cad.lint.${diag.code.toLowerCase()}`,
+      ...(diag.variable !== undefined ? { entityId: diag.variable } : {}),
+    };
+  }
+  function failedInput(issues: VerificationIssue[]): CadVerificationReport {
+    // Do not leak invalid numbers into the wire report (JSON would change them to null).
+    const empty = createCadDocument({ id: rawDoc.id });
+    return {
+      passed: false, tier2Promotion: detectTier2Promotion(empty), issues,
+      layer1: summarizeLayer(issues), layer2: summarizeLayer([]), layer3: summarizeLayer([]),
+      healingActions: [], hotspotCrops: [], healedDocument: empty, evaluatedVariables: {}, featureOrder: [],
+    };
+  }
+
+  let doc: CadDocumentAst;
+  let varResult: VariableEvalResult;
+  let invalidSheet = false;
+  try {
+    const normalized = normalizeAndEvaluateDocument(rawDoc);
+    varResult = normalized.evaluated;
+    if (!normalized.doc) return failedInput(varResult.diagnostics.map(variableIssue));
+    doc = normalized.doc;
+    const activeIds = new Set(doc.features.filter(f => f.suppressed !== true).map(f => f.id));
+    for (const s of doc.sheets) {
+      if ((typeof s.size === "string" ? !Object.hasOwn(PAPER_SIZES_MM, s.size)
+            : !(s.size.widthMm > 0 && s.size.heightMm > 0)) ||
+          (s.orientation !== undefined && s.orientation !== "landscape" && s.orientation !== "portrait") ||
+          !Array.isArray(s.views) || s.views.some((v) => !DRAWING_VIEW_KINDS.includes(v.kind))) {
+        invalidSheet = true;
+        throw new RangeError("Invalid paper size, orientation or view on sheet " + s.id);
+      }
+      for (const v of s.views) {
+        const source = v.sourceFeatureId;
+        if (source !== undefined && (!isValidViewIdent(source) || !activeIds.has(source))) {
+          return failedInput([{
+            code: "VIEW_MISSING_SOURCE", layer: 1, severity: "error", sheetId: s.id, entityId: v.id,
+            message: "Missing active feature for view " + v.id, i18nKey: "cad.lint.view_missing_source",
+          }]);
+        }
+      }
+    }
+    assertDocumentValues(rawDoc);
+    assertDocumentIdentifiers(doc);
+  } catch (error) {
+    return failedInput([{
+      code: invalidSheet ? "INVALID_SHEET" : "INVALID_UNIT_CONVERSION", layer: 1, severity: "error",
+      message: String(error), i18nKey: invalidSheet ? "cad.lint.invalid_sheet" : "cad.lint.invalid_unit_conversion",
+    }]);
+  }
   const tier2Promotion = detectTier2Promotion(doc);
   const layer1Issues: VerificationIssue[] = [];
   const layer2Issues: VerificationIssue[] = [];
@@ -945,18 +1252,40 @@ export function verifyCadDocument(
     });
   }
 
-  const varResult = evaluateVariables(doc.variables);
   const env = varResult.values;
-  for (const diag of varResult.diagnostics) {
-    layer1Issues.push({
-      code: diag.code,
-      layer: 1,
-      severity: "error",
-      message: diag.message,
-      i18nKey: `cad.lint.${diag.code.toLowerCase()}`,
-      ...(diag.variable !== undefined ? { entityId: diag.variable } : {}),
-    });
+  function resolveScale(value: string | number) {
+    if (typeof value !== "string" || (value.includes(":") && !value.includes("?"))) return value;
+    return tryResolveNumber(value, env, "mm") ?? value;
   }
+  doc = { ...doc, sheets: doc.sheets.map(s => ({
+    ...s, ...(s.scale !== undefined && { scale: resolveScale(s.scale) }),
+    views: s.views.map(v => v.scale === undefined ? v : { ...v, scale: resolveScale(v.scale) }),
+  })) };
+  for (const diag of varResult.diagnostics) layer1Issues.push(variableIssue(diag));
+
+  // Expressions can overflow even when every literal passed the conversion check.
+  const scalarKeys = new Set([
+    "x", "y", "z", "scaleX", "scaleY", "rotationDeg", "startAngleDeg", "endAngleDeg",
+    "rx", "ry", "radius", "width", "height", "cornerRadius", "heightMm", "textHeightMm", "depth",
+    "value", "thickness", "bendRadius", "distance", "spacing", "diameterMm",
+    "clearWidthMm", "toleranceValueMm", "valueDeg", "bulge", "degree", ...featureAngles, ...featureScalars,
+  ]);
+  function checkExpressions(obj: unknown, path: string): void {
+    if (!obj || typeof obj !== "object") return;
+    for (const [key, child] of Object.entries(obj)) {
+      if (key === "attributes") continue; // block attributes are arbitrary user text
+      const field = path + "." + key;
+      if (typeof child === "string" && scalarKeys.has(key) &&
+          tryResolveNumber(child, env, "mm") === undefined) {
+        layer1Issues.push({
+          code: "INVALID_SCALAR", layer: 1, severity: "error",
+          message: "Expected a finite scalar at " + field, i18nKey: "cad.lint.invalid_scalar",
+        });
+      } else if (child && typeof child === "object") checkExpressions(child, field);
+    }
+  }
+  for (const key of ["sketches", "blocks", "blockInserts", "hatches", "features", "dimensions",
+    "gdtFrames", "corridors", "turningCircles"] as const) checkExpressions(doc[key], key);
 
   const sketchIds = new Set(doc.sketches.map((s) => s.id));
   const dagResult = sortFeatureTimeline(doc.features, sketchIds);
@@ -1025,11 +1354,7 @@ export function verifyCadDocument(
           });
         }
       } else if (ent.kind === "polyline") {
-        const pts: { x: number; y: number; bulge?: number }[] = [];
-        for (const v of ent.vertices) {
-          const p = tryResolvePoint(v, env, "mm");
-          if (p) pts.push(v.bulge !== undefined ? { ...p, bulge: v.bulge } : p);
-        }
+        const pts = resolvePolyline(ent.vertices, env);
         if (pts.length >= 2) {
           const tess = tessellatePolyline(pts, ent.closed);
           const hits = findSelfIntersections(tess, ent.closed);
@@ -1272,10 +1597,20 @@ export function verifyCadDocument(
       }
     }
 
+    const origins = new Set<string>();
     for (const v of sheet.views) {
+      if (v.originMm) {
+        const key = v.originMm.x + "," + v.originMm.y;
+        if (origins.has(key)) layer2Issues.push({
+          code: "VIEW_OVERLAPS_VIEW", layer: 2, severity: "error",
+          message: "Duplicate view origin on sheet " + sheet.id,
+          i18nKey: "diag.view_overlap", sheetId: sheet.id, entityId: v.id,
+        });
+        origins.add(key);
+      }
       let currentScale = 1;
       try {
-        currentScale = parseScaleRatio(v.scale);
+        currentScale = parseScaleRatio(v.scale ?? sheet.scale ?? 1);
       } catch {
         layer2Issues.push({
           code: "INVALID_VIEW_SCALE",
@@ -1288,6 +1623,7 @@ export function verifyCadDocument(
         });
       }
 
+      if (!v.bboxMm) continue; // Implicit grid cells are resolved during HLR.
       if (!bboxContains(printable, v.bboxMm, 0.1)) {
         const vw = Math.max(1e-3, v.bboxMm.maxX - v.bboxMm.minX);
         const vh = Math.max(1e-3, v.bboxMm.maxY - v.bboxMm.minY);
@@ -1338,8 +1674,8 @@ export function verifyCadDocument(
           limit: opts.minThicknessMm,
         });
       }
-    } else if (f.kind === "extrude" && f.depth !== undefined) {
-      const d = tryResolveNumber(f.depth, env, "mm");
+    } else if (f.kind === "extrude" && (f.height ?? f.depth) !== undefined) {
+      const d = tryResolveNumber((f.height ?? f.depth)!, env, "mm");
       if (d !== undefined && d > 0 && d < opts.minThicknessMm - 1e-9) {
         layer2Issues.push({
           code: "MIN_THICKNESS_VIOLATION",
@@ -1474,7 +1810,7 @@ export function verifyCadDocument(
 
   // Min plotted text height warning
   for (const d of doc.dimensions ?? []) {
-    const h = d.textHeightMm ?? 3.5;
+    const h = tryResolveNumber(d.textHeightMm ?? 3.5, env, "mm") ?? 3.5;
     if (h < opts.minTextHeightMm - 1e-9) {
       layer2Issues.push({
         code: "TEXT_HEIGHT_TOO_SMALL",
@@ -1620,6 +1956,7 @@ export function verifyCadDocument(
     hotspotCrops,
     healedDocument: doc,
     evaluatedVariables: env,
+    ...(dagResult.diagnostics.length && { dagDiagnostics: dagResult.diagnostics }),
     featureOrder: dagResult.orderIds,
   };
 }

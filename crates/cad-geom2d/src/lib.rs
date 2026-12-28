@@ -261,10 +261,7 @@ impl OsnapIndex {
                     if want(OsnapMode::Center) {
                         push_hit(OsnapMode::Center, *center, id, None);
                     }
-                    let mut sweep = end_angle - start_angle;
-                    while sweep < 0.0 {
-                        sweep += std::f64::consts::TAU;
-                    }
+                    let sweep = ccw_sweep(*start_angle, *end_angle);
                     if want(OsnapMode::Midpoint) {
                         let mid_a = start_angle + sweep * 0.5;
                         push_hit(
@@ -346,10 +343,24 @@ impl OsnapIndex {
                             if want(OsnapMode::Center) {
                                 push_hit(OsnapMode::Center, center, id, None);
                             }
-                            let mut sweep = ea - sa;
-                            while sweep < 0.0 {
-                                sweep += std::f64::consts::TAU;
+                            if want(OsnapMode::Perpendicular) {
+                                let p = from_point.unwrap_or(cursor);
+                                let ang = (p[1] - center[1]).atan2(p[0] - center[0]);
+                                if p != center && angle_in_ccw_arc(ang, sa, ea) {
+                                    push_hit(OsnapMode::Perpendicular,
+                                        [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()],
+                                        id, None);
+                                }
                             }
+                            if want(OsnapMode::Tangent) && let Some(fp) = from_point {
+                                for pt in circle_tangent_points(fp, center, radius) {
+                                    let ang = (pt[1] - center[1]).atan2(pt[0] - center[0]);
+                                    if angle_in_ccw_arc(ang, sa, ea) {
+                                        push_hit(OsnapMode::Tangent, pt, id, None);
+                                    }
+                                }
+                            }
+                            let sweep = ccw_sweep(sa, ea);
                             if want(OsnapMode::Midpoint) {
                                 let ma = sa + sweep * 0.5;
                                 push_hit(
@@ -467,6 +478,12 @@ fn circle_tangent_points(p: [f64; 2], c: [f64; 2], r: f64) -> Vec<[f64; 2]> {
         [c[0] + r * (base + offset).cos(), c[1] + r * (base + offset).sin()],
         [c[0] + r * (base - offset).cos(), c[1] + r * (base - offset).sin()],
     ]
+}
+
+fn ccw_sweep(start: f64, end: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let sweep = (end.rem_euclid(tau) - start.rem_euclid(tau)).rem_euclid(tau);
+    if sweep < 1e-9 { tau } else { sweep }
 }
 
 fn angle_in_ccw_arc(angle: f64, start: f64, end: f64) -> bool {

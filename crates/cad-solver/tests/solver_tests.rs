@@ -235,3 +235,13 @@ fn diameter_constraint_converges() {
     assert_eq!(res.dof, 0);
     assert!((res.circles[0].radius - 8.0).abs() < 1e-6);
 }
+
+#[test]
+fn conflicting_fixed_positions_cannot_be_silently_overwritten() {
+    let req: SketchSolveRequest = serde_json::from_str(r#"{
+        "points":[{"id":"p","x":0,"y":0}],
+        "constraints":[{"kind":"fixed","id":"a","point":"p","x":1},
+                       {"kind":"fixed","id":"b","point":"p","x":2}]
+    }"#).unwrap();
+    assert!(solve_sketch(&req).unwrap_err().contains("conflicting fixed"));
+}

@@ -1,3 +1,5 @@
+import { getLocale } from "@biubiu/i18n";
+import { bindCadLocaleProvider } from "./i18n.js";
 import { defineBiubiuPlugin } from "@biubiu/plugin-sdk";
 import cadCoreWasm from "./cad_core_wasm.wasm";
 import { CAD_COMPILERS } from "./compilers.js";
@@ -8,6 +10,7 @@ import { CAD_TOOLS, cadOsnapProvider } from "./tools-and-snaps.js";
 import { cadViewport3d } from "./viewport-3d.js";
 import { registerBundledWasmExport } from "./wasm-bridge.js";
 
+bindCadLocaleProvider(getLocale);
 registerBundledWasmExport(cadCoreWasm);
 
 const plugin = defineBiubiuPlugin({

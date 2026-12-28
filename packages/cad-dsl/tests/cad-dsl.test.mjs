@@ -481,3 +481,213 @@ test("staggerOverlappingDimensions separates stacked labels with leader tip sync
   assert.deepEqual(res.dimensions[1].leaderPoints[0], { x: 12, y: 0 });
   assert.deepEqual(res.dimensions[1].leaderPoints[1], res.dimensions[1].textPos);
 });
+
+test("mixed-unit variables, block geometry, inserts and hatch loops normalize once", () => {
+  const mixed = normalizeDocumentToMm(createCadDocument({
+    id: "mixed", variables: { w: { value: 2, unit: "in", max: 3 }, d: { value: "2+3", unit: "cm" } },
+  }));
+  assert.equal(mixed.variables.w.value, 50.8);
+  assert.equal(evaluateVariables(mixed.variables).values.d, 50);
+  assert.equal(normalizeDocumentToMm(mixed), mixed);
+  const p = { x: 1, y: 2 };
+  const scaled = normalizeDocumentToMm(createCadDocument({
+    id: "blocks", unit: "cm", blocks: [{ id: "b", basePoint: p, entities: [{ kind: "point", p }] }],
+    blockInserts: [{ blockId: "b", position: p, scaleX: 2 }], hatches: [{ boundaryLoops: [[p]] }],
+  }));
+  for (const point of [scaled.blocks[0].basePoint, scaled.blocks[0].entities[0].p,
+    scaled.blockInserts[0].position, scaled.hatches[0].boundaryLoops[0][0]]) {
+    assert.deepEqual(point, { x: 10, y: 20 });
+  }
+  assert.equal(scaled.blockInserts[0].scaleX, 2);
+});
+
+test("expression limits reject overflow and inherited object members", () => {
+  assert.throws(() => parseExpression("1e999"));
+  assert.throws(() => normalizeAngleDeg("1e999rad"));
+  assert.throws(() => toMillimeters(1e308, "m"));
+  assert.ok(evaluateVariables({ x: { value: "$constructor" } }).diagnostics.some((d) => d.code === "EXPR_UNDEFINED_VAR"));
+});
+
+test("reverse dependency chains do not exhaust the JS stack or include the source as its own downstream", () => {
+  const chain = Array.from({ length: 12000 }, (_, i) => ({
+    id: String(i), kind: "extrude", dependsOn: i === 11999 ? [] : [String(i + 1)],
+  }));
+  const result = sortFeatureTimeline(chain);
+  assert.equal(result.orderIds[0], "11999");
+  assert.equal(result.orderIds.length, chain.length);
+  chain.at(-1).dependsOn = ["0"];
+  assert.ok(sortFeatureTimeline(chain).diagnostics.some((d) => d.code === "DAG_CYCLE"));
+  assert.equal(getDownstreamFeatureIds(chain, "0").length, chain.length - 1);
+});
+
+test("verification rejects overflow throughout converted geometry before healing or JSON", () => {
+  const p = { x: 1e307, y: 1 }, zero = { x: 0, y: 0 };
+  for (const data of [
+    { blocks: [{ id: "b", basePoint: p, entities: [] }] },
+    { blocks: [{ id: "b", entities: [{ kind: "circle", center: zero, radius: p.x }] }] },
+    { blockInserts: [{ position: p }] },
+    { blockInserts: [{ position: zero, scaleX: Infinity }] },
+    { hatches: [{ boundaryLoops: [[zero, p, zero]] }] },
+    { sketches: [{ id: "s", entities: [{ kind: "point", p }], constraints: [] }] },
+    { dimensions: [{ anchorPoints: [zero], textPos: zero, value: p.x }] },
+    { dimensions: [{ anchorPoints: [zero], textPos: p }] },
+    { variables: { length: { value: 1, max: p.x } } },
+  ]) {
+    const doc = createCadDocument({ id: "overflow", unit: "m", ...data });
+    assert.throws(() => normalizeDocumentToMm(doc), /Non-finite CAD value/);
+    const report = verifyCadDocument(doc);
+    assert.equal(report.passed, false);
+    assert.equal(report.issues[0].code, "INVALID_UNIT_CONVERSION");
+    assert.doesNotMatch(JSON.stringify(report), /:null/);
+  }
+  const expr = createCadDocument({ id: "expr", blockInserts: [{ position: zero, scaleY: "1e307 * 1000" }] });
+  assert.equal(verifyCadDocument(expr).issues[0].code, "INVALID_SCALAR");
+});
+
+test("C-P1-01: recursively scale dimensional arrays but not directions, angles or indices", () => {
+  const p = [1,2,3], q = [10,20,30], uv = [1,2];
+  const feature = {
+    op: "union", id: "body", dependsOn: [],
+    a: { op: "mirror", plane_point: p, plane_normal: p, planePoint: p, planeNormal: p,
+      target: { op: "mesh", positions: [p], indices: [p] } },
+    b: { op: "circularPattern", count: 3, axis: p, total_angle_deg: 90, totalAngleDeg: 90,
+      target: { op:"cone", r_bottom: 2, r_top: 0, height: 3, center: p, segments: 32 } },
+  };
+  const doc = createCadDocument({ id:"scale", unit:"cm", features:[
+    feature,
+    { op:"loft", profiles:[[p]], divs_u:4, divsV:6 },
+    { op:"sweep", rail:[p], profile:[p], divsU:5, divs_v:7 },
+    { op:"revolve", profile_rz:[uv], profileRz:[uv], angleDeg:90, angle_deg:90 },
+    { op:"extrude", outer:[uv], holes:[[uv]], z0:2, height:5 },
+    { kind:"extrude", depth:3, profile:{kind:"rect", origin:{x:1,y:2}, width:3, height:4, cornerRadius:1} },
+  ] });
+  const [root, loft, sweep, revolve, extrude, rect] = normalizeDocumentToMm(doc).features;
+  assert.deepEqual(root.a, { op:"mirror", plane_point:q, planePoint:q, planeNormal:p, plane_normal:p,
+    target:{op:"mesh",positions:[q],indices:[p]} });
+  assert.deepEqual(root.b, { ...feature.b, target:{op:"cone",r_bottom:20,r_top:0,height:30,center:q,segments:32} });
+  assert.deepEqual(loft, {op:"loft", profiles:[[q]], divs_u:4, divsV:6});
+  assert.deepEqual(sweep, {op:"sweep", rail:[q], profile:[q], divsU:5, divs_v:7});
+  assert.deepEqual(revolve, {op:"revolve", profile_rz:[[10,20]], profileRz:[[10,20]], angleDeg:90, angle_deg:90});
+  assert.deepEqual(extrude, {op:"extrude", outer:[[10,20]], holes:[[[10,20]]], z0:20, height:50});
+  assert.deepEqual(rect, {kind:"extrude", depth:30, profile:{kind:"rect", origin:{x:10,y:20}, width:30, height:40, cornerRadius:10}});
+  assert.deepEqual(feature.a.plane_point, [1,2,3]);
+});
+
+test("C-P1-05: raw sheet AST verification refuses unsupported options without throwing", () => {
+  for (const patch of [{ size:"B9" }, { orientation:"diagonal" }, { views:[{ kind:"bogus" }] }]) {
+    const doc = createCadDocument({ id:"invalid", sheets:[{id:"s", name:"s", size:"A3", views:[], ...patch}] });
+    const report = verifyCadDocument(doc);
+    assert.equal(report.passed, false);
+    assert.equal(report.issues[0].code, "INVALID_SHEET");
+  }
+});
+
+test("D-P1-01: infer slot categories across nested features, drawings and variable aliases", () => {
+  const p={x:0,y:0};
+  const scalarKeys=["n","k","segments","u","v","angle","direction","rotation","sx","sy","hatch","degree","sheet","view","arc","constraint","dimension"];
+  const variables=Object.fromEntries(scalarKeys.map(k=>[k,{value:2}]));
+  variables.n={value:"$k + 1"};
+  const doc=createCadDocument({id:"dimensions",unit:"cm",variables:{...variables,w:{value:4},r:{value:1},
+    count:{value:5,unit:"count"},factor:{value:3,unit:"scalar"}},
+    features:[{kind:"linearPattern",count:"$n",step:["$w",0,0],target:{kind:"rotate",axis:["$direction",0,0],angle_deg:"$angle",
+      target:{kind:"loft",divs_u:"$u",divsV:"$v",segments:"$segments",profiles:[[[0,0,"$r"]]]}}}],
+    sketches:[{id:"s",plane:"XY",constraints:[{kind:"angle",value:"$constraint"}],entities:[
+      {kind:"arc",center:p,startAngleDeg:"$arc",endAngleDeg:180,radius:"$r"}]}],
+    dimensions:[{kind:"angular",value:"$dimension",textPos:p,anchorPoints:[p,p,p]}],
+    blocks:[{id:"b",entities:[{kind:"spline",degree:"$degree",controlPoints:[p,p]}]}],
+    blockInserts:[{blockId:"b",position:p,rotationDeg:"$rotation",scaleX:"$sx",scaleY:"$sy"}],
+    hatches:[{scale:"$hatch",boundaryLoops:[]}],
+    gdtFrames:[{position:p,toleranceValueMm:"$r"}],
+    sheets:[{size:"A3",scale:"$sheet",views:[{kind:"front",scale:"$view"}]}]});
+  const normalized=normalizeDocumentToMm(doc);
+  const {numericMm}=evaluateVariables(normalized.variables);
+  for(const k of scalarKeys) assert.equal(numericMm[k],k==="n"?3:2,k);
+  assert.deepEqual([numericMm.w,numericMm.r,numericMm.count,numericMm.factor],[40,10,5,3]);
+  for(const patch of [{corridors:[{clearWidthMm:"$k"}]}, {turningCircles:[{diameterMm:"$n",center:p}]},
+    {gdtFrames:[{position:p,toleranceValueMm:"$direction"}]}]) {
+    assert.throws(()=>normalizeDocumentToMm({...doc,...patch}),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  }
+});
+
+test("D-P1-02/D-P2-01/02: DSL retains construction, explicit origin and pattern parameters", () => {
+  const source=["sketch base plane=XY {","rect r (30,0) (20,10)","circle c (1,1) r=1 construction=true","}",
+    "extrude e from=base depth=5","pattern_linear p target=e spacing=30 dir=(0,1,0) count=3",
+    "mirror m target=p plane=XZ","sheet s size=A3 origin=(80,90) views=[front]"].join("\n");
+  const parsed=parseCadDsl(source);
+  assert.equal(parsed.ok,true);
+  for(const doc of [parsed.document,parseCadDsl(formatCadDsl(parsed.document)).document]){
+    assert.equal(doc.sketches[0].entities[1].construction,true);
+    assert.deepEqual(doc.features[1].dir,[0,1,0]);
+    assert.equal(doc.features[1].count,3);
+    assert.equal(doc.features[1].spacing,30);
+    assert.equal(doc.features[2].plane,"XZ");
+    assert.deepEqual(doc.sheets[0].views[0].originMm,{x:80,y:90});
+    assert.equal(doc.sheets[0].views[0].bboxMm,undefined);
+  }
+});
+
+test("R5 B1: AST product fixed point, ratios, comparisons and explicit units",()=>{
+  const normalize=(width,vars={},extra={},unit="cm")=>normalizeDocumentToMm(createCadDocument({
+    id:"typed",unit,variables:{a:{value:3},b:{value:2},...vars},features:[{kind:"box",width,...extra}]}));
+  const values=(...args)=>evaluateVariables(normalize(...args).variables).numericMm;
+  assert.throws(()=>normalize("$a * $b"),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.throws(()=>normalize("$a ^ 2"),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.throws(()=>normalize("$a * $b",{}, {height:"$a",depth:"$b"}),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.throws(()=>normalize("$a",{a:{value:1,unit:"count"}},{},"mm"),/AMBIGUOUS_VARIABLE_DIMENSION: \$a/);
+  assert.throws(()=>normalize("$a",{a:{value:1,unit:"mm"}},{axis:["$a",0,0]},"mm"),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.throws(()=>normalize("$a",{a:{value:1,unit:"cm"}},{angleDeg:"$a"}),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.throws(()=>normalize("$a > $b ? $a : 1",{b:{value:1,unit:"scalar"}}),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.deepEqual(values("$a * $b",{}, {height:"$b"}),{a:3,b:20});
+  assert.deepEqual(values("$a * $b",{b:{value:"$n",unit:"none"},n:{value:2}}),{a:30,n:2,b:2});
+  assert.deepEqual(values("sin($a) * max(abs($b), 1)"),{a:3,b:20});
+  assert.deepEqual(values("$a > $b ? $a : 1",{}, {count:"$a / $b"}),{a:30,b:20});
+  assert.deepEqual(values("clamp($a, 1, 5) / $b",{}, {count:"$b"}),{a:30,b:2});
+});
+
+test("R5 B4: dimension axis and rotation expressions round trip",()=>{
+  const parsed=parseCadDsl("dimension d linear anchors=[(0,0),(3,4)] textAt=(10,4) axis=y rotationDeg=$angle");
+  assert.equal(parsed.ok,true,JSON.stringify(parsed.errors));
+  const [dim]=parsed.document.dimensions;
+  assert.equal(dim.axis,"y");
+  assert.equal(dim.rotationDeg,"$angle");
+  assert.deepEqual(parseCadDsl(formatCadDsl(parsed.document)).document.dimensions,[dim]);
+});
+
+test("R5 B6: one explicit origin per sheet view",()=>{
+  const prefix="sheet s views=[front,top] ";
+  for(const arg of ["origin=(75,60)","origins=[(75,60)]","origins=[(75,60),(220,60),(0,0)]"])
+    assert.equal(parseCadDsl(prefix+arg).ok,false,arg);
+  const parsed=parseCadDsl(prefix+"origins=[(75,60),(220,60)]");
+  assert.equal(parsed.ok,true);
+  const views=parsed.document.sheets[0].views;
+  assert.deepEqual(views.map(v=>v.originMm),[{x:75,y:60},{x:220,y:60}]);
+  assert.deepEqual(parseCadDsl(formatCadDsl(parsed.document)).document.sheets[0].views,views);
+});
+
+test("R5 B1: unit literals, scalar division and nested ratios propagate to leaves",()=>{
+  const normalized=(width,count,variables)=>normalizeDocumentToMm(createCadDocument({id:"expr",unit:"cm",variables,
+    features:[{kind:"box",width,count}]}));
+  const scalar={s:{value:3,unit:"count"}}, length={w:{value:2,unit:"cm"}};
+  assert.throws(()=>normalized("$w * 2cm",1,length),/AMBIGUOUS_VARIABLE_DIMENSION/);
+  assert.equal(evaluateVariables(normalized("$s * 2cm",1,scalar).variables).values.s,3);
+  assert.equal(evaluateVariables(normalized(1,"$n / 2",{n:{value:6}}).variables).values.n,6);
+  const {features:[feature],variables}=normalized("$w * (($w + 1) / $w)",1,length);
+  assert.equal(evaluateVariables({...variables,answer:{value:feature.width}}).values.answer,30);
+});
+
+test("R5 B1: length ratios use document units inside count expressions and definitions",()=>{
+  const doc=createCadDocument({id:"ratios",unit:"cm",variables:{
+    w:{value:4,unit:"cm"},n:{unit:"count",value:"($w + 2) / 2"}},
+    features:[{kind:"linearPattern",count:"($w + 2) / 2",step:[5,0,0]}]});
+  const normalized=normalizeDocumentToMm(doc);
+  const {values}=evaluateVariables({...normalized.variables,inline:{value:normalized.features[0].count}});
+  assert.deepEqual(values,{w:40,n:3,inline:3});
+});
+
+test("R7 B4: sketch plane offsets survive formatting and unit normalization", () => {
+  const parsed = parseCadDsl("unit cm\nsketch a plane=XZ z=2 { rect r (0,0) (1,2) }");
+  assert.equal(parsed.ok,true);
+  const doc = parseCadDsl(formatCadDsl(parsed.document)).document;
+  assert.equal(doc.sketches[0].offsetMm,2);
+  assert.equal(normalizeDocumentToMm(doc).sketches[0].offsetMm,20);
+});

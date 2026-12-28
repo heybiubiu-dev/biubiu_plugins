@@ -231,3 +231,30 @@ export function circleIntersectsBBox(center: Point2D, radius: number, box: BBox2
   const dy = center.y - closestY;
   return dx * dx + dy * dy < radius * radius - 1e-6;
 }
+
+// Order a single closed loop independently of segment order and winding.
+export function stitchLineLoop(
+  lines: readonly (readonly [Point2D, Point2D])[], tolerance = 1e-4,
+): Point2D[] | undefined {
+  if (lines.length < 3) return undefined;
+  const segments = lines.slice();
+  const [start, next] = segments.shift()!;
+  const loop = [start];
+  let current = next;
+  while (segments.length) {
+    if (distance2D(current,start) <= tolerance) return undefined;
+    loop.push(current);
+    const index = segments.findIndex(([a,b]) =>
+      distance2D(current,a) <= tolerance || distance2D(current,b) <= tolerance);
+    if (index < 0) return undefined;
+    const [a,b] = segments.splice(index,1)[0]!;
+    current = distance2D(current,a) <= tolerance ? b : a;
+  }
+  return distance2D(current,start) <= tolerance ? loop : undefined;
+}
+
+export function dimensionAxis(kind: string, a: Point2D, b: Point2D, label: Point2D): "x" | "y" {
+  if (kind === "ordinate") return Math.abs(label.y-b.y) >= Math.abs(label.x-b.x) ? "x" : "y";
+  const outside = (v:number, u:number, w:number) => Math.max(0, Math.min(u,w)-v, v-Math.max(u,w));
+  return outside(label.x,a.x,b.x) > outside(label.y,a.y,b.y) ? "y" : "x";
+}

@@ -166,22 +166,42 @@ pub struct NurbsSurface3 {
     pub knots_v: Vec<f64>,
 }
 
+// Reconcile distinct parameter domains before merging the uniform samples
+// with every section's knots. Degree-one corners must survive skinning.
+fn profile_parameters(profiles: &[NurbsCurve3], samples: usize) -> Result<Vec<f64>, String> {
+    let n = samples.max(8) - 1;
+    let mut params: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    for profile in profiles {
+        let (lo, hi) = profile.domain();
+        if hi <= lo {
+            return Err("invalid profile knot domain".into());
+        }
+        for &k in &profile.knots {
+            if k >= lo && k <= hi {
+                params.push((k - lo) / (hi - lo));
+            }
+        }
+    }
+    params.sort_by(f64::total_cmp);
+    params.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    Ok(params)
+}
+
 impl NurbsSurface3 {
     pub fn try_loft(profiles: &[NurbsCurve3], sample_u: usize, max_deg_v: usize) -> Result<Self, String> {
         if profiles.len() < 2 {
             return Err("NURBS loft requires at least 2 profiles".to_string());
         }
-        let nu = sample_u.max(8);
+        let params = profile_parameters(profiles, sample_u)?;
+        let nu = params.len();
         let nv = profiles.len();
+        if (nu-1).saturating_mul(nv) > crate::builders::MAX_CELLS {
+            return Err("loft tessellation budget exceeded".into());
+        }
         let mut grid = Vec::with_capacity(nv);
         for prof in profiles {
             let (u0, u1) = prof.domain();
-            let row: Vec<[f64; 3]> = (0..nu)
-                .map(|i| {
-                    let u = u0 + (u1 - u0) * (i as f64 / (nu - 1) as f64);
-                    prof.point_at(u)
-                })
-                .collect();
+            let row = params.iter().map(|&u| prof.point_at(u0 + (u1-u0)*u)).collect();
             grid.push(row);
         }
         let deg_v = (nv - 1).min(max_deg_v.max(1));
@@ -205,19 +225,19 @@ impl NurbsSurface3 {
         sample_u: usize,
         sample_v: usize,
     ) -> Result<Self, String> {
-        let nu = sample_u.max(8);
+        let params = profile_parameters(std::slice::from_ref(profile), sample_u)?;
+        let nu = params.len();
         let nv = sample_v.max(8);
         let (pu0, pu1) = profile.domain();
         let (rv0, rv1) = rail.domain();
 
-        let prof_pts: Vec<[f64; 3]> = (0..nu)
-            .map(|i| profile.point_at(pu0 + (pu1 - pu0) * (i as f64 / (nu - 1) as f64)))
-            .collect();
+        let prof_pts: Vec<_> = params.iter().map(|&u| profile.point_at(pu0 + (pu1-pu0)*u)).collect();
         let mut center = [0.0; 3];
-        for p in &prof_pts {
+        // The closed seam is sampled at both ends; count it only once.
+        for p in &prof_pts[..nu - 1] {
             center = add3(center, *p);
         }
-        center = scale3(center, 1.0 / nu as f64);
+        center = scale3(center, 1.0 / (nu - 1) as f64);
         let local_pts: Vec<[f64; 2]> = prof_pts
             .iter()
             .map(|p| [p[0] - center[0], p[1] - center[1]])

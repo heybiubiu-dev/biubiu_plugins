@@ -375,3 +375,57 @@ test("Golden Corpus fixtures/step round-trips pass < 0.1% volume error and DXF/s
     assert.ok(content.includes("mm\""));
   }
 });
+
+test("OCCT releases real operands and roots on success and mesh guard failure; mirrors respect plane offsets", async () => {
+  const engine = createNodeBrepEngine({ ignoreEnv: true });
+  const replicad = await import("replicad");
+  const proto = replicad.Shape.prototype;
+  const original = proto.delete;
+  const released = new Set<object>();
+  proto.delete = function () {
+    if (this instanceof replicad.Solid || this instanceof replicad.Compound) released.add(this);
+    original.call(this);
+  };
+  const box = { kind: "box", widthMm: 4, depthMm: 6, heightMm: 8 } as const;
+  try {
+    const result = await engine.buildSolid({
+      kind: "union", left: box, right: { kind: "translate", shape: box, offsetMm: [2, 0, 0] },
+    });
+    assert.equal(result.ok, true);
+    assert.ok(released.size >= 4, "translation receiver, two operands and boolean result");
+    released.clear();
+    const bad = await engine.buildSolid(box, { maxTriangles: 1 });
+    assert.equal(bad.ok, false);
+    assert.ok(released.size > 0, "mesh guard must still release the box");
+    for (const plane of ["YZ", "XZ"] as const) {
+      const mirrored = await engine.buildSolid({ kind: "mirror", plane, shape: box, offsetMm: 10 });
+      assert.equal(mirrored.ok, true);
+      assert.ok(Math.abs(mirrored.metrics.centroidMm[plane === "YZ" ? 0 : 1] - 20) < 1e-6);
+    }
+  } finally {
+    proto.delete = original;
+    engine.dispose();
+  }
+});
+
+test("OCCT instantiates the verified snapshot, not the caller-owned loader buffer", async () => {
+  const bytes = await fsp.readFile(requireFromHere.resolve("replicad-opencascadejs/wasm"));
+  const engine = new CadBrepEngine({
+    loader: { ...emptyLoader(), async loadReplicadWasm() { return { bytes, source: "memory" }; } },
+    async replicadInit(options) {
+      const init = (await import("replicad-opencascadejs")).default;
+      const binary = options["wasmBinary"] as Uint8Array;
+      assert.notEqual(binary.buffer, bytes.buffer);
+      bytes[0] = 1;
+      assert.equal(binary[0], 0);
+      return init(options);
+    },
+  });
+  try {
+    const result = await engine.buildSolid({ kind: "box", widthMm: 1, depthMm: 2, heightMm: 3 });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    assert.ok(Math.abs(result.metrics.volumeMm3 - 6) < 1e-8);
+  } finally {
+    engine.dispose();
+  }
+});

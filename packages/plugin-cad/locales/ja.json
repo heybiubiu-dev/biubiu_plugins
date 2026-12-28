@@ -34,6 +34,8 @@
   "tier2.checksum_mismatch": "Tier-2 OCCT WASM の SHA-256 検証に失敗しました。信頼できないバイナリを読み込みません。",
   "tier2.step_export_unavailable": "STEP ソリッド出力には任意の Tier-2 OCCT B-Rep が必要です。Tier-1 MIT カーネルの STL/3MF/DWG/DXF を利用するか、@heybiubiu/cad-brep-occt を導入してください。",
   "wasm.unavailable": "Tier-1 Rust WASM カーネル（cad_core_wasm.wasm）が読み込まれていません。",
+  "diag.view_overlap": "ビュー {view} が別のビューと重なっています。",
+  "diag.view_overflow": "ビュー {view}（{widthMm} × {heightMm} mm）が用紙の描画領域を超えています。",
   "diag.unsupported_entity": "画層 {layer} のエンティティ {entityType}（ハンドル {handle}）は未対応です：{reason}",
   "diag.proxy_decoded": "画層 {layer} の建築プロキシエンティティ {entityType} をクリーンルームグループコードで復号しました。",
   "diag.missing_xref": "外部参照「{name}」は未バインドのためメタデータのみ保持しました。",
@@ -63,5 +65,13 @@
   "bom.col_qty": "数量",
   "bom.col_dimensions": "寸法 (mm)",
   "bom.col_volume": "体積 (mm³)",
-  "bom.col_notes": "備考"
+  "bom.col_notes": "備考",
+  "solid.closed": "水密",
+  "solid.open": "開放",
+  "exporter.no_solid": "{format} に書き出せる 3D ソリッドがありません。",
+  "exporter.no_2d_geometry": "エクスポートできる 2D 形状がありません。",
+  "exporter.multiple_solids_unsupported": "STEP でエクスポートできるソリッドは 1 個のみです。",
+  "sheet.view.left": "左側面図",
+  "sheet.view.back": "背面図",
+  "sheet.view.bottom": "底面図"
 }

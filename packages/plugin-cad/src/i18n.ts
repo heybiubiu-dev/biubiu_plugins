@@ -13,10 +13,17 @@ export const SUPPORTED_CAD_LOCALES: readonly CadLocale[] = [
   "id",
 ] as const;
 
-let activeLocale: CadLocale = "en";
+let fallbackLocale: CadLocale = "en";
+let hostLocale: (() => string) | undefined;
+
+// The standalone CAD library has no host dependency. The worker binds the live
+// getter once; every lookup then observes the locale for the current host RPC.
+export function bindCadLocaleProvider(provider: (() => string) | undefined): void {
+  hostLocale = provider;
+}
 
 export function normalizeCadLocale(raw?: string): CadLocale {
-  if (!raw || typeof raw !== "string") return activeLocale;
+  if (!raw || typeof raw !== "string") return getCadLocale();
   const cleaned = raw.trim().replace(/_/g, "-");
   if ((SUPPORTED_CAD_LOCALES as readonly string[]).includes(cleaned)) {
     return cleaned as CadLocale;
@@ -36,12 +43,13 @@ export function normalizeCadLocale(raw?: string): CadLocale {
 }
 
 export function setCadLocale(locale: string): CadLocale {
-  activeLocale = normalizeCadLocale(locale);
-  return activeLocale;
+  fallbackLocale = normalizeCadLocale(locale);
+  return fallbackLocale;
 }
 
 export function getCadLocale(): CadLocale {
-  return activeLocale;
+  const value = hostLocale?.();
+  return value ? normalizeCadLocale(value) : fallbackLocale;
 }
 
 export function tCad(

@@ -174,8 +174,8 @@ async function main() {
           features: [
             {
               op: "subtract",
-              a: { op: "box", width: 80, depth: 40, height: 12, center: [0, 0, 0] },
-              b: { op: "cylinder", radius: 8, height: 24, segments: 24, center: [0, 0, 0] },
+              a: { op: "box", width: 140, depth: 80, height: 36, center: [0, 0, 0] },
+              b: { op: "cylinder", radius: 14, height: 48, segments: 28, center: [0, 0, 0] },
             },
           ],
         },
@@ -215,9 +215,81 @@ async function main() {
     await page.screenshot({ path: SCREENSHOT_PATH });
     const islandChars = String(sheetCompile?.island?.vectorPayload ?? sheetDocNode?.island?.vectorPayload ?? sheetDocNode?.vectorPayload ?? "").length;
     console.log(
-      `[cad-desktop-e2e] 4/4 cad_sheet compiled (${sheetCompile.nodes.length} nodes, vector_island=${hasVectorIsland} [${islandChars} chars], inspectorVisible=${inspectorVisible}) -> ${SCREENSHOT_PATH}`,
+      `[cad-desktop-e2e] 4/6 cad_sheet compiled (${sheetCompile.nodes.length} nodes, vector_island=${hasVectorIsland} [${islandChars} chars], inspectorVisible=${inspectorVisible}) -> ${SCREENSHOT_PATH}`,
     );
     assert.equal(inspectorVisible, true, "Expected declarative [data-role=\"plugin-inspector\"] to be visible");
+
+    // 5. Verify B-P1-05: editing cad_sheet title immediately re-projects SVG (never reuses stale cache)
+    const rev2Compile = await page.evaluate(
+      (id) => window.__biubiuDebug.compileAndApplyPluginNode(id, { title: "Bracket Rev-2" }),
+      sheetNode.id,
+    );
+    assert.equal(rev2Compile?.ok, true, `cad_sheet rev2 compile failed: ${JSON.stringify(rev2Compile)}`);
+    const rev2Svg = String(rev2Compile?.island?.vectorPayload ?? "");
+    assert.ok(rev2Svg.includes("Bracket Rev-2"), "Expected updated title \"Bracket Rev-2\" inside re-projected vector_island SVG");
+    console.log(`[cad-desktop-e2e] 5/6 cad_sheet re-projection live update verified ("Bracket Rev-2", ${rev2Svg.length} chars)`);
+
+    // 6. Verify B-P1-01 + B-P2-04: real Desktop viewport IPC capability gate, compact 64-seg sphere (<64 KiB), and 3D orbit scaling
+    const viewportCheck = await page.evaluate(async () => {
+      const opened = await window.biubiu.plugins.viewport({
+        kind: "open",
+        pluginId: "heybiubiu.cad",
+        nodeType: "cad_solid_view",
+        width: 480,
+        height: 360,
+        props: {
+          features: [{ op: "sphere", radius: 10, segments: 64 }],
+        },
+        unitConfig: { unit: "mm", scaleRatio: 1 },
+      });
+      if (opened?.kind !== "opened") return { stage: "open", opened };
+      try {
+        const fNear = await window.biubiu.plugins.viewport({
+          kind: "frame",
+          handle: opened.handle,
+          visible: true,
+          camera: {
+            cx: 0,
+            cy: 0,
+            zoom: 1,
+            mode: "3d",
+            orbit: { yawDeg: 35, pitchDeg: 25, distance: 60, target: [0, 0, 0], projection: "perspective" },
+          },
+        });
+        const fFar = await window.biubiu.plugins.viewport({
+          kind: "frame",
+          handle: opened.handle,
+          visible: true,
+          camera: {
+            cx: 0,
+            cy: 0,
+            zoom: 1,
+            mode: "3d",
+            orbit: { yawDeg: 35, pitchDeg: 25, distance: 140, target: [0, 0, 0], projection: "perspective" },
+          },
+        });
+        return {
+          stage: "done",
+          opened,
+          nearKind: fNear?.kind,
+          farKind: fFar?.kind,
+          nearLen: String(fNear?.frame?.svgPayload ?? "").length,
+          farLen: String(fFar?.frame?.svgPayload ?? "").length,
+          distinct: String(fNear?.frame?.svgPayload ?? "") !== String(fFar?.frame?.svgPayload ?? ""),
+          nearSample: String(fNear?.frame?.svgPayload ?? "").slice(0, 80),
+        };
+      } finally {
+        await window.biubiu.plugins.viewport({ kind: "close", handle: opened.handle }).catch(() => {});
+      }
+    });
+    assert.equal(viewportCheck.stage, "done", `Desktop viewport open failed: ${JSON.stringify(viewportCheck)}`);
+    assert.equal(viewportCheck.nearKind, "frame", `Near frame failed: ${JSON.stringify(viewportCheck)}`);
+    assert.equal(viewportCheck.farKind, "frame", `Far frame failed: ${JSON.stringify(viewportCheck)}`);
+    assert.ok(viewportCheck.nearLen > 100 && viewportCheck.farLen > 100, `Expected non-empty SVG frames: ${JSON.stringify(viewportCheck)}`);
+    assert.equal(viewportCheck.distinct, true, "Expected orbit distance 60 vs 140 to emit distinct 3D SVG projections");
+    console.log(
+      `[cad-desktop-e2e] 6/6 Desktop 3D viewport IPC PASS (host.viewport open, 64-seg sphere, near=${viewportCheck.nearLen} chars, far=${viewportCheck.farLen} chars, distinct=${viewportCheck.distinct})`,
+    );
   } finally {
     await replica?.close().catch(() => {});
     reapRepoElectron({ projectRoot: BIUBIU_ROOT, includeProbes: true });

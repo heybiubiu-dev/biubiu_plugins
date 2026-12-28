@@ -1,3 +1,4 @@
+import { isValidViewIdent, type CadDimensionTolerance } from "@heybiubiu/cad-dsl";
 import type { IslandColorMappingSpec } from "@biubiu/plugin-sdk";
 
 export type CadLocale =
@@ -13,8 +14,13 @@ export type CadLocale =
 
 export type CadUnit = "mm" | "cm" | "m" | "in";
 export type CadStandard = "ISO" | "GB" | "ASME";
-export type CadSheetSize = "A4" | "A3" | "A2" | "A1";
-export type CadViewKind = "front" | "top" | "right" | "iso" | "section";
+export type CadSheetSize = "A4" | "A3" | "A2" | "A1" | "A0";
+export type CadOrientation = "landscape" | "portrait";
+const VIEW_KINDS = ["front", "top", "right", "left", "back", "bottom", "iso", "section"] as const;
+export type CadViewKind = typeof VIEW_KINDS[number];
+export function isViewKind(value: unknown): value is CadViewKind {
+  return VIEW_KINDS.some((v) => v === value);
+}
 export type CadDofStatus = "fully_constrained" | "under_constrained" | "over_constrained";
 export type CadTierPreference = "auto" | "tier1-mit" | "tier2-occt";
 
@@ -23,7 +29,52 @@ export const SHEET_DIMENSIONS_MM: Readonly<Record<CadSheetSize, readonly [number
   A3: [420, 297],
   A2: [594, 420],
   A1: [841, 594],
+  A0: [1189, 841],
 };
+
+export function sheetDimensions(size: CadSheetSize, orientation: CadOrientation = "landscape"): readonly [number, number] {
+  if (!Object.hasOwn(SHEET_DIMENSIONS_MM, size) || (orientation !== "landscape" && orientation !== "portrait")) {
+    throw new RangeError("Invalid paper size or orientation");
+  }
+  const [w, h] = SHEET_DIMENSIONS_MM[size];
+  return orientation === "portrait" ? [h, w] : [w, h];
+}
+
+export interface CadViewSpec {
+  kind: CadViewKind;
+  sourceFeatureId?: string;
+  scaleRatio?: number;
+  originMm?: { x: number; y: number };
+  showHiddenLines?: boolean;
+  showCenterlines?: boolean;
+  showCenterLines?: boolean;
+}
+
+function validScale(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && value > 0 && Number.isFinite(value) && Number.isFinite(1/value));
+}
+
+export function sheetOptions({ size = "A3", sheetSize = size, orientation = "landscape", views, viewSpecs, scaleRatio }: Record<string, unknown>) {
+  if (!validScale(scaleRatio) || typeof size !== "string" || !Object.hasOwn(SHEET_DIMENSIONS_MM,size)) return null;
+  if (viewSpecs !== undefined && (!Array.isArray(viewSpecs) || !viewSpecs.every(v =>
+    v && typeof v === "object" && !Array.isArray(v) && isViewKind(v.kind) && validScale(v.scaleRatio) &&
+    (v.sourceFeatureId === undefined || isValidViewIdent(v.sourceFeatureId)) &&
+    (v.originMm === undefined || (Number.isFinite(v.originMm?.x) && Number.isFinite(v.originMm?.y))) &&
+    [v.showHiddenLines, v.showCenterlines, v.showCenterLines].every(f => f === undefined || typeof f === "boolean")
+  ))) return null;
+  const specs = viewSpecs as CadViewSpec[] | undefined;
+  if (specs?.length && views === undefined) views = specs.map(v => v.kind);
+  if (typeof sheetSize !== "string" || !Object.hasOwn(SHEET_DIMENSIONS_MM, sheetSize) ||
+      (orientation !== "portrait" && orientation !== "landscape") ||
+      (views !== undefined && (!Array.isArray(views) || !views.every(isViewKind)))) return null;
+  if (specs?.length && (!Array.isArray(views) || views.length !== specs.length ||
+      specs.some((s,i) => s.kind !== (views as unknown[])[i]))) return null;
+  return {
+    ...(specs?.length && { viewSpecs: specs }),
+    sheetSize: sheetSize as CadSheetSize, orientation: orientation as CadOrientation,
+    views: (views?.length ? views : ["front", "top", "right", "iso"]) as CadViewKind[],
+  };
+}
 
 export interface CadImportDiagnostic {
   readonly code: string;
@@ -45,7 +96,7 @@ export interface CadPoint2D {
 
 export interface CadEntity2D {
   readonly id: string;
-  readonly kind: "line" | "arc" | "circle" | "polyline" | "ellipse" | "spline" | "text" | "dimension" | "hatch";
+  readonly kind: "point" | "line" | "arc" | "circle" | "polyline" | "ellipse" | "spline" | "text" | "dimension" | "hatch";
   readonly layer?: string;
   readonly p1?: string;
   readonly p2?: string;
@@ -60,14 +111,41 @@ export interface CadEntity2D {
   readonly cx?: number;
   readonly cy?: number;
   readonly r?: number;
+  readonly rotationDeg?: number;
   readonly startAngleDeg?: number;
   readonly endAngleDeg?: number;
   readonly points?: ReadonlyArray<{ x: number; y: number; bulge?: number }>;
   readonly closed?: boolean;
   readonly text?: string;
+  readonly textAt?: CadPoint2D;
+  readonly heightMm?: number;
+  readonly construction?: boolean;
+  readonly flags?: number;
+  readonly definition?: CadPoint2D;
+  readonly p15?: CadPoint2D;
+  readonly p16?: CadPoint2D;
+  readonly dimKind?: string;
+  readonly dimRotationDeg?: number;
+  readonly ordinateX?: boolean;
+  readonly measurement?: number;
+  readonly tolerance?: CadDimensionTolerance;
+  readonly pattern?: string;
+  readonly scale?: number;
+  readonly loops?: ReadonlyArray<ReadonlyArray<CadPoint2D>>;
+}
+
+export function entityLayer(e: Pick<CadEntity2D, "layer" | "construction">) {
+  return e.construction && (!e.layer || e.layer === "0") ? "CONSTRUCTION" : e.layer ?? "0";
+}
+
+export function entityIsVisible(e: CadEntity2D, options: {showHiddenLines?: boolean; showCenterlines?: boolean}) {
+  const layer = entityLayer(e).toUpperCase();
+  return !(layer.includes("CENTER") && options.showCenterlines === false ||
+    layer.includes("HIDDEN") && options.showHiddenLines === false);
 }
 
 export interface CadMesh3D {
+  readonly normals?: number[];
   readonly vertices: number[]; // flat [x0,y0,z0,...]
   readonly indices: number[]; // flat [i0,i1,i2,...]
   readonly volumeMm3: number;
@@ -86,9 +164,11 @@ export interface CadMesh3D {
 }
 
 export interface CadSheetProps extends Record<string, unknown> {
+  partId?: string;
   title: string;
   sheetNumber: string;
   sheetSize: CadSheetSize;
+  orientation: CadOrientation;
   standard: CadStandard;
   scaleRatio: number;
   units: CadUnit;
@@ -96,11 +176,13 @@ export interface CadSheetProps extends Record<string, unknown> {
   showHiddenLines: boolean;
   showCenterlines: boolean;
   sourceCode?: string;
-  svgPayload?: string;
+  variables?: Record<string, number>;
   colorMappings?: Record<string, IslandColorMappingSpec>;
   entities?: ReadonlyArray<CadEntity2D>;
   views?: ReadonlyArray<CadViewKind>;
+  viewSpecs?: ReadonlyArray<CadViewSpec>;
   solid?: CadMesh3D;
+  viewFeatureBodies?: Record<string, Record<string, unknown>>;
   features?: ReadonlyArray<Record<string, unknown>>;
   diagnostics?: ReadonlyArray<CadImportDiagnostic>;
 }
@@ -119,7 +201,13 @@ export interface CadSketchProps extends Record<string, unknown> {
   sourceCode?: string;
 }
 
+export interface SectionPlane {
+  point: readonly [number, number, number];
+  normal: readonly [number, number, number];
+}
+
 export interface CadSolidViewProps extends Record<string, unknown> {
+  partId?: string;
   name: string;
   units: CadUnit;
   viewMode: CadViewKind;
@@ -130,6 +218,7 @@ export interface CadSolidViewProps extends Record<string, unknown> {
   variables?: Record<string, number>;
   mesh?: CadMesh3D;
   sourceCode?: string;
+  sectionPlane?: SectionPlane;
   yawDeg?: number;
   pitchDeg?: number;
   distance?: number;

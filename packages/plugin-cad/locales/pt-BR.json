@@ -34,6 +34,8 @@
   "tier2.checksum_mismatch": "Falha na verificação SHA-256 do Tier-2 OCCT WASM. Carregamento recusado.",
   "tier2.step_export_unavailable": "A exportação sólida STEP requer o módulo opcional Tier-2 OCCT B-Rep. Use STL, 3MF, DWG ou DXF do núcleo MIT Tier-1, ou instale @heybiubiu/cad-brep-occt.",
   "wasm.unavailable": "O núcleo Rust WASM Tier-1 (cad_core_wasm.wasm) não está carregado neste ambiente.",
+  "diag.view_overlap": "A vista {view} se sobrepõe a outra vista.",
+  "diag.view_overflow": "A vista {view} ({widthMm} × {heightMm} mm) excede a área disponível na folha.",
   "diag.unsupported_entity": "Entidade {entityType} não suportada (handle {handle}) na camada {layer}: {reason}",
   "diag.proxy_decoded": "Entidade proxy arquitetônica {entityType} na camada {layer} decodificada via códigos de grupo limpos.",
   "diag.missing_xref": "A referência externa '{name}' não está vinculada e foi mantida apenas como metadado.",
@@ -63,5 +65,13 @@
   "bom.col_qty": "Qtd.",
   "bom.col_dimensions": "Dimensões (mm)",
   "bom.col_volume": "Volume (mm³)",
-  "bom.col_notes": "Notas"
+  "bom.col_notes": "Notas",
+  "solid.closed": "estanque",
+  "solid.open": "aberto",
+  "exporter.no_solid": "Não há sólido 3D para exportar como {format}.",
+  "exporter.no_2d_geometry": "Não há geometria 2D para exportar.",
+  "exporter.multiple_solids_unsupported": "A exportação STEP aceita apenas um sólido.",
+  "sheet.view.left": "ESQUERDA",
+  "sheet.view.back": "TRASEIRA",
+  "sheet.view.bottom": "INFERIOR"
 }

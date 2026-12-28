@@ -34,6 +34,8 @@
   "tier2.checksum_mismatch": "Ověření SHA-256 modulu Tier-2 OCCT WASM selhalo. Načítání zamítnuto.",
   "tier2.step_export_unavailable": "Export těles STEP vyžaduje volitelný modul Tier-2 OCCT B-Rep. Použijte STL, 3MF, DWG či DXF z jádra MIT Tier-1, nebo nainstalujte @heybiubiu/cad-brep-occt.",
   "wasm.unavailable": "Jádro Tier-1 Rust WASM (cad_core_wasm.wasm) není v tomto prostředí načteno.",
+  "diag.view_overlap": "Pohled {view} se překrývá s jiným pohledem.",
+  "diag.view_overflow": "Pohled {view} ({widthMm} × {heightMm} mm) přesahuje dostupnou plochu výkresu.",
   "diag.unsupported_entity": "Nepodporovaná entita {entityType} (handle {handle}) ve vrstvě {layer}: {reason}",
   "diag.proxy_decoded": "Architektonická proxy entita {entityType} ve vrstvě {layer} dekódována pomocí čistých kódů skupin.",
   "diag.missing_xref": "Externí reference '{name}' není připojena a byla zachována pouze jako metadata.",
@@ -63,5 +65,13 @@
   "bom.col_qty": "Ks",
   "bom.col_dimensions": "Rozměry (mm)",
   "bom.col_volume": "Objem (mm³)",
-  "bom.col_notes": "Poznámky"
+  "bom.col_notes": "Poznámky",
+  "solid.closed": "vodotěsné",
+  "solid.open": "otevřené",
+  "exporter.no_solid": "Žádné 3D těleso pro export do formátu {format}.",
+  "exporter.no_2d_geometry": "Žádná 2D geometrie k exportu.",
+  "exporter.multiple_solids_unsupported": "Export STEP podporuje pouze jedno těleso.",
+  "sheet.view.left": "ZLEVA",
+  "sheet.view.back": "ZEZADU",
+  "sheet.view.bottom": "ZESPODU"
 }

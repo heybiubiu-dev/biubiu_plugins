@@ -19,7 +19,6 @@
 //!   - `cad_export_obj_bin(req_ptr, req_len) -> i32` (JSON `SolidBuildRequest` -> `.obj` UTF-8 bytes)
 //!   - `cad_mesh_pack_bin(req_ptr, req_len) -> i32` (JSON `SolidBuildRequest` -> `BCAD` binary buffer)
 
-use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::slice;
@@ -34,7 +33,7 @@ use cad_io::{
     import_dwg_bytes, import_dxf_bytes, outline_shx_text, parse_step_ast,
 };
 use cad_solid3d::{
-    SolidBuildRequest, SolidFeature, SolidMesh, build_solid, evaluate_feature, export_3mf_bytes,
+    SolidBuildRequest, SolidFeature, SolidMesh, build_solid, evaluate_feature,
     export_obj_string, export_stl_ascii, export_stl_binary, pack_mesh_binary,
 };
 use cad_solver::{SketchSolveRequest, solve_sketch};
@@ -42,6 +41,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 thread_local! {
+    static INPUTS: RefCell<HashMap<u32, (Vec<u64>, u32)>> = RefCell::new(HashMap::new());
     static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OSNAP_INDEXES: RefCell<HashMap<u32, OsnapIndex>> = RefCell::new(HashMap::new());
     static NEXT_INDEX_ID: RefCell<u32> = const { RefCell::new(1) };
@@ -75,15 +75,23 @@ fn store_err(code: &str, msg: &str) -> i32 {
     -1
 }
 
-unsafe fn read_slice<'a>(ptr: u32, len: u32) -> &'a [u8] {
-    if len == 0 || ptr == 0 {
-        return &[];
+// Only live, initialized ABI allocations may be read. No host callbacks can
+// free an input while dispatch is borrowing it (standalone, zero imports).
+unsafe fn read_slice<'a>(ptr: u32, len: u32) -> Result<&'a [u8], String> {
+    if len == 0 {
+        return Ok(&[]);
     }
-    unsafe { slice::from_raw_parts(ptr as *const u8, len as usize) }
+    INPUTS.with(|inputs| {
+        let inputs = inputs.borrow();
+        let (words, _) = inputs.get(&ptr)
+            .filter(|(_, capacity)| len <= *capacity)
+            .ok_or_else(|| "invalid CAD input buffer".to_string())?;
+        Ok(unsafe { slice::from_raw_parts(words.as_ptr().cast::<u8>(), len as usize) })
+    })
 }
 
 unsafe fn read_str<'a>(ptr: u32, len: u32) -> Result<&'a str, String> {
-    std::str::from_utf8(unsafe { read_slice(ptr, len) }).map_err(|e| format!("invalid UTF-8: {e}"))
+    std::str::from_utf8(unsafe { read_slice(ptr, len)? }).map_err(|e| format!("invalid UTF-8: {e}"))
 }
 
 #[unsafe(no_mangle)]
@@ -93,25 +101,32 @@ pub extern "C" fn cad_abi_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cad_alloc(len: u32) -> u32 {
-    if len == 0 {
+    if len == 0 || len > i32::MAX as u32 {
         return 0;
     }
-    let layout = match Layout::from_size_align(len as usize, 8) {
-        Ok(l) => l,
-        Err(_) => return 0,
+    let count = (len as usize).div_ceil(8);
+    let mut words = Vec::<u64>::new();
+    if words.try_reserve_exact(count).is_err() {
+        return 0;
+    }
+    words.resize(count, 0);
+    let Ok(ptr) = u32::try_from(words.as_mut_ptr() as usize) else {
+        return 0; // ABI v1 addresses are wasm32 offsets, never truncated native pointers.
     };
-    let ptr = unsafe { alloc(layout) };
-    ptr as u32
+    INPUTS.with(|inputs| {
+        inputs.borrow_mut().insert(ptr, (words, len));
+    });
+    ptr
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cad_dealloc(ptr: u32, len: u32) {
-    if ptr == 0 || len == 0 {
-        return;
-    }
-    if let Ok(layout) = Layout::from_size_align(len as usize, 8) {
-        unsafe { dealloc(ptr as *mut u8, layout) };
-    }
+    INPUTS.with(|inputs| {
+        let mut inputs = inputs.borrow_mut();
+        if inputs.get(&ptr).is_some_and(|(_, size)| *size == len) {
+            inputs.remove(&ptr);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -192,26 +207,56 @@ struct HlrProjectReq {
     section_normal: Option<[f64; 3]>,
 }
 
+fn validate_mesh(mesh: &SolidMesh) -> Result<(), String> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return Err("mesh must contain at least one triangle".into());
+    }
+    if mesh.normals.len() != mesh.positions.len() {
+        return Err("mesh needs one normal per position".into());
+    }
+    cad_solid3d::checked_metrics(mesh).map(|_| ())
+}
+
 fn resolve_solid_mesh(req_json: &str) -> Result<(SolidMesh, String), String> {
+    let (mut parts, name) = resolve_parts(req_json, false)?;
+    Ok((parts.remove(0), name))
+}
+
+// Distinct document parts can share local coordinates. Validate each solid
+// before flattening for STL; never interpret an invalid mesh as an assembly.
+fn resolve_parts(req_json: &str, assembly: bool) -> Result<(Vec<SolidMesh>, String), String> {
     let val: Value = serde_json::from_str(req_json).map_err(|e| format!("invalid JSON: {e}"))?;
     let name = val
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("biubiu_part")
         .to_string();
+    if assembly && val.get("parts").is_some() {
+        if val.get("mesh").is_some() || val.get("feature").is_some() {
+            return Err("expected either parts or a single solid".into());
+        }
+        let parts: Vec<SolidMesh> =
+            serde_json::from_value(val["parts"].clone()).map_err(|e| format!("invalid parts: {e}"))?;
+        if parts.is_empty() {
+            return Err("empty assembly".into());
+        }
+        for part in &parts {
+            validate_mesh(part)?;
+        }
+        return Ok((parts, name));
+    }
     if let Some(mesh_val) = val.get("mesh") {
         let mesh: SolidMesh =
             serde_json::from_value(mesh_val.clone()).map_err(|e| format!("invalid mesh: {e}"))?;
-        return Ok((mesh, name));
+        validate_mesh(&mesh)?;
+        return Ok((vec![mesh], name));
     }
-    if let Some(feat_val) = val.get("feature") {
-        let feat: SolidFeature = serde_json::from_value(feat_val.clone())
-            .map_err(|e| format!("invalid feature: {e}"))?;
-        return Ok((evaluate_feature(&feat)?, name));
-    }
+    let feature = val.get("feature").cloned().unwrap_or(val);
     let feat: SolidFeature =
-        serde_json::from_value(val).map_err(|e| format!("expected {{feature}} or {{mesh}}: {e}"))?;
-    Ok((evaluate_feature(&feat)?, name))
+        serde_json::from_value(feature).map_err(|e| format!("expected {{feature}} or {{mesh}}: {e}"))?;
+    let mesh = evaluate_feature(&feat)?;
+    validate_mesh(&mesh)?;
+    Ok((vec![mesh], name))
 }
 
 /// Core JSON dispatch entrypoint used across Node VM and Browser Web Worker sandboxes.
@@ -236,7 +281,7 @@ pub fn dispatch_json(op: &str, req_json: &str) -> Result<Value, String> {
         }
         "io.export_dxf" => {
             let drawing: CadDrawing = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
-            let dxf = export_dxf_string(&drawing);
+            let dxf = export_dxf_string(&drawing)?;
             Ok(json!({ "ok": true, "dxf": dxf }))
         }
         "io.decode_tch" => {
@@ -340,11 +385,16 @@ pub fn dispatch_json(op: &str, req_json: &str) -> Result<Value, String> {
             } else {
                 return Err("hlr.project requires 'mesh' or 'feature'".to_string());
             };
-            let res = project_hlr_view(&mesh, req.view, req.section_point, req.section_normal);
+            validate_mesh(&mesh)?;
+            let res = project_hlr_view(&mesh, req.view, req.section_point, req.section_normal)?;
             Ok(json!({ "ok": true, "projection": res }))
         }
         "hlr.emit_svg" => {
             let req: SheetSvgRequest = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+            if std::iter::once(req.scale_ratio).chain(req.view_specs.iter().filter_map(|s| s.scale_ratio))
+                .any(|r| !r.is_finite() || !r.recip().is_finite() || r <= 0.) {
+                return Err("scaleRatio must be positive and finite".into());
+            }
             let res = emit_sheet_svg(&req);
             Ok(json!({ "ok": true, "sheet": res }))
         }
@@ -370,7 +420,10 @@ pub extern "C" fn cad_invoke_json(op_ptr: u32, op_len: u32, req_ptr: u32, req_le
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cad_import_dwg_bin(dwg_ptr: u32, dwg_len: u32) -> i32 {
-    let bytes = unsafe { read_slice(dwg_ptr, dwg_len) };
+    let bytes = match unsafe { read_slice(dwg_ptr, dwg_len) } {
+        Ok(bytes) => bytes,
+        Err(e) => return store_err("invalid_dwg_buffer", &e),
+    };
     match import_dwg_bytes(bytes) {
         Ok(drawing) => store_json_ok(&json!({ "ok": true, "drawing": drawing })),
         Err(e) => store_err("dwg_import_failed", &e),
@@ -399,14 +452,19 @@ pub extern "C" fn cad_export_stl_bin(req_ptr: u32, req_len: u32, ascii: u32) -> 
         Ok(s) => s,
         Err(e) => return store_err("invalid_req_utf8", &e),
     };
-    let (mesh, name) = match resolve_solid_mesh(req) {
+    let (parts, name) = match resolve_parts(req, true) {
         Ok(m) => m,
         Err(e) => return store_err("solid_build_failed", &e),
     };
-    if ascii != 0 {
-        store_bytes(export_stl_ascii(&mesh, &name).into_bytes())
+    let mesh = if parts.len() == 1 { &parts[0] } else { &cad_solid3d::mesh::merge_meshes(&parts) };
+    let result = if ascii != 0 {
+        export_stl_ascii(mesh, &name).map(String::into_bytes)
     } else {
-        store_bytes(export_stl_binary(&mesh))
+        export_stl_binary(mesh)
+    };
+    match result {
+        Ok(bytes) => store_bytes(bytes),
+        Err(e) => store_err("solid_build_failed", &e),
     }
 }
 
@@ -416,11 +474,11 @@ pub extern "C" fn cad_export_3mf_bin(req_ptr: u32, req_len: u32) -> i32 {
         Ok(s) => s,
         Err(e) => return store_err("invalid_req_utf8", &e),
     };
-    let (mesh, name) = match resolve_solid_mesh(req) {
+    let (parts, name) = match resolve_parts(req, true) {
         Ok(m) => m,
         Err(e) => return store_err("solid_build_failed", &e),
     };
-    match export_3mf_bytes(&mesh, &name) {
+    match cad_solid3d::exporters::export_3mf_parts(&parts, &name) {
         Ok(bytes) => store_bytes(bytes),
         Err(e) => store_err("export_3mf_failed", &e),
     }

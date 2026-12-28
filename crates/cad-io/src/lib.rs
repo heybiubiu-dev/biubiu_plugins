@@ -106,10 +106,13 @@ pub fn parse_dwg_write_version(ver_code: u32) -> DwgVersion {
 
 /// Exports a `CadDrawing` to binary `.dwg` (R2000-R2018).
 pub fn export_dwg_bytes(drawing: &CadDrawing, ver_code: u32) -> Result<Vec<u8>, String> {
-    let drafting = cad_drawing_to_drafting(drawing);
+    let drafting = cad_drawing_to_drafting(drawing)?;
     let version = parse_dwg_write_version(ver_code);
     let opts = WriteOptions::default();
     let written = mit_dwg::write(&drafting, &opts, Some(version))?;
+    if !written.left_out.is_empty() {
+        return Err(format!("DWG writer omitted entities: {:?}", written.left_out));
+    }
     Ok(written.bytes)
 }
 
@@ -162,9 +165,9 @@ pub fn import_dxf_bytes(bytes: &[u8]) -> Result<CadDrawing, String> {
 }
 
 /// Exports a `CadDrawing` to modern DXF text (AC1032 / R2018).
-pub fn export_dxf_string(drawing: &CadDrawing) -> String {
-    let drafting = cad_drawing_to_drafting(drawing);
+pub fn export_dxf_string(drawing: &CadDrawing) -> Result<String, String> {
+    let drafting = cad_drawing_to_drafting(drawing)?;
     let mut opts = WriteOptions::default();
     opts.version = Some(DxfVersion::R2018);
-    mit_dxf::write(&drafting, &opts)
+    Ok(mit_dxf::write(&drafting, &opts))
 }

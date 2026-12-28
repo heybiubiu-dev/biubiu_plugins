@@ -104,34 +104,38 @@ export function sortFeatureTimeline(
   const sorted: SolidFeatureNode[] = [];
   const cyclicIds = new Set<string>();
 
-  const dfs = (id: string, stack: string[]): void => {
-    const state = visitState.get(id) ?? 0;
-    if (state === 2) return;
-    if (state === 1) {
-      const start = stack.indexOf(id);
-      const cycle = start >= 0 ? stack.slice(start).concat(id) : [id];
-      for (const c of cycle) cyclicIds.add(c);
-      diagnostics.push({
-        code: "DAG_CYCLE",
-        message: `Cycle in 3D feature timeline DAG: ${cycle.join(" -> ")}`,
-        featureId: id,
-      });
-      return;
+  // Explicit DFS frames also handle long timelines supplied in reverse dependency order.
+  for (const root of byId.values()) {
+    if (visitState.has(root.id)) continue;
+    const stack: Array<{ node: SolidFeatureNode; deps: string[]; next: number }> = [];
+    const push = (node: SolidFeatureNode) => {
+      visitState.set(node.id, 1);
+      stack.push({ node, deps: collectImplicitFeatureDeps(node), next: 0 });
+    };
+    push(root);
+    while (stack.length) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.next === frame.deps.length) {
+        stack.pop();
+        visitState.set(frame.node.id, 2);
+        sorted.push(frame.node);
+        continue;
+      }
+      const id = frame.deps[frame.next++]!;
+      const dep = byId.get(id);
+      if (!dep || visitState.get(id) === 2) continue;
+      if (visitState.get(id) === 1) {
+        const cycle = stack.slice(stack.findIndex((f) => f.node.id === id)).map((f) => f.node.id);
+        for (const c of cycle) cyclicIds.add(c);
+        diagnostics.push({
+          code: "DAG_CYCLE",
+          message: "Cycle in 3D feature timeline DAG: " + cycle.concat(id).join(" -> "),
+          featureId: id,
+        });
+      } else {
+        push(dep);
+      }
     }
-    const node = byId.get(id);
-    if (!node) return;
-    visitState.set(id, 1);
-    stack.push(id);
-    for (const dep of collectImplicitFeatureDeps(node)) {
-      if (byId.has(dep)) dfs(dep, stack);
-    }
-    stack.pop();
-    visitState.set(id, 2);
-    sorted.push(node);
-  };
-
-  for (const id of byId.keys()) {
-    dfs(id, []);
   }
 
   return {
@@ -159,7 +163,7 @@ export function getDownstreamFeatureIds(
   while (queue.length > 0) {
     const cur = queue.shift()!;
     for (const next of dependents.get(cur) ?? []) {
-      if (!visited.has(next)) {
+      if (next !== changedFeatureId && !visited.has(next)) {
         visited.add(next);
         queue.push(next);
       }

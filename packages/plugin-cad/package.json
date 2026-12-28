@@ -38,6 +38,9 @@
     "test": "node --test tests/plugin-cad.test.mjs"
   },
   "devDependencies": {
-    "typescript": "^5.8.2"
+    "@heybiubiu/cad-dsl": "workspace:*",
+    "ajv": "^8.21.0",
+    "typescript": "^5.8.2",
+    "yaml": "^2.9.1"
   }
 }

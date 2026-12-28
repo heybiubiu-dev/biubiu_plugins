@@ -255,7 +255,13 @@ pub fn solve_sketch(req: &SketchSolveRequest) -> Result<SketchSolveResult, Strin
             if let Some(yv) = y && !yv.is_finite() {
                 return Err(format!("non-finite fixed y coordinate for point '{pt}'"));
             }
-            fixed_overrides.insert(pt.as_str(), (*x, *y));
+            let previous = fixed_overrides.entry(pt.as_str()).or_default();
+            if previous.0.zip(*x).is_some_and(|(a, b)| a != b)
+                || previous.1.zip(*y).is_some_and(|(a, b)| a != b)
+            {
+                return Err(format!("conflicting fixed coordinates for point '{pt}'"));
+            }
+            *previous = (x.or(previous.0), y.or(previous.1));
         }
     }
 
@@ -267,7 +273,9 @@ pub fn solve_sketch(req: &SketchSolveRequest) -> Result<SketchSolveResult, Strin
             return Err(format!("non-finite coordinate for point '{}'", p.id));
         }
         let pid = sys.add_point(px, py);
-        pt_map.insert(p.id.clone(), pid);
+        if pt_map.insert(p.id.clone(), pid).is_some() {
+            return Err(format!("duplicate point '{}'", p.id));
+        }
     }
 
     for e in &req.entities {

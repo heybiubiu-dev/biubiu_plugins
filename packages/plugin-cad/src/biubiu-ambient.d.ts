@@ -32,6 +32,10 @@ declare module "*.wasm" {
   export default wasmModule;
 }
 
+declare module "@biubiu/i18n" {
+  export function getLocale(): string;
+}
+
 declare module "@biubiu/plugin-sdk" {
   export interface UnitConfig {
     readonly unit: "px" | "mm" | "cm" | "m" | "pt" | "in";
@@ -202,6 +206,7 @@ declare module "@biubiu/plugin-sdk" {
     execute(
       input: Record<string, unknown>,
       context: {
+        locale?: string;
         document: unknown;
         resolvedVariables: Record<string, unknown>;
         unitSystem: UnitSystem;
@@ -276,7 +281,7 @@ declare module "@biubiu/plugin-sdk" {
         };
       },
       ctx?: { host: BiubiuHostApi; unitSystem: UnitSystem },
-    ): { ok: true } | Promise<{ ok: true }>;
+    ): { ok: true; camera?: ViewportCameraDto } | Promise<{ ok: true; camera?: ViewportCameraDto }>;
     hitTest(
       req: {
         instanceId: string;
@@ -321,6 +326,15 @@ declare module "@biubiu/plugin-sdk" {
 }
 
 declare module "@heybiubiu/cad-dsl" {
+  export type CadDimensionTolerance = import("../../cad-dsl/dist/ast.js").CadDimensionTolerance;
+  export type CadDocumentAst = import("../../cad-dsl/dist/ast.js").CadDocumentAst;
+  export type SketchEntity2D = import("../../cad-dsl/dist/ast.js").SketchEntity2D;
+  export type Point2DExpr = import("../../cad-dsl/dist/ast.js").Point2DExpr;
+  export const stitchLineLoop: typeof import("../../cad-dsl/dist/geometry2d.js").stitchLineLoop;
+  export const dimensionAxis: typeof import("../../cad-dsl/dist/geometry2d.js").dimensionAxis;
+  export function tessellatePolyline(vertices: readonly {x: number; y: number; bulge?: number}[], closed: boolean): {x: number; y: number}[];
+  export function resolveNumericParam(value: string | number, env: Readonly<Record<string, number>>): number;
+  export function parseScaleRatio(value: string | number): number;
   export function parseCadDsl(source: string, docId?: string): {
     ok: boolean;
     document: Record<string, unknown>;
@@ -331,6 +345,7 @@ declare module "@heybiubiu/cad-dsl" {
     options?: Record<string, unknown>,
   ): {
     passed: boolean;
+    dagDiagnostics?: readonly import("../../cad-dsl/dist/dag.js").FeatureDagDiagnostic[];
     tier2Promotion: {
       required: boolean;
       tier: "tier1" | "tier2";
@@ -355,6 +370,18 @@ declare module "@heybiubiu/cad-dsl" {
     featureIds: string[];
     reasons: Array<{ featureId: string; operation: string; message: string }>;
   };
-  export function normalizeDocumentToMm(doc: unknown): Record<string, unknown>;
+  export const sortFeatureTimeline: typeof import("../../cad-dsl/dist/dag.js").sortFeatureTimeline;
+  export const createCadDocument: typeof import("../../cad-dsl/dist/ast.js").createCadDocument;
+  export const evaluateVariables: typeof import("../../cad-dsl/dist/expression.js").evaluateVariables;
+  export const isCadLengthUnit: typeof import("../../cad-dsl/dist/units.js").isCadLengthUnit;
+  export const assertConstraintValues: typeof import("../../cad-dsl/dist/dsl-validation.js").assertConstraintValues;
+  export const isValidDslIdent: typeof import("../../cad-dsl/dist/dsl-validation.js").isValidDslIdent;
+  export const isValidVariableName: typeof import("../../cad-dsl/dist/dsl-validation.js").isValidVariableName;
+  export const isValidViewIdent: typeof import("../../cad-dsl/dist/dsl-validation.js").isValidViewIdent;
+  export const sameJsonValue: typeof import("../../cad-dsl/dist/dsl-validation.js").sameJsonValue;
+  export const validFeatureIdentifiers: typeof import("../../cad-dsl/dist/dsl-validation.js").validFeatureIdentifiers;
+  export const assertFeatureFlags: typeof import("../../cad-dsl/dist/verify-gate.js").assertFeatureFlags;
+  export const normalizeDocumentToMm: typeof import("../../cad-dsl/dist/verify-gate.js").normalizeDocumentToMm;
+  export const normalizeAndEvaluateDocument: typeof import("../../cad-dsl/dist/verify-gate.js").normalizeAndEvaluateDocument;
 }
 

@@ -34,6 +34,8 @@
   "tier2.checksum_mismatch": "Tier-2 OCCT WASM SHA-256 校验失败，已拒绝加载不可信二进制。",
   "tier2.step_export_unavailable": "导出 STEP 实体需要可选的 Tier-2 OCCT B-Rep 模块。可先使用 Tier-1 MIT 内核导出 STL/3MF/DWG/DXF，或安装 @heybiubiu/cad-brep-occt。",
   "wasm.unavailable": "当前运行环境尚未加载 Tier-1 Rust WASM 内核（cad_core_wasm.wasm）。",
+  "diag.view_overlap": "视图 {view} 与另一视图重叠。",
+  "diag.view_overflow": "视图 {view}（{widthMm} × {heightMm} mm）超出图纸可用区域。",
   "diag.unsupported_entity": "图层 {layer} 上的实体 {entityType}（句柄 {handle}）不受支持：{reason}",
   "diag.proxy_decoded": "已通过净室组码解析图层 {layer} 上的建筑代理实体 {entityType}。",
   "diag.missing_xref": "外部参照“{name}”未绑定，仅保留元数据记录。",
@@ -63,5 +65,13 @@
   "bom.col_qty": "数量",
   "bom.col_dimensions": "尺寸 (mm)",
   "bom.col_volume": "体积 (mm³)",
-  "bom.col_notes": "备注"
+  "bom.col_notes": "备注",
+  "solid.closed": "水密",
+  "solid.open": "未封闭",
+  "exporter.no_solid": "没有可导出为 {format} 的三维实体。",
+  "exporter.no_2d_geometry": "没有可导出的二维几何图形。",
+  "exporter.multiple_solids_unsupported": "STEP 导出仅支持单个实体。",
+  "sheet.view.left": "左视图",
+  "sheet.view.back": "后视图",
+  "sheet.view.bottom": "仰视图"
 }

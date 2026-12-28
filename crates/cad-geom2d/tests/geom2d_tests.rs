@@ -109,3 +109,17 @@ fn bulge_offset_preserves_arcs_and_booleans_eliminate_bowties() {
     let total_area: f64 = repaired.iter().map(|p| p.area.abs()).sum();
     assert!((total_area - 50.0).abs() < 1e-2);
 }
+
+#[test]
+fn bulge_snaps_follow_only_the_actual_semicircle() {
+    let idx = OsnapIndex::build(vec![SnapEntity::Polyline {
+        id: "arc".into(),
+        vertices: vec![Vertex2 { x: -5., y: 0., bulge: 1. }, Vertex2 { x: 5., y: 0., bulge: 0. }],
+        closed: false,
+    }]);
+    let foot = idx.query([0., -5.], 0.01, &[OsnapMode::Perpendicular], Some([0., -10.]));
+    assert_eq!(foot.len(), 1);
+    let hits = idx.query([0., 0.], 6., &[OsnapMode::Tangent], Some([10., 0.]));
+    assert_eq!(hits.len(), 1);
+    assert!((hits[0].point[0] - 2.5).abs() < 1e-9 && hits[0].point[1] < 0.);
+}

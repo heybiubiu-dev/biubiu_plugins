@@ -38,6 +38,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Tier-2 OCCT WASM SHA-256 verification failed. Refusing to load untrusted binary.",
     "tier2.step_export_unavailable": "STEP solid export requires the optional Tier-2 OCCT B-Rep module. Use STL, 3MF, DWG, or DXF from Tier-1 MIT kernel, or install @heybiubiu/cad-brep-occt.",
     "wasm.unavailable": "Tier-1 Rust WASM kernel (cad_core_wasm.wasm) is not loaded in this environment.",
+    "diag.view_overlap": "View {view} overlaps another view.",
+    "diag.view_overflow": "View {view} ({widthMm} × {heightMm} mm) exceeds the available sheet area.",
     "diag.unsupported_entity": "Unsupported entity {entityType} (handle {handle}) on layer {layer}: {reason}",
     "diag.proxy_decoded": "Decoded architectural proxy entity {entityType} on layer {layer} via clean-room group codes.",
     "diag.missing_xref": "External reference '{name}' is unbound and was preserved as metadata only.",
@@ -67,7 +69,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "Qty",
     "bom.col_dimensions": "Dimensions (mm)",
     "bom.col_volume": "Volume (mm³)",
-    "bom.col_notes": "Notes"
+    "bom.col_notes": "Notes",
+    "solid.closed": "watertight",
+    "solid.open": "open",
+    "exporter.no_solid": "No 3D solid to export as {format}.",
+    "exporter.no_2d_geometry": "No 2D geometry to export.",
+    "exporter.multiple_solids_unsupported": "STEP export supports only one solid.",
+    "sheet.view.left": "LEFT",
+    "sheet.view.back": "BACK",
+    "sheet.view.bottom": "BOTTOM"
   },
   "zh-CN": {
     "plugin.name": "Biubiu CAD 工作室",
@@ -105,6 +115,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Tier-2 OCCT WASM SHA-256 校验失败，已拒绝加载不可信二进制。",
     "tier2.step_export_unavailable": "导出 STEP 实体需要可选的 Tier-2 OCCT B-Rep 模块。可先使用 Tier-1 MIT 内核导出 STL/3MF/DWG/DXF，或安装 @heybiubiu/cad-brep-occt。",
     "wasm.unavailable": "当前运行环境尚未加载 Tier-1 Rust WASM 内核（cad_core_wasm.wasm）。",
+    "diag.view_overlap": "视图 {view} 与另一视图重叠。",
+    "diag.view_overflow": "视图 {view}（{widthMm} × {heightMm} mm）超出图纸可用区域。",
     "diag.unsupported_entity": "图层 {layer} 上的实体 {entityType}（句柄 {handle}）不受支持：{reason}",
     "diag.proxy_decoded": "已通过净室组码解析图层 {layer} 上的建筑代理实体 {entityType}。",
     "diag.missing_xref": "外部参照“{name}”未绑定，仅保留元数据记录。",
@@ -134,7 +146,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "数量",
     "bom.col_dimensions": "尺寸 (mm)",
     "bom.col_volume": "体积 (mm³)",
-    "bom.col_notes": "备注"
+    "bom.col_notes": "备注",
+    "solid.closed": "水密",
+    "solid.open": "未封闭",
+    "exporter.no_solid": "没有可导出为 {format} 的三维实体。",
+    "exporter.no_2d_geometry": "没有可导出的二维几何图形。",
+    "exporter.multiple_solids_unsupported": "STEP 导出仅支持单个实体。",
+    "sheet.view.left": "左视图",
+    "sheet.view.back": "后视图",
+    "sheet.view.bottom": "仰视图"
   },
   "zh-TW": {
     "plugin.name": "Biubiu CAD 工作室",
@@ -172,6 +192,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Tier-2 OCCT WASM SHA-256 校驗失敗，已拒絕載入不可信二進位檔。",
     "tier2.step_export_unavailable": "匯出 STEP 實體需要可選的 Tier-2 OCCT B-Rep 模組。請改用 Tier-1 MIT 核心匯出 STL/3MF/DWG/DXF，或安裝 @heybiubiu/cad-brep-occt。",
     "wasm.unavailable": "目前環境尚未載入 Tier-1 Rust WASM 核心（cad_core_wasm.wasm）。",
+    "diag.view_overlap": "視圖 {view} 與另一視圖重疊。",
+    "diag.view_overflow": "視圖 {view}（{widthMm} × {heightMm} mm）超出圖紙可用區域。",
     "diag.unsupported_entity": "圖層 {layer} 上的實體 {entityType}（句柄 {handle}）不受支援：{reason}",
     "diag.proxy_decoded": "已透過淨室群組碼解析圖層 {layer} 上的建築代理實體 {entityType}。",
     "diag.missing_xref": "外部參考「{name}」未繫結，僅保留中繼資料。",
@@ -201,7 +223,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "數量",
     "bom.col_dimensions": "尺寸 (mm)",
     "bom.col_volume": "體積 (mm³)",
-    "bom.col_notes": "備註"
+    "bom.col_notes": "備註",
+    "solid.closed": "水密",
+    "solid.open": "未封閉",
+    "exporter.no_solid": "沒有可匯出為 {format} 的三維實體。",
+    "exporter.no_2d_geometry": "沒有可匯出的二維幾何圖形。",
+    "exporter.multiple_solids_unsupported": "STEP 匯出僅支援單一實體。",
+    "sheet.view.left": "左視圖",
+    "sheet.view.back": "後視圖",
+    "sheet.view.bottom": "仰視圖"
   },
   "ja": {
     "plugin.name": "Biubiu CAD スタジオ",
@@ -239,6 +269,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Tier-2 OCCT WASM の SHA-256 検証に失敗しました。信頼できないバイナリを読み込みません。",
     "tier2.step_export_unavailable": "STEP ソリッド出力には任意の Tier-2 OCCT B-Rep が必要です。Tier-1 MIT カーネルの STL/3MF/DWG/DXF を利用するか、@heybiubiu/cad-brep-occt を導入してください。",
     "wasm.unavailable": "Tier-1 Rust WASM カーネル（cad_core_wasm.wasm）が読み込まれていません。",
+    "diag.view_overlap": "ビュー {view} が別のビューと重なっています。",
+    "diag.view_overflow": "ビュー {view}（{widthMm} × {heightMm} mm）が用紙の描画領域を超えています。",
     "diag.unsupported_entity": "画層 {layer} のエンティティ {entityType}（ハンドル {handle}）は未対応です：{reason}",
     "diag.proxy_decoded": "画層 {layer} の建築プロキシエンティティ {entityType} をクリーンルームグループコードで復号しました。",
     "diag.missing_xref": "外部参照「{name}」は未バインドのためメタデータのみ保持しました。",
@@ -268,7 +300,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "数量",
     "bom.col_dimensions": "寸法 (mm)",
     "bom.col_volume": "体積 (mm³)",
-    "bom.col_notes": "備考"
+    "bom.col_notes": "備考",
+    "solid.closed": "水密",
+    "solid.open": "開放",
+    "exporter.no_solid": "{format} に書き出せる 3D ソリッドがありません。",
+    "exporter.no_2d_geometry": "エクスポートできる 2D 形状がありません。",
+    "exporter.multiple_solids_unsupported": "STEP でエクスポートできるソリッドは 1 個のみです。",
+    "sheet.view.left": "左側面図",
+    "sheet.view.back": "背面図",
+    "sheet.view.bottom": "底面図"
   },
   "fr": {
     "plugin.name": "Biubiu CAD Studio",
@@ -306,6 +346,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Échec de vérification SHA-256 du module Tier-2 OCCT WASM. Chargement refusé.",
     "tier2.step_export_unavailable": "L'export solide STEP requiert le module optionnel Tier-2 OCCT B-Rep. Utilisez STL, 3MF, DWG ou DXF depuis le noyau MIT Tier-1, ou installez @heybiubiu/cad-brep-occt.",
     "wasm.unavailable": "Le noyau Rust WASM Tier-1 (cad_core_wasm.wasm) n'est pas chargé dans cet environnement.",
+    "diag.view_overlap": "La vue {view} chevauche une autre vue.",
+    "diag.view_overflow": "La vue {view} ({widthMm} × {heightMm} mm) dépasse la zone disponible sur la feuille.",
     "diag.unsupported_entity": "Entité {entityType} non prise en charge (handle {handle}) sur le calque {layer} : {reason}",
     "diag.proxy_decoded": "Entité proxy d'architecture {entityType} sur le calque {layer} décodée par codes de groupe propres.",
     "diag.missing_xref": "La référence externe « {name} » n'est pas liée et est conservée comme métadonnée.",
@@ -335,7 +377,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "Qté",
     "bom.col_dimensions": "Dimensions (mm)",
     "bom.col_volume": "Volume (mm³)",
-    "bom.col_notes": "Notes"
+    "bom.col_notes": "Notes",
+    "solid.closed": "étanche",
+    "solid.open": "ouvert",
+    "exporter.no_solid": "Aucun solide 3D à exporter au format {format}.",
+    "exporter.no_2d_geometry": "Aucune géométrie 2D à exporter.",
+    "exporter.multiple_solids_unsupported": "L’export STEP ne prend en charge qu’un seul solide.",
+    "sheet.view.left": "GAUCHE",
+    "sheet.view.back": "ARRIÈRE",
+    "sheet.view.bottom": "DESSOUS"
   },
   "es": {
     "plugin.name": "Biubiu CAD Studio",
@@ -373,6 +423,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Falló la verificación SHA-256 de Tier-2 OCCT WASM. Carga rechazada.",
     "tier2.step_export_unavailable": "La exportación sólida STEP requiere el módulo opcional Tier-2 OCCT B-Rep. Use STL, 3MF, DWG o DXF desde el núcleo MIT Tier-1, o instale @heybiubiu/cad-brep-occt.",
     "wasm.unavailable": "El núcleo Rust WASM Tier-1 (cad_core_wasm.wasm) no está cargado en este entorno.",
+    "diag.view_overlap": "La vista {view} se superpone a otra vista.",
+    "diag.view_overflow": "La vista {view} ({widthMm} × {heightMm} mm) excede el área disponible en la hoja.",
     "diag.unsupported_entity": "Entidad {entityType} no admitida (handle {handle}) en la capa {layer}: {reason}",
     "diag.proxy_decoded": "Entidad proxy arquitectónica {entityType} en la capa {layer} decodificada mediante códigos de grupo limpios.",
     "diag.missing_xref": "La referencia externa '{name}' no está enlazada y se conservó solo como metadato.",
@@ -402,7 +454,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "Cant.",
     "bom.col_dimensions": "Dimensiones (mm)",
     "bom.col_volume": "Volumen (mm³)",
-    "bom.col_notes": "Notas"
+    "bom.col_notes": "Notas",
+    "solid.closed": "estanco",
+    "solid.open": "abierto",
+    "exporter.no_solid": "No hay ningún sólido 3D para exportar como {format}.",
+    "exporter.no_2d_geometry": "No hay geometría 2D para exportar.",
+    "exporter.multiple_solids_unsupported": "La exportación STEP solo admite un sólido.",
+    "sheet.view.left": "IZQUIERDA",
+    "sheet.view.back": "POSTERIOR",
+    "sheet.view.bottom": "INFERIOR"
   },
   "pt-BR": {
     "plugin.name": "Biubiu CAD Studio",
@@ -440,6 +500,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Falha na verificação SHA-256 do Tier-2 OCCT WASM. Carregamento recusado.",
     "tier2.step_export_unavailable": "A exportação sólida STEP requer o módulo opcional Tier-2 OCCT B-Rep. Use STL, 3MF, DWG ou DXF do núcleo MIT Tier-1, ou instale @heybiubiu/cad-brep-occt.",
     "wasm.unavailable": "O núcleo Rust WASM Tier-1 (cad_core_wasm.wasm) não está carregado neste ambiente.",
+    "diag.view_overlap": "A vista {view} se sobrepõe a outra vista.",
+    "diag.view_overflow": "A vista {view} ({widthMm} × {heightMm} mm) excede a área disponível na folha.",
     "diag.unsupported_entity": "Entidade {entityType} não suportada (handle {handle}) na camada {layer}: {reason}",
     "diag.proxy_decoded": "Entidade proxy arquitetônica {entityType} na camada {layer} decodificada via códigos de grupo limpos.",
     "diag.missing_xref": "A referência externa '{name}' não está vinculada e foi mantida apenas como metadado.",
@@ -469,7 +531,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "Qtd.",
     "bom.col_dimensions": "Dimensões (mm)",
     "bom.col_volume": "Volume (mm³)",
-    "bom.col_notes": "Notas"
+    "bom.col_notes": "Notas",
+    "solid.closed": "estanque",
+    "solid.open": "aberto",
+    "exporter.no_solid": "Não há sólido 3D para exportar como {format}.",
+    "exporter.no_2d_geometry": "Não há geometria 2D para exportar.",
+    "exporter.multiple_solids_unsupported": "A exportação STEP aceita apenas um sólido.",
+    "sheet.view.left": "ESQUERDA",
+    "sheet.view.back": "TRASEIRA",
+    "sheet.view.bottom": "INFERIOR"
   },
   "cs": {
     "plugin.name": "Biubiu CAD Studio",
@@ -507,6 +577,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Ověření SHA-256 modulu Tier-2 OCCT WASM selhalo. Načítání zamítnuto.",
     "tier2.step_export_unavailable": "Export těles STEP vyžaduje volitelný modul Tier-2 OCCT B-Rep. Použijte STL, 3MF, DWG či DXF z jádra MIT Tier-1, nebo nainstalujte @heybiubiu/cad-brep-occt.",
     "wasm.unavailable": "Jádro Tier-1 Rust WASM (cad_core_wasm.wasm) není v tomto prostředí načteno.",
+    "diag.view_overlap": "Pohled {view} se překrývá s jiným pohledem.",
+    "diag.view_overflow": "Pohled {view} ({widthMm} × {heightMm} mm) přesahuje dostupnou plochu výkresu.",
     "diag.unsupported_entity": "Nepodporovaná entita {entityType} (handle {handle}) ve vrstvě {layer}: {reason}",
     "diag.proxy_decoded": "Architektonická proxy entita {entityType} ve vrstvě {layer} dekódována pomocí čistých kódů skupin.",
     "diag.missing_xref": "Externí reference '{name}' není připojena a byla zachována pouze jako metadata.",
@@ -536,7 +608,15 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "Ks",
     "bom.col_dimensions": "Rozměry (mm)",
     "bom.col_volume": "Objem (mm³)",
-    "bom.col_notes": "Poznámky"
+    "bom.col_notes": "Poznámky",
+    "solid.closed": "vodotěsné",
+    "solid.open": "otevřené",
+    "exporter.no_solid": "Žádné 3D těleso pro export do formátu {format}.",
+    "exporter.no_2d_geometry": "Žádná 2D geometrie k exportu.",
+    "exporter.multiple_solids_unsupported": "Export STEP podporuje pouze jedno těleso.",
+    "sheet.view.left": "ZLEVA",
+    "sheet.view.back": "ZEZADU",
+    "sheet.view.bottom": "ZESPODU"
   },
   "id": {
     "plugin.name": "Biubiu CAD Studio",
@@ -574,6 +654,8 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "tier2.checksum_mismatch": "Verifikasi SHA-256 Tier-2 OCCT WASM gagal. Pemuatan ditolak.",
     "tier2.step_export_unavailable": "Ekspor solid STEP memerlukan modul opsional Tier-2 OCCT B-Rep. Gunakan STL, 3MF, DWG, atau DXF dari kernel MIT Tier-1, atau pasang @heybiubiu/cad-brep-occt.",
     "wasm.unavailable": "Kernel Rust WASM Tier-1 (cad_core_wasm.wasm) belum dimuat di lingkungan ini.",
+    "diag.view_overlap": "Tampilan {view} bertumpang tindih dengan tampilan lain.",
+    "diag.view_overflow": "Tampilan {view} ({widthMm} × {heightMm} mm) melebihi area yang tersedia di lembar.",
     "diag.unsupported_entity": "Entitas {entityType} tidak didukung (handle {handle}) pada layer {layer}: {reason}",
     "diag.proxy_decoded": "Entitas proxy arsitektur {entityType} pada layer {layer} berhasil didekode melalui kode grup bersih.",
     "diag.missing_xref": "Referensi eksternal '{name}' tidak terikat dan hanya disimpan sebagai metadata.",
@@ -603,6 +685,14 @@ export const LOCALES_DATA: Readonly<Record<CadLocale, Readonly<Record<string, st
     "bom.col_qty": "Jml",
     "bom.col_dimensions": "Dimensi (mm)",
     "bom.col_volume": "Volume (mm³)",
-    "bom.col_notes": "Catatan"
+    "bom.col_notes": "Catatan",
+    "solid.closed": "kedap",
+    "solid.open": "terbuka",
+    "exporter.no_solid": "Tidak ada solid 3D untuk diekspor sebagai {format}.",
+    "exporter.no_2d_geometry": "Tidak ada geometri 2D untuk diekspor.",
+    "exporter.multiple_solids_unsupported": "Ekspor STEP hanya mendukung satu benda padat.",
+    "sheet.view.left": "KIRI",
+    "sheet.view.back": "BELAKANG",
+    "sheet.view.bottom": "BAWAH"
   }
 };

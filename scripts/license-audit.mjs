@@ -10,6 +10,7 @@
  *   (libredwg-web, brepkit, step-parser, freecad-web, pymeshlab, etc.)
  */
 import { execFileSync } from "node:child_process";
+import { forbiddenTier1Artifact, forbiddenTier1Import } from "./tier1-isolation.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -217,6 +218,9 @@ function readZipEntryNames(zipPath) {
     entries.push(name);
     cursor += 46 + nameLen + extraLen + commentLen;
   }
+  if (cursor !== end || end !== eocdOffset || entries.length !== buf.readUInt16LE(eocdOffset + 10)) {
+    throw new Error("Incomplete ZIP central directory");
+  }
   return entries;
 }
 
@@ -290,6 +294,8 @@ if (fs.existsSync(cargoLockPath)) {
 }
 
 // 4. Audit npm manifests (root, packages/cad-dsl, packages/plugin-cad)
+const visitedTier1Npm = new Set();
+
 function auditTier1NpmPkg(relDir) {
   const pkgJsonPath = path.join(repoRoot, relDir, "package.json");
   const pkg = readJsonIfExists(pkgJsonPath);
@@ -310,18 +316,50 @@ function auditTier1NpmPkg(relDir) {
     }
   }
 
-  // Also check installed direct dependency package.json licenses when node_modules exists
+  // Also recursively check installed dependencies & devDependencies licenses via pnpm virtual-store siblings
   const depDir = path.join(repoRoot, relDir, "node_modules");
   if (fs.existsSync(depDir)) {
-    for (const depName of Object.keys(pkg.dependencies ?? {})) {
-      const childPkg = readJsonIfExists(path.join(depDir, depName, "package.json"));
-      if (!childPkg) continue;
-      if (childPkg.name === "@heybiubiu/cad-brep-occt") continue;
+    const checkTier1Dep = (pkgDir, label) => {
+      const childPkg = readJsonIfExists(path.join(pkgDir, "package.json"));
+      if (!childPkg) return;
+      if (String(childPkg.name ?? "").startsWith("@heybiubiu/")) return;
+      const key = `${childPkg.name}@${childPkg.version}`;
+      if (visitedTier1Npm.has(key)) return;
+      visitedTier1Npm.add(key);
       stats.npmPackagesChecked++;
-      checkPackageName(`${relDir}/node_modules/${depName}`, childPkg.name);
+      checkPackageName(label, childPkg.name);
       if (!childPkg.license || !isSpdxAllowed(childPkg.license, TIER1_ALLOWED_LICENSES)) {
-        addError(`${relDir}/node_modules/${depName}`, `Dependency "${childPkg.name}@${childPkg.version}" has disallowed license "${String(childPkg.license)}"`);
+        addError(label, `Dependency "${key}" has disallowed license "${String(childPkg.license)}"`);
       }
+      let realPkgDir = pkgDir;
+      try {
+        realPkgDir = fs.realpathSync(pkgDir);
+      } catch {
+        realPkgDir = pkgDir;
+      }
+      const siblingNodeModules = childPkg.name?.startsWith("@")
+        ? path.resolve(realPkgDir, "../..")
+        : path.resolve(realPkgDir, "..");
+      for (const subDep of Object.keys(childPkg.dependencies ?? {})) {
+        const candidate = subDep.startsWith("@")
+          ? path.join(siblingNodeModules, ...subDep.split("/"))
+          : path.join(siblingNodeModules, subDep);
+        if (fs.existsSync(path.join(candidate, "package.json"))) {
+          checkTier1Dep(candidate, `${relDir}/node_modules/${key}/${subDep}`);
+        }
+      }
+    };
+
+    const installedDepNames = new Set([
+      ...Object.keys(pkg.dependencies ?? {}),
+      ...Object.keys(pkg.devDependencies ?? {}),
+    ]);
+    for (const depName of installedDepNames) {
+      if (depName.startsWith("@heybiubiu/")) continue;
+      const candidate = depName.startsWith("@")
+        ? path.join(depDir, ...depName.split("/"))
+        : path.join(depDir, depName);
+      checkTier1Dep(candidate, `${relDir}/node_modules/${depName}`);
     }
   }
 }
@@ -352,25 +390,16 @@ if (fs.existsSync(pluginYamlPath)) {
   }
 }
 
-// 7. Audit packages/cad-dsl & packages/plugin-cad JS bundles for zero node:* imports
-for (const bundlePath of [
-  "packages/cad-dsl/dist/index.js",
-  "packages/plugin-cad/dist/worker.js",
-]) {
-  const abs = path.join(repoRoot, bundlePath);
-  if (!fs.existsSync(abs)) continue;
-  stats.jsBundlesChecked++;
-  const text = fs.readFileSync(abs, "utf8");
-  if (/from\s+["']node:|require\(["']node:/.test(text)) {
-    addError(bundlePath, `Bundle contains forbidden node:* import (breaks WebWorkerTransport)`);
-  }
-  if (bundlePath.includes("plugin-cad") && /cad-brep-occt|cad_brep_occt\.wasm/.test(text)) {
-    // Allow dynamic string reference only if it's NOT a static import
-    if (/from\s+["'][^"']*cad-brep-occt|import\(["']@heybiubiu\/cad-brep-occt/.test(text)) {
-      // Dynamic optional lazy import is warned; static import is forbidden
-      if (/^import\s+[^;]*cad-brep-occt/m.test(text)) {
-        addError(bundlePath, `plugin-cad bundle statically imports Tier-2 cad-brep-occt (must be isolated/lazy-only)`);
-      }
+// 7. Worker and DSL entrypoints load other modules; audit the entire emitted tree.
+for (const dir of ["packages/cad-dsl/dist", "packages/plugin-cad/dist"]) {
+  const root = path.join(repoRoot, dir);
+  if (!fs.existsSync(root)) continue;
+  for (const entry of fs.readdirSync(root, { recursive: true })) {
+    if (forbiddenTier1Artifact(entry)) addError(dir, "Unexpected Tier-1 artifact: " + entry);
+    if (!/\.[cm]?js$/i.test(entry)) continue;
+    stats.jsBundlesChecked++;
+    if (forbiddenTier1Import(fs.readFileSync(path.join(root, entry), "utf8"))) {
+      addError(path.join(dir, entry), "Tier-1 module imports a Node builtin or Tier-2 dependency");
     }
   }
 }
@@ -525,14 +554,7 @@ for (const dir of candidateDirs) {
       const entries = readZipEntryNames(full);
       for (const entry of entries) {
         const lower = entry.toLowerCase();
-        if (
-          lower.includes("cad-brep-occt") ||
-          lower.includes("cad_brep_occt") ||
-          lower.includes("opencascade") ||
-          lower.includes("occt-import-js") ||
-          lower.includes("replicad-opencascadejs") ||
-          lower.includes("license.occt")
-        ) {
+        if (forbiddenTier1Artifact(entry)) {
           addError(f, `Tier-2 OCCT/LGPL artifact leaked into main MIT .biupkg: "${entry}"`);
         }
         const blockedHit = isBlockedPackageName(lower);

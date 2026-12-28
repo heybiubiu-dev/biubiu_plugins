@@ -132,7 +132,7 @@ export function extractSnapTargetsFromNodes(
       [x2, y2],
       [x1, y2],
     ];
-    for (let c = 0; c < corners.length; c += 1) {
+    for (let c = 0; !isCircle && c < corners.length; c += 1) {
       const [px, py] = corners[c]!;
       out.push({ id: `${n.id}:ep${c}`, nodeId: n.id, kind: "endpoint", x: px, y: py, minX: px, minY: py, maxX: px, maxY: py });
     }
@@ -159,33 +159,18 @@ export function extractSnapTargetsFromNodes(
     }
     // Center
     out.push({ id: `${n.id}:ctr`, nodeId: n.id, kind: "center", x: cx, y: cy, minX: cx, minY: cy, maxX: cx, maxY: cy });
-    // Segment edges for perpendicular / intersection checks
-    out.push({
-      id: `${n.id}:segT`,
-      nodeId: n.id,
-      kind: "segment",
-      x: x1,
-      y: y1,
-      x2: x2,
-      y2: y1,
-      minX: Math.min(x1, x2),
-      minY: y1,
-      maxX: Math.max(x1, x2),
-      maxY: y1,
-    });
-    out.push({
-      id: `${n.id}:segL`,
-      nodeId: n.id,
-      kind: "segment",
-      x: x1,
-      y: y1,
-      x2: x1,
-      y2: y2,
-      minX: x1,
-      minY: Math.min(y1, y2),
-      maxX: x1,
-      maxY: Math.max(y1, y2),
-    });
+    // A circle has no rectangular edges; all four sides of a rectangular target do.
+    if (!isCircle) {
+      for (let j = 0; j < corners.length; j++) {
+        const [x, y] = corners[j]!;
+        const [endX, endY] = corners[(j + 1) % corners.length]!;
+        out.push({
+          id: n.id + ":seg" + j, nodeId: n.id, kind: "segment", x, y, x2: endX, y2: endY,
+          minX: Math.min(x, endX), minY: Math.min(y, endY),
+          maxX: Math.max(x, endX), maxY: Math.max(y, endY),
+        });
+      }
+    }
   }
   return out;
 }
