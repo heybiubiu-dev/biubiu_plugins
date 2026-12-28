@@ -1,0 +1,22 @@
+{
+  "id": "03_under_constrained_link",
+  "description": "Two-segment linkage anchored at origin with fixed lengths but unconstrained rotation angles (expected under_constrained with DOF = 2).",
+  "unit": "mm",
+  "expectedStatus": "under_constrained",
+  "expectedDof": 2,
+  "toleranceMm": 1e-6,
+  "points": [
+    { "id": "p0", "x": 0, "y": 0 },
+    { "id": "p1", "x": 28, "y": 10 },
+    { "id": "p2", "x": 55, "y": 25 }
+  ],
+  "lines": [
+    { "id": "l1", "start": "p0", "end": "p1" },
+    { "id": "l2", "start": "p1", "end": "p2" }
+  ],
+  "constraints": [
+    { "id": "c_fix_p0", "kind": "fixed", "point": "p0", "x": 0, "y": 0 },
+    { "id": "c_len_l1", "kind": "distance", "a": "p0", "b": "p1", "value": 30 },
+    { "id": "c_len_l2", "kind": "distance", "a": "p1", "b": "p2", "value": 30 }
+  ]
+}

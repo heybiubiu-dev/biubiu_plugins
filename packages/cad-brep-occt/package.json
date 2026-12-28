@@ -1,0 +1,40 @@
+{
+  "name": "@heybiubiu/cad-brep-occt",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "LGPL-2.1-only WITH OCCT-exception-1.0",
+  "description": "Physically isolated Tier-2 headless OpenCASCADE WASM companion for exact B-Rep Fillet, Chamfer, Shell, and ISO 10303-21 STEP/IGES import & export. Excluded from the main MIT .biupkg.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node-cache": {
+      "types": "./dist/node-cache.d.ts",
+      "import": "./dist/node-cache.js"
+    },
+    "./diagnostics": {
+      "types": "./dist/diagnostics.d.ts",
+      "import": "./dist/diagnostics.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE.OCCT.md",
+    "build-occt-wasm.sh"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/test/*.test.js",
+    "clean": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\""
+  },
+  "dependencies": {
+    "occt-import-js": "0.0.23",
+    "replicad": "1.2.2",
+    "replicad-opencascadejs": "1.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0"
+  }
+}

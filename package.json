@@ -1,0 +1,26 @@
+{
+  "name": "biubiu-cad-plugin-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/heybiubiu-dev/biubiu-cad-plugin.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "pnpm@12.18.0",
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "license:audit": "node scripts/license-audit.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "pack:verify": "node scripts/pack-and-verify.mjs",
+    "bench:spi": "node scripts/bench-spi-harness.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

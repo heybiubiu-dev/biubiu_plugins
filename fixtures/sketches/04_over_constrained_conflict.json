@@ -1,0 +1,26 @@
+{
+  "id": "04_over_constrained_conflict",
+  "description": "Right triangle with contradictory hypotenuse length (cannot satisfy 30-40-60 with 90-degree angle); solver must report over_constrained and conflicting constraint IDs.",
+  "unit": "mm",
+  "expectedStatus": "over_constrained",
+  "expectedConflictingAnyOf": ["c_hypotenuse", "c_perp", "c_leg_a", "c_leg_b"],
+  "toleranceMm": 1e-6,
+  "points": [
+    { "id": "a", "x": 0, "y": 0 },
+    { "id": "b", "x": 30, "y": 0 },
+    { "id": "c", "x": 0, "y": 40 }
+  ],
+  "lines": [
+    { "id": "l_ab", "start": "a", "end": "b" },
+    { "id": "l_ac", "start": "a", "end": "c" },
+    { "id": "l_bc", "start": "b", "end": "c" }
+  ],
+  "constraints": [
+    { "id": "c_fix_a", "kind": "fixed", "point": "a", "x": 0, "y": 0 },
+    { "id": "c_h_ab", "kind": "horizontal", "line": "l_ab" },
+    { "id": "c_perp", "kind": "perpendicular", "lineA": "l_ab", "lineB": "l_ac" },
+    { "id": "c_leg_a", "kind": "distance", "a": "a", "b": "b", "value": 30 },
+    { "id": "c_leg_b", "kind": "distance", "a": "a", "b": "c", "value": 40 },
+    { "id": "c_hypotenuse", "kind": "distance", "a": "b", "b": "c", "value": 60 }
+  ]
+}

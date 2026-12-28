@@ -1,0 +1,103 @@
+{
+  "schemaVersion": "2.0",
+  "domain": "cad-engineering",
+  "version": "2.0",
+  "title": "Precision 2D/3D CAD Engineering Quality Rubric",
+  "passThreshold": 82,
+  "dimensions": [
+    {
+      "id": "geometric-integrity",
+      "name": "Geometric & Topological Integrity",
+      "weight": 25,
+      "maxScore": 25,
+      "criteria": "Closed sketch loops, zero self-intersections, watertight 3D manifold solids (zero non-manifold edges), and accurate millimeter dimensions.",
+      "failConditions": [
+        "Open profile used for solid extrusion",
+        "Self-intersecting bowtie polyline",
+        "Non-watertight 3D solid mesh"
+      ]
+    },
+    {
+      "id": "constraint-dof",
+      "name": "Constraint Convergence & DOF Hygiene",
+      "weight": 20,
+      "maxScore": 20,
+      "criteria": "Nonlinear 2D constraints converge below 1e-6 mm with explicit DOF status and zero unresolved conflicting constraints.",
+      "failConditions": [
+        "Conflicting over-constrained sketch",
+        "Residual error above 1e-6 mm"
+      ]
+    },
+    {
+      "id": "projection-and-lineweight",
+      "name": "HLR Projection & Lineweight Hierarchy",
+      "weight": 20,
+      "maxScore": 20,
+      "criteria": "Accurate orthographic/isometric projection alignment with distinct visible continuous lines, hidden dashed lines, and thin centerlines.",
+      "failConditions": [
+        "Misaligned front/top/right projection axes",
+        "Missing hidden lines where internal cavities exist"
+      ]
+    },
+    {
+      "id": "annotations-and-gdt",
+      "name": "Dimensions, GD&T & Title Block Legibility",
+      "weight": 20,
+      "maxScore": 20,
+      "criteria": "Associative dimensions, valid GD&T feature control frames, clean-room SHX/vector text with zero overlaps, and complete scale/unit title block.",
+      "failConditions": [
+        "Overlapping dimension text or leaders",
+        "Missing scale ratio or units in title block",
+        "Garbled SHX glyphs"
+      ]
+    },
+    {
+      "id": "standards-and-diagnostics",
+      "name": "Standards Compliance & Diagnostic Honesty",
+      "weight": 15,
+      "maxScore": 15,
+      "criteria": "Consistent ISO/GB/ASME projection standard, explicit CadImportDiagnostic[] for unsupported entities, and honest Tier-2 OCCT availability reporting.",
+      "failConditions": [
+        "Silent drop of unsupported DWG/DXF entities",
+        "Fabricated fillet or fake STEP solid when Tier-2 is unavailable"
+      ]
+    }
+  ],
+  "checklist": [
+    {
+      "id": "cad-mm-scale-consistent",
+      "question": "Are all sketch coordinates, solid features, dimensions, and title-block units consistently expressed in canonical millimeters (or declared unit)?",
+      "critical": true
+    },
+    {
+      "id": "cad-solid-watertight",
+      "question": "Are all generated 3D CSG solids verified watertight with positive volume and surface area?",
+      "critical": true
+    },
+    {
+      "id": "cad-zero-overlap-annotations",
+      "question": "Are all dimension values, leaders, GD&T frames, and title-block labels legible with zero overlapping or clipped text?",
+      "critical": true
+    },
+    {
+      "id": "cad-hlr-line-styles",
+      "question": "Do projected views clearly distinguish visible continuous contours, hidden dashed edges, and centerlines?",
+      "critical": true
+    },
+    {
+      "id": "cad-diagnostics-honest",
+      "question": "Are unsupported DWG/DXF entities and absent optional Tier-2 OCCT capabilities explicitly reported rather than silently faked?",
+      "critical": true
+    },
+    {
+      "id": "cad-dof-reported",
+      "question": "Is the 2D sketch DOF status explicitly reported without unresolved constraint conflicts?",
+      "critical": false
+    },
+    {
+      "id": "cad-sheet-frame-complete",
+      "question": "Does the sheet include ISO/GB/ASME border framing, drawing number, scale ratio, projection angle indicator, and clean contrast?",
+      "critical": false
+    }
+  ]
+}

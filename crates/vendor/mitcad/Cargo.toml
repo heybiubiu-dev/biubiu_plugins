@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+# Isolated sub-workspace for vendored pure-Rust MIT Mitcad v0.97.0 crates
+# (commit 88257ad2eb4f26f0d1deb677a14b2011c4541d45).
+# Keeps root `cargo test --workspace` scoped cleanly to the 6 biubiu-cad-plugin crates
+# without modifying or disabling any upstream Mitcad unit tests.
+[workspace]
+resolver = "2"
+members = [
+  "core/vec3",
+  "core/reading",
+  "core/test-time",
+  "core/expr",
+  "core/print-keys",
+  "core/appinfo",
+  "core/model-base",
+  "core/asm",
+  "core/dxf",
+  "core/geom2d",
+  "core/dwg",
+  "core/solver",
+  "core/drafting",
+  "core/zip",
+  "core/3mf",
+]
+
+[workspace.package]
+version = "0.97.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }

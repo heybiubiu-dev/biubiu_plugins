@@ -1,0 +1,16 @@
+# Exclude build-time source, scripts, tests, and declarations from heybiubiu-cad-*.biupkg
+.biupkgignore
+package.json
+tsconfig.json
+node_modules/
+src/
+scripts/
+tests/
+*.d.ts
+*.d.ts.map
+*.js.map
+*.tsbuildinfo
+*.test.*
+*.spec.*
+*.biupkg
+*.biupkg.sha256

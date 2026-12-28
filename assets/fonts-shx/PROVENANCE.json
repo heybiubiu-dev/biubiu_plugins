@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "policy": "100% MIT-Permissive; zero proprietary Autodesk .shx files; zero LGPL/GPL/AGPL fonts.",
+  "fonts": [
+    {
+      "file": "simplex-clean.shp",
+      "name": "MitCad Lines (Clean-Room Simplex Subset)",
+      "role": "text",
+      "license": "MIT",
+      "spdx": "MIT",
+      "proprietary": false,
+      "source": "https://github.com/mitcad/Mitcad (core/drafting/fonts/mitcad-lines.shp)",
+      "commit": "88257ad2eb4f26f0d1deb677a14b2011c4541d45",
+      "copyright": "Copyright (c) 2026 MitCad contributors",
+      "notes": "Single-stroke Unicode engineering vector shape font written from scratch for MitCad under SPDX-License-Identifier: MIT."
+    },
+    {
+      "file": "cjk-engineering-clean.shp",
+      "name": "Biubiu CJK Engineering Single-Stroke Clean-Room Shape Font",
+      "role": "bigfont",
+      "license": "MIT",
+      "spdx": "MIT",
+      "proprietary": false,
+      "source": "Original clean-room geometric stroke glyphs authored for heybiubiu-dev/biubiu-cad-plugin",
+      "commit": "HEAD",
+      "copyright": "Copyright (c) 2026 Biubiu CAD Plugin contributors",
+      "notes": "Minimal clean-room vector stroke glyphs for core engineering/title-block CJK characters and numerals plus technical symbols; zero proprietary or copyleft font data."
+    }
+  ]
+}

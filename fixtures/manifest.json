@@ -1,0 +1,309 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-28T03:49:44.702Z",
+  "note": "Golden Corpus for @heybiubiu/cad-brep-occt and @heybiubiu/plugin-cad regression tests. Excluded from main MIT .biupkg via .biupkgignore.",
+  "step": [
+    {
+      "path": "step/l_bracket_ap242.step",
+      "schema": "AP242",
+      "description": "Mechanical L-bracket (80x50x56 mm, R2 fillets, 2x Ø9 mm mounting holes, Ø12 mm cross bore)",
+      "bytes": 61055,
+      "sha256": "a289fbb82de77c6489231baa4471125e5a1966f2277d447c3430cbb8cde5412b",
+      "referenceMetrics": {
+        "volumeMm3": 49105.663826721,
+        "surfaceAreaMm2": 15656.92909816797,
+        "centroidMm": [
+          -13.784792523648251,
+          5.926776707353412e-16,
+          14.31193945637323
+        ],
+        "bboxMinMm": [
+          -40,
+          -25,
+          -4.440892098500626e-16
+        ],
+        "bboxMaxMm": [
+          40,
+          25,
+          56
+        ],
+        "isValid": true,
+        "isWatertight": true,
+        "faceCount": 17,
+        "edgeCount": 45,
+        "roundTripVolumeErrorPct": 8.890165061030118e-14
+      }
+    },
+    {
+      "path": "step/l_bracket_ap214.step",
+      "schema": "AP214",
+      "description": "Same mechanical L-bracket exported as ISO 10303-21 AP214",
+      "bytes": 61020,
+      "sha256": "183369979961da799d482cf47b5873ff896fe6d618fa0b56a6ce662ec5874375",
+      "referenceMetrics": {
+        "volumeMm3": 49105.663826721,
+        "surfaceAreaMm2": 15656.92909816797,
+        "centroidMm": [
+          -13.784792523648251,
+          5.926776707353412e-16,
+          14.31193945637323
+        ],
+        "bboxMinMm": [
+          -40,
+          -25,
+          -4.440892098500626e-16
+        ],
+        "bboxMaxMm": [
+          40,
+          25,
+          56
+        ],
+        "isValid": true,
+        "isWatertight": true,
+        "faceCount": 17,
+        "edgeCount": 45,
+        "roundTripVolumeErrorPct": 8.890165061030118e-14
+      }
+    },
+    {
+      "path": "step/flanged_housing_shell_ap242.step",
+      "schema": "AP242",
+      "description": "Shelled enclosure (60x40x25 mm, 2.5 mm wall thickness, open top, R3 vertical fillets)",
+      "bytes": 62788,
+      "sha256": "68d3ead1856396b72e2ba06663a31f302956346a0e37a4e7270b8060e067541c",
+      "referenceMetrics": {
+        "volumeMm3": 16499.186888381253,
+        "surfaceAreaMm2": 13686.473400508854,
+        "centroidMm": [
+          -3.308089344394165e-16,
+          5.650169766691536e-16,
+          9.218954110310305
+        ],
+        "bboxMinMm": [
+          -30,
+          -20,
+          0
+        ],
+        "bboxMaxMm": [
+          30,
+          20,
+          25
+        ],
+        "isValid": true,
+        "isWatertight": true,
+        "faceCount": 19,
+        "edgeCount": 48,
+        "roundTripVolumeErrorPct": 1.521411566445721e-12
+      }
+    },
+    {
+      "path": "step/stepped_shaft_revolve_ap242.step",
+      "schema": "AP242",
+      "description": "Revolved stepped shaft (Ø16/Ø28/Ø20 mm, length 70 mm)",
+      "bytes": 13290,
+      "sha256": "efcbc6f0899f554a5c9044c11dfc0411615672d1b7669003adb85c76f0f64779",
+      "referenceMetrics": {
+        "volumeMm3": 28776.988706882512,
+        "surfaceAreaMm2": 6132.388859807277,
+        "centroidMm": [
+          -3.792591550298271e-16,
+          -3.6361016090344213e-19,
+          36.9650655021834
+        ],
+        "bboxMinMm": [
+          -14,
+          -14,
+          0
+        ],
+        "bboxMaxMm": [
+          14,
+          14,
+          70
+        ],
+        "isValid": true,
+        "isWatertight": true,
+        "faceCount": 7,
+        "edgeCount": 9,
+        "roundTripVolumeErrorPct": 4.045430986984823e-13
+      }
+    }
+  ],
+  "dxf": [
+    {
+      "path": "dxf/mechanical_flange_r2000.dxf",
+      "acadVersion": "AC1015",
+      "entities": [
+        "LINE",
+        "CIRCLE",
+        "ARC",
+        "LWPOLYLINE(bulge)",
+        "ELLIPSE",
+        "SPLINE",
+        "HATCH",
+        "BLOCK",
+        "INSERT",
+        "DIMENSION",
+        "TEXT",
+        "MTEXT"
+      ],
+      "bytes": 5766,
+      "sha256": "91c153cec7c04847f188aa5eecd646636903c0a66f49f8185b55ace9c52581b2"
+    },
+    {
+      "path": "dxf/room_floorplan_clearance_r2000.dxf",
+      "acadVersion": "AC1015",
+      "entities": [
+        "LWPOLYLINE",
+        "BLOCK",
+        "INSERT",
+        "ARC",
+        "CIRCLE",
+        "DIMENSION",
+        "TEXT",
+        "MTEXT"
+      ],
+      "bytes": 3555,
+      "sha256": "28d07235d0e4356c8fd01411d4210ddd3af14de8ab2084c51f9c7d52c47ee000"
+    }
+  ],
+  "dwg": [
+    {
+      "path": "dwg/mechanical_flange_r2000.dwg",
+      "sourceDxf": "dxf/mechanical_flange_r2000.dxf",
+      "dwgVersion": "R2000",
+      "magic": "AC1015",
+      "bytes": 7080,
+      "sha256": "a591a6cd26c202f753589bb407e4992737328e663c901ea15dc14d4b0dcab450",
+      "sourceEntityCount": 22,
+      "roundTripEntityCount": 22
+    },
+    {
+      "path": "dwg/mechanical_flange_r2010.dwg",
+      "sourceDxf": "dxf/mechanical_flange_r2000.dxf",
+      "dwgVersion": "R2010",
+      "magic": "AC1024",
+      "bytes": 7819,
+      "sha256": "d2938ae24f195430105b3dedc52b83b9885a70fac9ab304f9559e458f4fd94c4",
+      "sourceEntityCount": 22,
+      "roundTripEntityCount": 22
+    },
+    {
+      "path": "dwg/mechanical_flange_r2018.dwg",
+      "sourceDxf": "dxf/mechanical_flange_r2000.dxf",
+      "dwgVersion": "R2018",
+      "magic": "AC1032",
+      "bytes": 8177,
+      "sha256": "87593bbde05ebfebca99f77d58bfa38c89faa085e11dc16d7c63d1274d45a8fa",
+      "sourceEntityCount": 22,
+      "roundTripEntityCount": 22
+    },
+    {
+      "path": "dwg/room_floorplan_clearance_r2000.dwg",
+      "sourceDxf": "dxf/room_floorplan_clearance_r2000.dxf",
+      "dwgVersion": "R2000",
+      "magic": "AC1015",
+      "bytes": 6017,
+      "sha256": "c24b708170ef1a12774165c6fa8ba2dba28befc7f3345f375cd600dca27650a7",
+      "sourceEntityCount": 9,
+      "roundTripEntityCount": 9
+    }
+  ],
+  "sketches": [
+    {
+      "path": "sketches/01_fully_constrained_bracket.json",
+      "id": "01_fully_constrained_bracket",
+      "expectedStatus": "fully_constrained",
+      "expectedDof": 0,
+      "bytes": 1867,
+      "sha256": "c7854d13b514f1bf8156984d19cb1f47270491dc0f04c24323774a465ac73ffb"
+    },
+    {
+      "path": "sketches/02_tangent_slot_and_bore.json",
+      "id": "02_tangent_slot_and_bore",
+      "expectedStatus": "fully_constrained",
+      "expectedDof": 0,
+      "bytes": 1612,
+      "sha256": "87400e95ba810fa2a2c49035332ca7eb091fe80bfab43f101ea229c3f7cd89d2"
+    },
+    {
+      "path": "sketches/03_under_constrained_link.json",
+      "id": "03_under_constrained_link",
+      "expectedStatus": "under_constrained",
+      "expectedDof": 2,
+      "bytes": 797,
+      "sha256": "f1e1c89f2a481f24302e55e6a5a2e1f481d0314fd722b524fdd8033a27f55aab"
+    },
+    {
+      "path": "sketches/04_over_constrained_conflict.json",
+      "id": "04_over_constrained_conflict",
+      "expectedStatus": "over_constrained",
+      "expectedDof": null,
+      "bytes": 1155,
+      "sha256": "bf1180fe17921bc4d0cd9a46b405e8383b3c19f4b13d533800f155b700b250dd"
+    },
+    {
+      "path": "sketches/05_symmetric_flange_profile.json",
+      "id": "05_symmetric_flange_profile",
+      "expectedStatus": "fully_constrained",
+      "expectedDof": 0,
+      "bytes": 1717,
+      "sha256": "17b0b5008c8709026374e06b12c1a7dedc2c398540544e4407c79b88ee5a0962"
+    }
+  ],
+  "goldenSvg": [
+    {
+      "path": "golden-svg/l_bracket_front.svg",
+      "view": "front",
+      "bboxMm": {
+        "minX": -40.000001,
+        "minY": -0.0000010000000004440892,
+        "maxX": 40.000001,
+        "maxY": 56.000001
+      },
+      "bytes": 3295,
+      "sha256": "b85c6b28d2ab972d007af942997c7ba375a67dbdb043e9fee92d84561e7f26a7"
+    },
+    {
+      "path": "golden-svg/l_bracket_top.svg",
+      "view": "top",
+      "bboxMm": {
+        "minX": -40.000001,
+        "minY": -25.000001,
+        "maxX": 40.000001,
+        "maxY": 25.000001
+      },
+      "bytes": 4729,
+      "sha256": "920233b2522b8ff3657320c7d88688cb204272790eb705b9d5f7c70384d6ee47"
+    },
+    {
+      "path": "golden-svg/l_bracket_right.svg",
+      "view": "right",
+      "bboxMm": {
+        "minX": -25.000001,
+        "minY": -0.0000010000000004440892,
+        "maxX": 25.000001,
+        "maxY": 56.000001
+      },
+      "bytes": 5601,
+      "sha256": "a1b69457c91528bf72fde0b2664a69380f4b46256a8e78937e3091d20f446f7c"
+    },
+    {
+      "path": "golden-svg/l_bracket_iso.svg",
+      "view": "iso",
+      "bboxMm": {
+        "minX": -45.96194177712559,
+        "minY": -71.63620052767114,
+        "maxX": 45.96194177712559,
+        "maxY": 25.912391995718476
+      },
+      "bytes": 4690,
+      "sha256": "a5e103c9655eccba6de9995352daa535825f7eda90069f88d56ca66181039879"
+    },
+    {
+      "path": "golden-svg/l_bracket_3view_sheet.svg",
+      "view": "sheet-a3-3view",
+      "bytes": 19194,
+      "sha256": "f9977cdc040cc99b4088a47da4e5d6bae9098b82322ba0bd01b8a61f82a74ce5"
+    }
+  ]
+}

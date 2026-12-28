@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "cad-io"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[dependencies]
+mitcad-dwg.workspace = true
+mitcad-dxf.workspace = true
+mitcad-drafting.workspace = true
+mitcad-vec3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

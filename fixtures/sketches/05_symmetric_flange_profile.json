@@ -1,0 +1,39 @@
+{
+  "id": "05_symmetric_flange_profile",
+  "description": "Symmetric trapezoid flange with centerline axis, parallel horizontal edges, angle constraint (60 deg), and symmetry constraint.",
+  "unit": "mm",
+  "expectedStatus": "fully_constrained",
+  "expectedDof": 0,
+  "toleranceMm": 1e-6,
+  "points": [
+    { "id": "axis_b", "x": 0, "y": 0 },
+    { "id": "axis_t", "x": 0, "y": 40 },
+    { "id": "bl", "x": -30.5, "y": 0.3 },
+    { "id": "br", "x": 29.7, "y": -0.2 },
+    { "id": "tl", "x": -18.2, "y": 20.6 },
+    { "id": "tr", "x": 19.0, "y": 19.4 }
+  ],
+  "lines": [
+    { "id": "l_axis", "start": "axis_b", "end": "axis_t" },
+    { "id": "l_bottom", "start": "bl", "end": "br" },
+    { "id": "l_top", "start": "tl", "end": "tr" },
+    { "id": "l_left", "start": "bl", "end": "tl" },
+    { "id": "l_right", "start": "br", "end": "tr" }
+  ],
+  "constraints": [
+    { "id": "c_fix_ab", "kind": "fixed", "point": "axis_b", "x": 0, "y": 0 },
+    { "id": "c_fix_at", "kind": "fixed", "point": "axis_t", "x": 0, "y": 40 },
+    { "id": "c_sym_b", "kind": "symmetric", "pointA": "bl", "pointB": "br", "axis": "l_axis" },
+    { "id": "c_sym_t", "kind": "symmetric", "pointA": "tl", "pointB": "tr", "axis": "l_axis" },
+    { "id": "c_mid_b", "kind": "distance", "a": "bl", "b": "br", "value": 60 },
+    { "id": "c_mid_t", "kind": "distance", "a": "tl", "b": "tr", "value": 36.90598923241497 },
+    { "id": "c_angle_r", "kind": "angle", "lineA": "l_bottom", "lineB": "l_right", "valueDeg": 120 },
+    { "id": "c_fix_by", "kind": "distance", "a": "bl", "b": "axis_b", "value": 30 }
+  ],
+  "expectedPoints": {
+    "bl": [-30, 0],
+    "br": [30, 0],
+    "tl": [-18.452994616207485, 20],
+    "tr": [18.452994616207485, 20]
+  }
+}

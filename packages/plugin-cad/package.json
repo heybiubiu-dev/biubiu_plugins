@@ -1,0 +1,43 @@
+{
+  "name": "@heybiubiu/plugin-cad",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "4-runtime dual-tier WASM CAD worker plugin for Biubiu (MIT Tier-1 DWG/DXF/SHX/Solver/CSG/HLR + optional lazy Tier-2 OCCT B-Rep/STEP).",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/heybiubiu-dev/biubiu-cad-plugin.git"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js",
+      "default": "./dist/worker.js"
+    }
+  },
+  "files": [
+    "biubiu.plugin.yaml",
+    "dist",
+    "docs",
+    "libraries",
+    "locales",
+    "quality",
+    "skills",
+    "assets"
+  ],
+  "scripts": {
+    "build": "node scripts/build-worker.mjs",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/plugin-cad.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,186 @@
+{
+  "version": "2.30",
+  "meta": {
+    "docId": "heybiubiu-cad-title-blocks",
+    "pluginBase": "heybiubiu.cad",
+    "unitConfig": {
+      "unit": "mm",
+      "scaleRatio": 1
+    },
+    "title": "ISO / GB Standard Engineering Title Blocks",
+    "revision": 0,
+    "isLibrary": true
+  },
+  "variables": {
+    "cad-paper": { "type": "color", "value": "#FFFFFF" },
+    "cad-ink-primary": { "type": "color", "value": "#0F172A" },
+    "cad-ink-secondary": { "type": "color", "value": "#334155" },
+    "cad-ink-muted": { "type": "color", "value": "#64748B" },
+    "cad-border-outer": { "type": "color", "value": "#0F172A" },
+    "cad-border-inner": { "type": "color", "value": "#475569" },
+    "cad-accent": { "type": "color", "value": "#0284C7" },
+    "cad-surface-tint": { "type": "color", "value": "#F8FAFC" }
+  },
+  "children": [
+    {
+      "id": "title_block_iso_a3",
+      "name": "ISO A3 Title Block (180×56 mm)",
+      "reusable": true,
+      "type": "frame",
+      "x": 0,
+      "y": 0,
+      "width": 180,
+      "height": 56,
+      "layout": "vertical",
+      "fill": [{ "type": "color", "color": "$cad-paper" }],
+      "stroke": { "thickness": 0.7, "fill": [{ "type": "color", "color": "$cad-border-outer" }] },
+      "children": [
+        {
+          "id": "tb_iso_header",
+          "type": "frame",
+          "name": "Title Row",
+          "width": 180,
+          "height": 22,
+          "layout": "horizontal",
+          "fill": [{ "type": "color", "color": "$cad-surface-tint" }],
+          "stroke": { "thickness": 0.35, "fill": [{ "type": "color", "color": "$cad-border-inner" }] },
+          "children": [
+            {
+              "id": "tb_iso_title_text",
+              "type": "text",
+              "name": "Drawing Title",
+              "content": "PART TITLE",
+              "fontSize": 5,
+              "fill": [{ "type": "color", "color": "$cad-ink-primary" }]
+            }
+          ]
+        },
+        {
+          "id": "tb_iso_meta_row",
+          "type": "frame",
+          "name": "Metadata Row",
+          "width": 180,
+          "height": 18,
+          "layout": "horizontal",
+          "stroke": { "thickness": 0.25, "fill": [{ "type": "color", "color": "$cad-border-inner" }] },
+          "children": [
+            {
+              "id": "tb_iso_dwg_no",
+              "type": "text",
+              "name": "Drawing Number",
+              "content": "DWG NO. 001",
+              "fontSize": 3.5,
+              "fill": [{ "type": "color", "color": "$cad-ink-secondary" }]
+            },
+            {
+              "id": "tb_iso_scale",
+              "type": "text",
+              "name": "Scale",
+              "content": "SCALE 1:1",
+              "fontSize": 3.5,
+              "fill": [{ "type": "color", "color": "$cad-accent" }]
+            }
+          ]
+        },
+        {
+          "id": "tb_iso_footer",
+          "type": "frame",
+          "name": "Revision Row",
+          "width": 180,
+          "height": 16,
+          "layout": "horizontal",
+          "stroke": { "thickness": 0.25, "fill": [{ "type": "color", "color": "$cad-border-inner" }] },
+          "children": [
+            {
+              "id": "tb_iso_units",
+              "type": "text",
+              "name": "Units",
+              "content": "UNITS: mm · ISO",
+              "fontSize": 3,
+              "fill": [{ "type": "color", "color": "$cad-ink-muted" }]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "title_block_gb_compact",
+      "name": "GB/T Compact Title Block (140×40 mm)",
+      "reusable": true,
+      "type": "frame",
+      "x": 200,
+      "y": 0,
+      "width": 140,
+      "height": 40,
+      "layout": "vertical",
+      "fill": [{ "type": "color", "color": "$cad-paper" }],
+      "stroke": { "thickness": 0.7, "fill": [{ "type": "color", "color": "$cad-border-outer" }] },
+      "children": [
+        {
+          "id": "tb_gb_top",
+          "type": "frame",
+          "name": "Part Name Row",
+          "width": 140,
+          "height": 20,
+          "layout": "horizontal",
+          "fill": [{ "type": "color", "color": "$cad-surface-tint" }],
+          "stroke": { "thickness": 0.35, "fill": [{ "type": "color", "color": "$cad-border-inner" }] },
+          "children": [
+            {
+              "id": "tb_gb_title",
+              "type": "text",
+              "name": "Title",
+              "content": "GB/T PART",
+              "fontSize": 4.5,
+              "fill": [{ "type": "color", "color": "$cad-ink-primary" }]
+            }
+          ]
+        },
+        {
+          "id": "tb_gb_bottom",
+          "type": "frame",
+          "name": "Scale and Material Row",
+          "width": 140,
+          "height": 20,
+          "layout": "horizontal",
+          "stroke": { "thickness": 0.25, "fill": [{ "type": "color", "color": "$cad-border-inner" }] },
+          "children": [
+            {
+              "id": "tb_gb_scale",
+              "type": "text",
+              "name": "Scale",
+              "content": "1:1 mm",
+              "fontSize": 3.5,
+              "fill": [{ "type": "color", "color": "$cad-ink-secondary" }]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sheet_frame_border_a4",
+      "name": "ISO A4 Sheet Margin Frame",
+      "reusable": true,
+      "type": "frame",
+      "x": 0,
+      "y": 80,
+      "width": 297,
+      "height": 210,
+      "layout": "vertical",
+      "fill": [{ "type": "color", "color": "$cad-paper" }],
+      "stroke": { "thickness": 0.7, "fill": [{ "type": "color", "color": "$cad-border-outer" }] },
+      "children": [
+        {
+          "id": "sheet_inner_zone",
+          "type": "frame",
+          "name": "Drawing Zone",
+          "width": 267,
+          "height": 190,
+          "layout": "vertical",
+          "stroke": { "thickness": 0.35, "fill": [{ "type": "color", "color": "$cad-border-inner" }] },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,423 @@
+manifestVersion: "1.0"
+kind: "worker-plugin"
+id: "heybiubiu.cad"
+name: "Biubiu CAD Studio"
+version: "0.1.0"
+author: "heybiubiu-dev"
+license: "MIT"
+domain: "CAD & Mechanical Engineering"
+description: "Precision 2D DWG/DXF engineering drafting, clean-room SHX strokes, nonlinear 2D sketch constraint solver, watertight 3D CSG solids, HLR 3-view projections, GD&T annotations, and optional lazy Tier-2 OCCT B-Rep/STEP."
+detailDoc: "docs/DETAIL.md"
+previewImage: "docs/preview.svg"
+planning:
+  deliverables:
+    - "Precision millimeter 2D CAD sheets with DWG/DXF round-trip, SHX strokes, GD&T frames, and HLR 3-view projections"
+    - "Constrained 2D sketches with nonlinear DOF diagnostics and arc-preserving offsets"
+    - "Watertight 3D CSG solids with volume/area/centroid metrics and STL/3MF/STEP export"
+  limitations:
+    - "Does not replace licensed PE/structural stamp review for safety-critical manufacturing or construction."
+    - "Exact rolling-ball Fillet, Chamfer, Shell, and STEP/IGES solid B-Rep require the optional separate LGPL-2.1+OCCT-Exception Tier-2 module."
+  requires:
+    - "Specify material thickness, dimensional tolerances, and projection standard (ISO, GB, or ASME) for production drawings."
+configSchema:
+  - id: "cad-defaults"
+    title: "CAD Drafting Defaults"
+    fields:
+      - key: "defaultStandard"
+        label: "Drawing Standard"
+        kind: "select"
+        defaultValue: "ISO"
+        options:
+          - value: "ISO"
+            label: "ISO (First Angle)"
+          - value: "GB"
+            label: "GB/T (China National)"
+          - value: "ASME"
+            label: "ASME Y14.5 (Third Angle)"
+      - key: "defaultUnit"
+        label: "Default Unit"
+        kind: "select"
+        defaultValue: "mm"
+        options:
+          - value: "mm"
+            label: "Millimeters (mm)"
+          - value: "cm"
+            label: "Centimeters (cm)"
+          - value: "m"
+            label: "Meters (m)"
+          - value: "in"
+            label: "Inches (in)"
+      - key: "defaultScaleRatio"
+        label: "Default Scale Ratio"
+        kind: "select"
+        defaultValue: "1"
+        options:
+          - value: "1"
+            label: "1:1 Full Scale"
+          - value: "2"
+            label: "1:2 Detail"
+          - value: "5"
+            label: "1:5 Assembly"
+          - value: "10"
+            label: "1:10 Layout"
+          - value: "20"
+            label: "1:20 Sub-Assembly"
+          - value: "50"
+            label: "1:50 Plan"
+          - value: "100"
+            label: "1:100 Site"
+      - key: "tier2AutoPrompt"
+        label: "Prompt for Optional Tier-2 OCCT B-Rep"
+        kind: "boolean"
+        defaultValue: true
+main: "dist/worker.js"
+permissions:
+  - "canvas:read"
+  - "canvas:write-own-nodes"
+  - "project:read-tokens"
+  - "export:write-file"
+  - "host:measure-text"
+canvasBase:
+  units:
+    supported: ["mm", "cm", "m", "in"]
+    defaultUnit: "mm"
+    defaultScaleRatio: 1
+    scalePresets: [1, 2, 5, 10, 20, 50, 100]
+    grid:
+      majorStep: 100
+      minorSubdivisions: 10
+      snapModes: ["grid", "endpoint", "midpoint", "center", "quadrant", "intersection", "perpendicular", "tangent", "orthogonal"]
+  pagePresets:
+    - id: "iso-a4-land"
+      label: "ISO A4 Landscape (297×210 mm)"
+      width: 297
+      height: 210
+      unit: "mm"
+    - id: "iso-a3-land"
+      label: "ISO A3 Landscape (420×297 mm)"
+      width: 420
+      height: 297
+      unit: "mm"
+    - id: "iso-a2-land"
+      label: "ISO A2 Landscape (594×420 mm)"
+      width: 594
+      height: 420
+      unit: "mm"
+    - id: "iso-a1-land"
+      label: "ISO A1 Landscape (841×594 mm)"
+      width: 841
+      height: 594
+      unit: "mm"
+  toolsEntry: "tools"
+  toolIds: ["cad-line", "cad-polyline", "cad-arc", "cad-circle", "cad-dim", "cad-constrain", "cad-orbit-3d"]
+  snapProviderIds: ["cad-osnap-provider"]
+  dashboardIntents:
+    - id: "cad-mechanical-sheet"
+      matchTerms: ["CAD drawing", "engineering drawing", "technical drawing", "GD&T", "three-view", "3-view", "orthographic", "工程图", "机械图纸", "三视图", "零件图", "製図", "三面図"]
+      label: "Mechanical 3-View Sheet"
+      icon: "compass"
+      pagePresetId: "iso-a3-land"
+      prompt: "Create an ISO A3 millimeter mechanical engineering drawing sheet for a machined mounting bracket with constrained base sketch, watertight 3D CSG solid, HLR front/top/right/isometric projections, associative dimensions, GD&T flatness/perpendicularity callouts, and title block"
+    - id: "cad-3d-part"
+      matchTerms: ["3D CAD", "CSG solid", "STL", "3MF", "STEP", "parametric part", "bracket", "flange", "三维建模", "参数化零件", "实体模型", "法兰"]
+      label: "Parametric 3D Solid"
+      icon: "box"
+      pagePresetId: "iso-a3-land"
+      prompt: "Build a parametric watertight 3D solid flange in millimeters using CSG boolean operations, circular bolt-hole pattern, exact volume and surface area metrics, interactive 3D orbit view, and STL/3MF export readiness"
+    - id: "cad-dwg-import"
+      matchTerms: ["DWG", "DXF", "AutoCAD", "SHX", "import cad", "图纸导入", "CAD导入"]
+      label: "DWG / DXF Import & Audit"
+      icon: "file-input"
+      pagePresetId: "iso-a2-land"
+      prompt: "Import a DWG or DXF engineering drawing into millimeter CAD layers, decode clean-room SHX text strokes, emit structured diagnostics for unsupported entities, run rule checks, and prepare CMYK/Spot vector PDF/X-4 output"
+elements:
+  - nodeType: "cad_sheet"
+    displayName: "CAD Drawing Sheet"
+    icon: "file-spreadsheet"
+    defaultProps:
+      title: "Part Drawing"
+      sheetSize: "A3"
+      standard: "ISO"
+      scaleRatio: 1
+      units: "mm"
+      ctbProfile: "monochrome-cmyk"
+      showHiddenLines: true
+      showCenterlines: true
+    inspectorSchema:
+      - id: "sheet-meta"
+        title: "Sheet & Standard"
+        fields:
+          - key: "title"
+            label: "Drawing Title"
+            kind: "text"
+          - key: "sheetNumber"
+            label: "Drawing Number"
+            kind: "text"
+          - key: "sheetSize"
+            label: "Sheet Size"
+            kind: "select"
+            defaultValue: "A3"
+            options:
+              - value: "A4"
+                label: "ISO A4 (297×210 mm)"
+              - value: "A3"
+                label: "ISO A3 (420×297 mm)"
+              - value: "A2"
+                label: "ISO A2 (594×420 mm)"
+              - value: "A1"
+                label: "ISO A1 (841×594 mm)"
+          - key: "standard"
+            label: "Projection Standard"
+            kind: "select"
+            defaultValue: "ISO"
+            options:
+              - value: "ISO"
+                label: "ISO First Angle"
+              - value: "GB"
+                label: "GB/T China"
+              - value: "ASME"
+                label: "ASME Third Angle"
+          - key: "scaleRatio"
+            label: "Scale Ratio"
+            kind: "number"
+            min: 0.1
+            max: 1000
+            step: 1
+            defaultValue: 1
+          - key: "showHiddenLines"
+            label: "Show Hidden Lines"
+            kind: "boolean"
+            defaultValue: true
+          - key: "showCenterlines"
+            label: "Show Centerlines"
+            kind: "boolean"
+            defaultValue: true
+  - nodeType: "cad_sketch"
+    displayName: "Constrained 2D Sketch"
+    icon: "pen-tool"
+    defaultProps:
+      name: "Base Sketch"
+      units: "mm"
+      dofStatus: "under_constrained"
+      offsetMm: 0
+    inspectorSchema:
+      - id: "sketch-props"
+        title: "Sketch Solver"
+        fields:
+          - key: "name"
+            label: "Sketch Name"
+            kind: "text"
+          - key: "units"
+            label: "Units"
+            kind: "select"
+            defaultValue: "mm"
+            options:
+              - value: "mm"
+                label: "mm"
+              - value: "cm"
+                label: "cm"
+              - value: "m"
+                label: "m"
+              - value: "in"
+                label: "in"
+          - key: "offsetMm"
+            label: "Profile Offset"
+            kind: "length"
+            min: -500
+            max: 500
+            step: 0.5
+            unitSuffix: "mm"
+            defaultValue: 0
+          - key: "dofStatus"
+            label: "Constraint Status"
+            kind: "select"
+            defaultValue: "under_constrained"
+            options:
+              - value: "fully_constrained"
+                label: "Fully Constrained"
+              - value: "under_constrained"
+                label: "Under Constrained"
+              - value: "over_constrained"
+                label: "Over Constrained"
+  - nodeType: "cad_solid_view"
+    displayName: "3D CAD Solid View"
+    icon: "box"
+    defaultProps:
+      name: "Solid Part"
+      units: "mm"
+      viewMode: "iso"
+      projection: "perspective"
+      showEdges: true
+      tierPreference: "auto"
+    inspectorSchema:
+      - id: "solid-view"
+        title: "3D Solid & View"
+        fields:
+          - key: "name"
+            label: "Part Name"
+            kind: "text"
+          - key: "viewMode"
+            label: "Camera Preset"
+            kind: "select"
+            defaultValue: "iso"
+            options:
+              - value: "iso"
+                label: "Isometric"
+              - value: "front"
+                label: "Front"
+              - value: "top"
+                label: "Top"
+              - value: "right"
+                label: "Right"
+              - value: "section"
+                label: "Section A-A"
+          - key: "projection"
+            label: "Projection"
+            kind: "select"
+            defaultValue: "perspective"
+            options:
+              - value: "perspective"
+                label: "Perspective"
+              - value: "orthographic"
+                label: "Orthographic"
+          - key: "showEdges"
+            label: "Overlay HLR Edges"
+            kind: "boolean"
+            defaultValue: true
+          - key: "tierPreference"
+            label: "Kernel Tier"
+            kind: "select"
+            defaultValue: "auto"
+            options:
+              - value: "auto"
+                label: "Auto (Tier-1 Fast / Tier-2 Exact)"
+              - value: "tier1-mit"
+                label: "Tier-1 MIT Only"
+              - value: "tier2-occt"
+                label: "Tier-2 OCCT B-Rep"
+libraries:
+  - "libraries/title-blocks.lib.json"
+  - "libraries/gdt-symbols.lib.json"
+ai:
+  skillsDir: "skills"
+  lintEntry: "lint"
+  rubricPath: "quality/rubric.json"
+  lintRulesPath: "quality/lint-rules.json"
+  mcpTools:
+    - name: "cad_eval"
+      description: "Evaluate parametric Code-Mode CAD AST in millimeters: solve 2D constraints, compile geometry, project HLR 3-view sheet, and run 3-layer verification."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["ast"]
+        properties:
+          ast: { type: object }
+          sourceCode: { type: string }
+          nodeId: { type: string }
+          locale: { type: string }
+    - name: "cad_import_drawing"
+      description: "Import real DWG (R13-R2018), DXF, or STEP AST payloads into normalized CAD geometry with clean-room SHX decoding and structured CadImportDiagnostic[] reporting."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["format"]
+        properties:
+          format: { type: string, enum: ["dwg", "dxf", "step"] }
+          dataBase64: { type: string }
+          textContent: { type: string }
+          fileName: { type: string }
+          locale: { type: string }
+    - name: "cad_solve_sketch"
+      description: "Solve nonlinear 2D sketch constraints with DOF status (fully_constrained/under_constrained/over_constrained), conflict IDs, and arc-preserving offsets."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["sketch"]
+        properties:
+          sketch: { type: object }
+          toleranceMm: { type: number, minimum: 0.0000001, maximum: 0.1 }
+    - name: "cad_build_solid"
+      description: "Build a parametric watertight 3D CSG solid (Tier-1 MIT) and route fillet/chamfer/shell/STEP operations to optional lazy Tier-2 OCCT B-Rep when available."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["features"]
+        properties:
+          name: { type: string }
+          features: { type: array }
+          variables: { type: object }
+          units: { type: string, enum: ["mm", "cm", "m", "in"] }
+          tierPreference: { type: string, enum: ["auto", "tier1-mit", "tier2-occt"] }
+          locale: { type: string }
+    - name: "cad_project_views"
+      description: "Run 3D-to-2D Hidden-Line Removal (HLR) projection for Front, Top, Right, Iso, and Section views with associative dimensions, GD&T frames, and mm viewBox SVG."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          solid: { type: object }
+          views: { type: array }
+          standard: { type: string, enum: ["ISO", "GB", "ASME"] }
+          sheetSize: { type: string, enum: ["A4", "A3", "A2", "A1"] }
+          scaleRatio: { type: number, minimum: 0.1, maximum: 1000 }
+    - name: "cad_inspect_brep"
+      description: "Inspect STEP/B-Rep header metadata (Tier-1 ruststep AST) and exact solid metrics or Tier-2 OCCT availability and SHA-256 cache status."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          stepText: { type: string }
+          solid: { type: object }
+          checkTier2: { type: boolean }
+          locale: { type: string }
+    - name: "cad_check_rules"
+      description: "Run 3-layer deterministic CAD verification (watertightness, DOF, self-intersection, clearance, bend radius, annotation overlap, and hotspot crops)."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          ast: { type: object }
+          locale: { type: string }
+  authoringRoutes:
+    - id: "cad-2d-sheet"
+      capabilityId: "heybiubiu.cad.mcp.cad_eval"
+      operation: "execute"
+      representation: "dsl-island"
+      editability: "island-source"
+      streaming: "atomic-compile"
+      contractVersion: 1
+      whenToUse: "Precision 2D DWG/DXF drawings, constrained sketches, GD&T, and HLR 3-view sheets."
+    - id: "cad-3d-solid"
+      capabilityId: "heybiubiu.cad.mcp.cad_build_solid"
+      operation: "execute"
+      representation: "constructive-geometry"
+      editability: "parametric-props"
+      streaming: "atomic-compile"
+      contractVersion: 1
+      whenToUse: "Parametric watertight 3D CSG solids, optional OCCT fillet/shell/STEP, STL/3MF."
+exporters:
+  - id: "cad-dwg"
+    label: "AutoCAD DWG (.dwg)"
+    ext: "dwg"
+  - id: "cad-dxf"
+    label: "AutoCAD DXF (.dxf)"
+    ext: "dxf"
+  - id: "cad-stl"
+    label: "Binary STL (.stl)"
+    ext: "stl"
+  - id: "cad-3mf"
+    label: "3MF Mesh (.3mf)"
+    ext: "3mf"
+  - id: "cad-step"
+    label: "STEP AP214/AP242 (.step)"
+    ext: "step"
+  - id: "cad-bom-csv"
+    label: "BOM & Layer Schedule (.csv)"
+    ext: "csv"

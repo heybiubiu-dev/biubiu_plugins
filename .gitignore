@@ -1,0 +1,12 @@
+node_modules/
+target/
+.temp/
+*.biupkg
+*.biupkg.sha256
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db
+packages/*/dist/
+crates/*/dist/
+/docs/

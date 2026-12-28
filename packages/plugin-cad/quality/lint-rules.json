@@ -1,0 +1,42 @@
+{
+  "id": "heybiubiu-cad-lint-rules",
+  "domainId": "cad-engineering",
+  "rules": [
+    {
+      "id": "cad-sheet-min-dimensions",
+      "code": "CAD_SHEET_MIN_SIZE",
+      "severity": "error",
+      "nodeTypes": ["cad_sheet"],
+      "minWidth": 100,
+      "minHeight": 100,
+      "message": "CAD drawing sheet dimensions must be at least 100 mm x 100 mm."
+    },
+    {
+      "id": "cad-sketch-forbid-overconstrained",
+      "code": "CAD_SKETCH_OVERCONSTRAINED",
+      "severity": "error",
+      "nodeTypes": ["cad_sketch"],
+      "forbidPropertyValues": {
+        "dofStatus": ["over_constrained"]
+      },
+      "message": "Sketch is over-constrained; remove conflicting constraints before solid modeling."
+    },
+    {
+      "id": "cad-solid-positive-bounds",
+      "code": "CAD_SOLID_MIN_BOUNDS",
+      "severity": "error",
+      "nodeTypes": ["cad_solid_view"],
+      "minWidth": 10,
+      "minHeight": 10,
+      "message": "3D CAD solid view bounding box must be positive."
+    },
+    {
+      "id": "cad-sheet-min-label-font",
+      "code": "CAD_TEXT_MIN_HEIGHT",
+      "severity": "warn",
+      "nodeTypes": ["text"],
+      "minFontSize": 6,
+      "message": "Annotation text height should be readable at target print scale."
+    }
+  ]
+}

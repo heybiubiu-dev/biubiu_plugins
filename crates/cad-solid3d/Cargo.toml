@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "cad-solid3d"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[dependencies]
+cad-geom2d.workspace = true
+mitcad-3mf.workspace = true
+mitcad-vec3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,41 @@
+{
+  "id": "02_tangent_slot_and_bore",
+  "description": "Two concentric circles inside a boss plus a tangent horizontal guide line on the outer circle (nonlinear tangency and concentricity).",
+  "unit": "mm",
+  "expectedStatus": "fully_constrained",
+  "expectedDof": 0,
+  "toleranceMm": 1e-6,
+  "points": [
+    { "id": "c_boss", "x": 30.3, "y": 24.8 },
+    { "id": "c_bore", "x": 31.1, "y": 23.9 },
+    { "id": "t_start", "x": 10.0, "y": 40.5 },
+    { "id": "t_end", "x": 50.0, "y": 39.6 }
+  ],
+  "circles": [
+    { "id": "cir_outer", "center": "c_boss", "radius": 14.5 },
+    { "id": "cir_inner", "center": "c_bore", "radius": 8.4 }
+  ],
+  "lines": [
+    { "id": "l_tangent", "start": "t_start", "end": "t_end" }
+  ],
+  "constraints": [
+    { "id": "c_fix_boss", "kind": "fixed", "point": "c_boss", "x": 30, "y": 25 },
+    { "id": "c_concentric", "kind": "concentric", "circleA": "cir_outer", "circleB": "cir_inner" },
+    { "id": "c_r_outer", "kind": "radius", "circle": "cir_outer", "value": 15 },
+    { "id": "c_r_inner", "kind": "radius", "circle": "cir_inner", "value": 8 },
+    { "id": "c_h_tan", "kind": "horizontal", "line": "l_tangent" },
+    { "id": "c_tangent", "kind": "tangent", "line": "l_tangent", "circle": "cir_outer" },
+    { "id": "c_fix_tx0", "kind": "distance", "a": "t_start", "b": "c_boss", "value": 25 },
+    { "id": "c_len_tan", "kind": "distance", "a": "t_start", "b": "t_end", "value": 40 }
+  ],
+  "expectedPoints": {
+    "c_boss": [30, 25],
+    "c_bore": [30, 25],
+    "t_start": [10, 40],
+    "t_end": [50, 40]
+  },
+  "expectedRadii": {
+    "cir_outer": 15,
+    "cir_inner": 8
+  }
+}
