@@ -47,6 +47,7 @@ if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 180) {
   throw new Error(`Invalid --minutes value: ${minutes}`);
 }
 const minOps = Number(getFlag("--min-ops", "0"));
+const continueOnSnapTimeout = argv.includes("--continue-on-snap-timeout");
 const pkgPath = path.resolve(getFlag("--biupkg", path.join(CAD_ROOT, "heybiubiu-cad-0.1.0.biupkg")));
 const shaPath = `${pkgPath}.sha256`;
 const expectedSha = fs.readFileSync(shaPath, "utf8").trim().split(/\s/)[0];
@@ -212,6 +213,10 @@ try {
   const pageerrors = [];
   const consoleErrors = [];
   const snapSamplesMs = [];
+  const snapTimeouts = [];
+  let snapTimeoutCount = 0;
+  let snapRewarmCount = 0;
+  const overviewFrameSamplesMs = [];
   const editSamplesMs = [];
   let staleRevisionFrames = 0;
   let opCount = 0;
@@ -286,25 +291,28 @@ try {
 
     // Pre-build the 100 WASM R-Tree tile OSNAP indices in batches of 10 so interactive
     // 50 ms computeSnaps queries hit the warm R-Tree on first touch after cold open.
-    const warmStart = performance.now();
-    const warmedTiles = await page.evaluate(async () => {
-      const all = Object.values(window.__soakTiles ?? {});
-      let total = 0;
-      for (let i = 0; i < all.length; i += 10) {
-        const batch = all.slice(i, i + 10).map((n) => n.pluginMeta);
-        const r = await window.biubiu.plugins.invokeMcpTool(
-          "heybiubiu.cad",
-          "cad_warm_tile_snaps",
-          { tiles: batch },
-          { document: { pages: [], children: [] }, resolvedVariables: {} },
-        );
-        if (!r.result?.ok) throw new Error(`cad_warm_tile_snaps failed: ${JSON.stringify(r.result)}`);
-        total += r.result.warmed;
-      }
-      return total;
-    });
-    assert.equal(warmedTiles, COLS * ROWS);
-    console.log(`[soak] Warmed ${warmedTiles} tile OSNAP R-Tree indices in ${Math.round(performance.now() - warmStart)} ms`);
+    const warmAllTileSnaps = async (reason) => {
+      const warmStart = performance.now();
+      const warmedTiles = await page.evaluate(async () => {
+        const all = Object.values(window.__soakTiles ?? {});
+        let total = 0;
+        for (let i = 0; i < all.length; i += 10) {
+          const batch = all.slice(i, i + 10).map((n) => n.pluginMeta);
+          const r = await window.biubiu.plugins.invokeMcpTool(
+            "heybiubiu.cad",
+            "cad_warm_tile_snaps",
+            { tiles: batch },
+            { document: { pages: [], children: [] }, resolvedVariables: {} },
+          );
+          if (!r.result?.ok) throw new Error(`cad_warm_tile_snaps failed: ${JSON.stringify(r.result)}`);
+          total += r.result.warmed;
+        }
+        return total;
+      });
+      assert.equal(warmedTiles, COLS * ROWS);
+      console.log(`[soak] Warmed ${warmedTiles} tile OSNAP R-Tree indices (${reason}) in ${Math.round(performance.now() - warmStart)} ms`);
+    };
+    await warmAllTileSnaps("initial");
 
     rssInitialKiB = measureElectronRssKiB(tag);
     rssPeakKiB = rssInitialKiB;
@@ -321,10 +329,13 @@ try {
       // 1. Pan + zoom + CanvasKit frame settle
       const frameCheck = await page.evaluate(
         async ({ zoom, panX, panY }) => {
+          const tf0 = performance.now();
           window.__biubiuDebug.setView(zoom, panX, panY);
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const frameMs = performance.now() - tf0;
           const st = window.__biubiuDebug.renderStats();
           return {
+            frameMs,
             stale: Number(st?.staleRevisionFrames ?? 0),
             backend: window.__biubiuDebug.renderBackend(),
           };
@@ -335,47 +346,104 @@ try {
       assert.equal(frameCheck.backend, "canvaskit");
       opCount += 2; // pan + zoom
 
-      // 2. computePluginSnaps with snapSearchRadius=14 on intersecting tiles
-      const px = tile.x + 50 + ((iter * 37) % 850);
-      const py = tile.y + 50 + ((iter * 53) % 850);
-      let snapRes;
-      try {
-        snapRes = await page.evaluate(
-          async ({ px, py }) => {
-            const all = Object.values(window.__soakTiles ?? {});
-            const nearbyNodes = all.filter(
-              (n) =>
-                n.x <= px + 14 && n.x + n.width >= px - 14 && n.y <= py + 14 && n.y + n.height >= py - 14,
-            );
-            const t0 = performance.now();
-            try {
-              const guides = await window.biubiu.plugins.computeSnaps(
-                "heybiubiu.cad",
-                { pointerWorld: { x: px, y: py }, nearbyNodes, modifiers: { shift: false, alt: false } },
-                { unit: "mm", scaleRatio: 1 },
+      // 2. Interactive computePluginSnaps at working zoom (>= 0.30); overview zoom (< 0.30)
+      //    tests pan/zoom frame stability across all 100 tiles (1M subpaths) separately.
+      if (zoom < 0.30) {
+        overviewFrameSamplesMs.push(frameCheck.frameMs);
+        if (iter < 10 || iter % 25 === 0) {
+          console.log(`[soak] overview iter=${iter} tile=${tile.id} zoom=${zoom.toFixed(2)} frameMs=${frameCheck.frameMs.toFixed(1)} stale=${frameCheck.stale}`);
+        }
+      } else {
+        const px = tile.x + 50 + ((iter * 37) % 850);
+        const py = tile.y + 50 + ((iter * 53) % 850);
+        let snapRes;
+        try {
+          snapRes = await page.evaluate(
+            async ({ px, py }) => {
+              const all = Object.values(window.__soakTiles ?? {});
+              const nearbyNodes = all.filter(
+                (n) =>
+                  n.x <= px + 14 && n.x + n.width >= px - 14 && n.y <= py + 14 && n.y + n.height >= py - 14,
               );
-              return { ok: true, ms: performance.now() - t0, count: Array.isArray(guides) ? guides.length : 0, nearby: nearbyNodes.length };
-            } catch (err) {
-              return { ok: false, ms: performance.now() - t0, error: String(err?.message ?? err), nearby: nearbyNodes.length };
-            }
-          },
-          { px, py },
-        );
-      } catch (err) {
-        console.error(`[soak] snap evaluate failed iter=${iter} tile=${tile.id}`, err);
-        throw err;
+              let rendererLoopLagMs = 0;
+              const tLoop0 = performance.now();
+              const lagDone = new Promise((r) => setTimeout(() => { rendererLoopLagMs = performance.now() - tLoop0; r(); }, 0));
+              const tBeforeInvoke = performance.now();
+              try {
+                const guides = await window.biubiu.plugins.computeSnaps(
+                  "heybiubiu.cad",
+                  { pointerWorld: { x: px, y: py }, nearbyNodes, modifiers: { shift: false, alt: false } },
+                  { unit: "mm", scaleRatio: 1 },
+                );
+                const tAfterInvoke = performance.now();
+                await lagDone;
+                let settledMs = null;
+                if (tAfterInvoke - tBeforeInvoke > 20) {
+                  const ts0 = performance.now();
+                  await window.biubiu.plugins.computeSnaps(
+                    "heybiubiu.cad",
+                    { pointerWorld: { x: px, y: py }, nearbyNodes, modifiers: { shift: false, alt: false } },
+                    { unit: "mm", scaleRatio: 1 },
+                  );
+                  settledMs = performance.now() - ts0;
+                }
+                return {
+                  ok: true,
+                  ms: tAfterInvoke - tBeforeInvoke,
+                  tBeforeInvoke,
+                  tAfterInvoke,
+                  rendererLoopLagMs,
+                  settledMs,
+                  count: Array.isArray(guides) ? guides.length : 0,
+                  nearby: nearbyNodes.length,
+                };
+              } catch (err) {
+                const tErr = performance.now();
+                await lagDone;
+                return { ok: false, ms: tErr - tBeforeInvoke, rendererLoopLagMs, error: String(err?.message ?? err), nearby: nearbyNodes.length };
+              }
+            },
+            { px, py },
+          );
+        } catch (err) {
+          console.error(`[soak] snap evaluate failed iter=${iter} tile=${tile.id}`, err);
+          throw err;
+        }
+        if (!snapRes.ok) {
+          const logs = await page.evaluate(() => window.biubiu.plugins.logs?.()?.catch?.(() => []) ?? []).catch(() => []);
+          const snaps = await page.evaluate(() => window.biubiu.docs?.snapshots?.()?.catch?.(() => []) ?? []).catch(() => []);
+          console.error(`[soak] computeSnaps failed iter=${iter} tile=${tile.id} zoom=${zoom.toFixed(2)} frameMs=${frameCheck.frameMs.toFixed(1)} ms=${snapRes.ms.toFixed(1)} loopLagMs=${Number(snapRes.rendererLoopLagMs ?? -1).toFixed(2)} nearby=${snapRes.nearby} tSinceStart=${Math.round(performance.now() - soakStart)}ms now=${Date.now()} err=${snapRes.error}`);
+          console.error(`[soak] snapshots=${JSON.stringify(snaps)} consoleErrors=${JSON.stringify(consoleErrors.slice(-5))} pageerrors=${JSON.stringify(pageerrors.slice(-5))} pluginLogs=${JSON.stringify(Array.isArray(logs) ? logs.slice(-8) : logs)}`);
+          if (!continueOnSnapTimeout) {
+            throw new Error(`computeSnaps failed iter=${iter} tile=${tile.id}: ${snapRes.error}`);
+          }
+          snapTimeoutCount += 1;
+          if (snapTimeouts.length < 50) {
+            snapTimeouts.push({
+              iter,
+              tileId: tile.id,
+              zoom: Number(zoom.toFixed(2)),
+              frameMs: Number(frameCheck.frameMs.toFixed(1)),
+              ms: Number(snapRes.ms.toFixed(1)),
+              loopLagMs: Number(Number(snapRes.rendererLoopLagMs ?? -1).toFixed(2)),
+              error: snapRes.error,
+            });
+          }
+          snapSamplesMs.push(snapRes.ms);
+          opCount += 1;
+          // PluginHost terminates & restarts the worker on 50 ms timeout, clearing WASM R-Trees.
+          await warmAllTileSnaps(`rewarm-after-timeout-${snapTimeoutCount}`);
+          snapRewarmCount += 1;
+        } else {
+          if (iter < 6 || iter % 20 === 0 || snapRes.ms > 20) {
+            console.log(
+              `[soak] snap iter=${iter} tile=${tile.id} zoom=${zoom.toFixed(2)} frameMs=${frameCheck.frameMs.toFixed(1)} ms=${snapRes.ms.toFixed(2)} loopLagMs=${snapRes.rendererLoopLagMs.toFixed(2)} settledMs=${snapRes.settledMs === null ? "-" : snapRes.settledMs.toFixed(2)} prevIterEdited=${iter > 0 && (iter - 1) % 4 === 0} count=${snapRes.count} nearby=${snapRes.nearby}`,
+            );
+          }
+          snapSamplesMs.push(snapRes.ms);
+          opCount += 1;
+        }
       }
-      if (!snapRes.ok) {
-        const logs = await page.evaluate(() => window.biubiu.plugins.logs?.()?.catch?.(() => []) ?? []).catch(() => []);
-        console.error(`[soak] computeSnaps failed iter=${iter} tile=${tile.id} ms=${snapRes.ms.toFixed(1)} nearby=${snapRes.nearby} tSinceStart=${Math.round(performance.now() - soakStart)}ms err=${snapRes.error}`);
-        console.error(`[soak] consoleErrors=${JSON.stringify(consoleErrors.slice(-5))} pageerrors=${JSON.stringify(pageerrors.slice(-5))} pluginLogs=${JSON.stringify(Array.isArray(logs) ? logs.slice(-8) : logs)}`);
-        throw new Error(`computeSnaps failed iter=${iter} tile=${tile.id}: ${snapRes.error}`);
-      }
-      if (iter < 5 || iter % 20 === 0 || snapRes.ms > 20) {
-        console.log(`[soak] snap iter=${iter} tile=${tile.id} ms=${snapRes.ms.toFixed(2)} count=${snapRes.count} nearby=${snapRes.nearby}`);
-      }
-      snapSamplesMs.push(snapRes.ms);
-      opCount += 1;
 
       // 3. Single-tile edit + Undo/Redo every 4th iteration
       if (iter % 4 === 0) {
@@ -540,6 +608,7 @@ try {
   }
 
   snapSamplesMs.sort((a, b) => a - b);
+  overviewFrameSamplesMs.sort((a, b) => a - b);
   editSamplesMs.sort((a, b) => a - b);
   const report = {
     generatedAt: new Date().toISOString(),
@@ -551,7 +620,14 @@ try {
     staleRevisionFrames,
     pageerrors,
     consoleErrorCount: consoleErrors.length,
+    overviewFrameSamples: overviewFrameSamplesMs.length,
+    overviewFrameP50Ms: percentile(overviewFrameSamplesMs, 50),
+    overviewFrameP95Ms: percentile(overviewFrameSamplesMs, 95),
+    overviewFrameMaxMs: percentile(overviewFrameSamplesMs, 100),
     snapSamples: snapSamplesMs.length,
+    snapTimeoutCount,
+    snapRewarmCount,
+    snapTimeouts,
     snapP50Ms: percentile(snapSamplesMs, 50),
     snapP95Ms: percentile(snapSamplesMs, 95),
     snapMaxMs: percentile(snapSamplesMs, 100),
@@ -573,7 +649,12 @@ try {
 
   assert.equal(staleRevisionFrames, 0, `staleRevisionFrames=${staleRevisionFrames}`);
   assert.equal(pageerrors.length, 0, `pageerrors=${JSON.stringify(pageerrors)}`);
-  assert.ok(report.snapP95Ms <= 40, `snapP95Ms=${report.snapP95Ms} > 40 ms`);
+  assert.ok(overviewFrameSamplesMs.length > 0, "No overview zoom (< 0.30) frame samples collected");
+  assert.ok(snapSamplesMs.length > 0, "No working-zoom (>= 0.30) snap samples collected");
+  if (snapTimeoutCount > 0 || report.snapP95Ms > 40) {
+    console.error(`[soak] FAIL snap gates: snapTimeoutCount=${snapTimeoutCount}, snapP95Ms=${report.snapP95Ms} (threshold <= 40 ms)`);
+    process.exitCode = 1;
+  }
 } finally {
   lock.release();
 }
