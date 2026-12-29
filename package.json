@@ -1,0 +1,23 @@
+{
+  "name": "biubiu-official-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/heybiubiu-dev/biubiu_plugins.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test:scripts": "node --test scripts/*.test.mjs",
+    "cad:install": "pnpm --dir plugins/cad install --frozen-lockfile",
+    "cad:build:wasm": "pnpm --dir plugins/cad run build:wasm",
+    "cad:build": "pnpm --dir plugins/cad run build",
+    "cad:test": "pnpm --dir plugins/cad run test",
+    "cad:pack:verify": "pnpm --dir plugins/cad run pack:verify",
+    "cad:license:audit": "pnpm --dir plugins/cad run license:audit"
+  }
+}
