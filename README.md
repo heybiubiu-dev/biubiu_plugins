@@ -25,6 +25,12 @@ biubiu_plugins/
 |---|---|---|---|
 | [`plugins/cad`](plugins/cad) | `heybiubiu.cad` | MIT (Tier-1 core) | 4-runtime dual-tier WASM CAD plugin (DWG/DXF/SHX/Solver/CSG/HLR + optional isolated Tier-2 OCCT B-Rep/STEP) |
 
+## Development & Submodule Workflow
+
+- **Workspace isolation**: Keep `biubiu_plugins` completely outside the host `pnpm-workspace.yaml` and `turbo.json` so plugins remain decoupled and independently buildable.
+- **Per-plugin verification**: Before committing changes under `plugins/<name>/`, run that plugin's independent build, tests, `pack:verify`, and `license:audit` (and `pnpm run test:scripts` if modifying root `scripts/`).
+- **Push order**: When updating the host repo's submodule gitlink, always commit and push `biubiu_plugins` (`main`) **first**, then commit and push the host gitlink pointer update.
+
 ## Host Root Resolution
 
 Plugin verification/integration scripts resolve the Biubiu host checkout via `scripts/resolve-host-root.{mjs,cjs}` in order:
