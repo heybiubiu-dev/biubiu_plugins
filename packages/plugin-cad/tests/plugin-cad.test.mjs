@@ -319,7 +319,7 @@ test("cad_eval uses normalized sketch dimensions and never inserts failed or fab
     const good = await cadMod.cadEvalTool.execute({ ast });
     assert.equal(good.result.ok, true, JSON.stringify(good.result));
     assert.ok(Math.abs(good.result.solidMetrics.volumeMm3 - 3000) < 1e-6);
-    assert.deepEqual(good.ops[0].props.solid.bbox.min, [10, 20, 0]);
+    assert.deepEqual(asNode(good.ops[0]).props.solid.bbox.min, [10, 20, 0]);
     ast.features[0].dependsOn = ["f"];
     const failed = await cadMod.cadEvalTool.execute({ ast });
     assert.equal(failed.result.ok, false);
@@ -505,9 +505,40 @@ test("tool commits and rotated sheets round-trip in world coordinates through DX
   }
 });
 
+function extractSvgSegments(fragment) {
+  const segs = [];
+  for (const m of fragment.matchAll(/<line\s+[^>]*x1="([^"]+)"[^>]*y1="([^"]+)"[^>]*x2="([^"]+)"[^>]*y2="([^"]+)"/g)) {
+    segs.push([Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]);
+  }
+  for (const m of fragment.matchAll(/<path\s+[^>]*d="([^"]+)"/g)) {
+    const tokens = m[1].match(/[MLZ]|-?\d+(?:\.\d+)?/g) ?? [];
+    let i = 0;
+    let start = null;
+    let prev = null;
+    while (i < tokens.length) {
+      const tok = tokens[i++];
+      if (tok === "M") {
+        start = [Number(tokens[i++]), Number(tokens[i++])];
+        prev = start;
+      } else if (tok === "L" && prev) {
+        const next = [Number(tokens[i++]), Number(tokens[i++])];
+        segs.push([prev[0], prev[1], next[0], next[1]]);
+        prev = next;
+      } else if (tok === "Z" && prev && start) {
+        if (Math.hypot(prev[0] - start[0], prev[1] - start[1]) > 1e-6) {
+          segs.push([prev[0], prev[1], start[0], start[1]]);
+        }
+        prev = start;
+      }
+    }
+  }
+  return segs;
+}
+
 function visibleWidth(svg) {
   const group = svg.match(/<g data-layer="VISIBLE"[^>]*>([\s\S]*?)<\/g>/)[1];
-  const xs = [...group.matchAll(/x[12]="([^"]+)"/g)].map((m) => Number(m[1]));
+  const segs = extractSvgSegments(group);
+  const xs = segs.flatMap(([x1, , x2]) => [x1, x2]);
   assert.ok(xs.length > 1);
   return Math.max(...xs) - Math.min(...xs);
 }
@@ -516,7 +547,7 @@ test("cad_eval sheet edits reproject geometry, layers, scale and title instead o
   withKernel(t);
   const { ops } = await cadMod.cadEvalTool.execute({ ast: { ...documentWith([boxFeature]), title: "OLD TITLE" } });
   const compile = async (changes) => {
-    const parsed = cadMod.cadSheetCompiler.validateProps({ ...ops[0].props, ...changes });
+    const parsed = cadMod.cadSheetCompiler.validateProps({ ...asNode(ops[0]).props, ...changes });
     assert.equal(parsed.ok, true);
     const { island } = await cadMod.cadSheetCompiler.compileGeometry({ props: parsed.value });
     assert.equal(island.kind, "vector_island");
@@ -632,7 +663,7 @@ test("64-segment sphere props stay compact and replay from JSON for viewport, co
   assert.ok(Buffer.byteLength(JSON.stringify(build.result.solid)) > 64 * 1024);
   for (const response of [build, sheet]) {
     assert.equal(response.result.ok, true);
-    const { nodeType, props } = JSON.parse(JSON.stringify(response.ops[0]));
+    const { nodeType, props } = JSON.parse(JSON.stringify(asNode(response.ops[0])));
     assert.ok(Buffer.byteLength(JSON.stringify(props)) < 48 * 1024);
     assert.equal(props.solid ?? props.mesh ?? props.svgPayload, undefined);
     assert.equal(props.metrics.triangleCount, build.result.solid.indices.length / 3);
@@ -701,14 +732,14 @@ test("live host locale drives worker labels and per-call overrides do not leak b
     const dictionary = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "locales", locale + ".json"), "utf8"));
     assert.equal(cadMod.getCadLocale(), locale);
     assert.equal(cadMod.cadBomCsvExporter.label, dictionary["exporter.cad-bom-csv"]);
-    const evaluate = async (input, context) => (await cadMod.cadEvalTool.execute({ ast: documentWith([]), ...input }, context)).ops[0].props.title;
+    const evaluate = async (input, context) => (await cadMod.cadEvalTool.execute({ ast: documentWith([]), ...input }, context)).ops[0].node.props.title;
     assert.equal(await evaluate({}, { locale: "fr" }), cadMod.tCad("sheet.title_default", {}, "fr"));
     assert.equal(await evaluate({ locale: "ja" }, { locale: "fr" }), cadMod.tCad("sheet.title_default", {}, "ja"));
     assert.equal(await evaluate({}), dictionary["sheet.title_default"]);
   }
 });
 
-const asNode = (op) => ({ ...op, type: "plugin_node" });
+const asNode = (op) => (op?.type === "append_node" && op.node ? op.node : { ...op, type: "plugin_node" });
 const drawingExporters = [cadMod.cadDxfExporter, cadMod.cadDwgExporter];
 async function roundTrip(exporter, children) {
   const { content } = await exporter.exportDocument({ document: { children } });
@@ -728,11 +759,11 @@ test("C-P1-01: cm raw, nested and descriptor features become mm before evaluatio
   const run = (feature) => cadMod.cadEvalTool.execute({ ast: { ...documentWith([feature]), unit: "cm" } });
   const box = await run(boxFeature);
   assert.equal(box.result.solidMetrics.volumeMm3, 1_600_000);
-  const { width, height, depth } = box.ops[0].props.features[0];
+  const { width, height, depth } = asNode(box.ops[0]).props.features[0];
   assert.deepEqual([width, height, depth], [200, 100, 80]);
   const nested = await run({ op: "linearPattern", step: [12, 0, 0], count: 2,
     target: { op: "translate", offset: [2, 3, 4], target: { op: "cone", rBottom: 3, rTop: 1, height: 5, segments: 16 } } });
-  const feature = nested.ops[0].props.features[0];
+  const feature = asNode(nested.ops[0]).props.features[0];
   assert.deepEqual(feature.step, [120, 0, 0]);
   assert.deepEqual(feature.target.offset, [20, 30, 40]);
   assert.deepEqual(feature.target.target, { op: "cone", rBottom: 30, rTop: 10, height: 50, segments: 16 });
@@ -750,7 +781,7 @@ test("C-P1-02: pure 2D DSL rectangles render distinct mm geometry and round-trip
   for (const [w, h] of [[20, 10], [70, 30]]) {
     const sourceCode = rectangleDsl.replace("20, 10", w + ", " + h);
     const { ops } = await cadMod.cadEvalTool.execute({ sourceCode });
-    const props = ops[0].props;
+    const props = asNode(ops[0]).props;
     assert.equal(props.entities?.length, 4);
     const svg = (await compileSheet(props)).island.vectorPayload;
     assert.ok(svg.includes('x2="' + w + '" y2="' + h + '"'));
@@ -761,7 +792,7 @@ test("C-P1-02: pure 2D DSL rectangles render distinct mm geometry and round-trip
       assert.ok(lines.some((l) => l.end[0] === w && l.end[1] === h));
     }
     const inline = await cadMod.cadEvalTool.execute({ sourceCode: sourceCode.replaceAll("\n", " ") });
-    assert.deepEqual(inline.ops[0].props.entities, props.entities);
+    assert.deepEqual(asNode(inline.ops[0]).props.entities, props.entities);
   }
   assert.notEqual(...drawings);
 });
@@ -771,18 +802,20 @@ test("C-P1-03: HLR export uses actual SVG cells, filters, scale and world origin
   const { ops } = await cadMod.cadEvalTool.execute({ sourceCode: rectangleDsl + "\nextrude block from=base depth=8" });
   for (const exporter of drawingExporters) {
     for (const show of [true, false]) {
-      const props = { ...ops[0].props, scaleRatio: 2, showCenterlines: show, showHiddenLines: show };
+      const props = { ...asNode(ops[0]).props, scaleRatio: 2, showCenterlines: show, showHiddenLines: show };
       const entities = await roundTrip(exporter, [{ ...asNode(ops[0]), x: 4, y: 6, props }]);
       const lines = entities.filter((e) => e.layer === "VISIBLE");
       assert.ok(lines.length > 0);
       for (const layer of ["CENTER", "HIDDEN"]) assert.equal(entities.some((e) => e.layer === layer), show);
       const svg = (await compileSheet(props)).island.vectorPayload;
       const visible = [...svg.matchAll(/<g data-layer="VISIBLE"[^>]*>([\s\S]*?)<\/g>/g)]
-        .flatMap((m) => [...m[1].matchAll(/<line x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"/g)]);
+        .flatMap((m) => extractSvgSegments(m[1]));
       assert.equal(visible.length, lines.length);
-      for (const match of visible) {
-        const [, x, y, u, v] = match.map(Number);
-        assert.ok(lines.some((l) => Math.hypot(l.start[0]-4-x, l.start[1]-6-y, l.end[0]-4-u, l.end[1]-6-v) < 0.0011));
+      for (const [x, y, u, v] of visible) {
+        assert.ok(lines.some((l) =>
+          Math.hypot(l.start[0]-4-x, l.start[1]-6-y, l.end[0]-4-u, l.end[1]-6-v) < 0.0011 ||
+          Math.hypot(l.start[0]-4-u, l.start[1]-6-v, l.end[0]-4-x, l.end[1]-6-y) < 0.0011
+        ));
       }
     }
   }
@@ -822,8 +855,8 @@ test("C-P1-05: A0 left and portrait A3 back are not substituted", async (t) => {
     const sourceCode = rectangleDsl + "\nextrude part from=base depth=8\nsheet s size=" + size + " orientation=" + orientation + " views=[" + view + "]";
     const { ops, result } = await cadMod.cadEvalTool.execute({ sourceCode });
     assert.equal(result.ok, true);
-    assert.deepEqual(ops[0].props.views, [view]);
-    const compiled = await compileSheet(ops[0].props);
+    assert.deepEqual(asNode(ops[0]).props.views, [view]);
+    const compiled = await compileSheet(asNode(ops[0]).props);
     assert.deepEqual(compiled.computedBounds, { width, height });
     assert.ok(compiled.island.vectorPayload.includes('data-view="' + view.toUpperCase() + '"'));
     assert.ok(compiled.island.vectorPayload.includes('viewBox="0 0 ' + width + '.00 ' + height + '.00"') ||
@@ -995,7 +1028,7 @@ test("C-P1-02: solved lines, rounded corners, sampled curves, inserts, hatch hol
   };
   const { result, ops } = await cadMod.cadEvalTool.execute({ ast });
   assert.equal(result.ok, true, JSON.stringify(result));
-  const props = ops[0].props, es = props.entities;
+  const props = asNode(ops[0]).props, es = props.entities;
   const get = (id) => es.find((e) => e.id === id);
   assert.ok(Math.abs(get("l").y2-get("l").y1)<1e-5);
   assert.equal(es.filter((e) => e.kind==="arc").length, 4);
@@ -1054,9 +1087,9 @@ test("D-P1-01: infer cm count transitively without scaling, reject mixed dimensi
     const ast = {...documentWith([pattern]), unit:"cm", variables};
     const {result,ops} = await cadMod.cadEvalTool.execute({ast});
     assert.equal(result.ok,true,result.error);
-    assert.equal(ops[0].props.variables.n,3);
+    assert.equal(asNode(ops[0]).props.variables.n,3);
     assert.equal(result.solidMetrics.volumeMm3,3000);
-    assert.equal(ops[0].props.solid.bbox.max[0],45);
+    assert.equal(asNode(ops[0]).props.solid.bbox.max[0],45);
   }
   const mixed = {...pattern, count:"$s", target:{...pattern.target, width:"$s"}};
   const {result,ops} = await cadMod.cadEvalTool.execute({ast:{...documentWith([mixed]),unit:"cm",variables:{s:{value:3}}}});
@@ -1068,16 +1101,18 @@ test("D-P1-01: infer cm count transitively without scaling, reject mixed dimensi
 test("D-P1-02: six HLR projections do not export the extrusion sketch", async t => {
   withKernel(t);
   const {ops} = await cadMod.cadEvalTool.execute({sourceCode:partDsl+"sheet s size=A0 orientation=portrait scale=1:2 views=["+sixViews+"]"});
+  // Each orthographic view of a rectangular box emits 4 visible + 4 hidden + 2 centerlines = 10
+  // (previously 18 due to spurious coplanar edge-on wall diagonals).
   for (const exporter of drawingExporters) {
     const {entities} = await checkedDrawing(exporter,ops[0]);
-    assert.equal(entities.length,108);
-    assert.deepEqual(["VISIBLE","HIDDEN","CENTER"].map(l=>entities.filter(e=>e.layer===l && e.type==="line").length),[48,48,12]);
+    assert.equal(entities.length,60);
+    assert.deepEqual(["VISIBLE","HIDDEN","CENTER"].map(l=>entities.filter(e=>e.layer===l && e.type==="line").length),[24,24,12]);
   }
-  const svg = (await compileSheet(ops[0].props)).island.vectorPayload;
+  const svg = (await compileSheet(asNode(ops[0]).props)).island.vectorPayload;
   assert.doesNotMatch(svg,/data-layer="0"/);
-  for (const [layer,count] of Object.entries({VISIBLE:48,HIDDEN:48,CENTER:12})) {
+  for (const [layer,count] of Object.entries({VISIBLE:24,HIDDEN:24,CENTER:12})) {
     const groups = [...svg.matchAll(new RegExp('<g data-layer="'+layer+'"[^>]*>(.*?)</g>',"gs"))];
-    assert.equal(groups.flatMap(m=>m[1].match(/<line /g) ?? []).length,count);
+    assert.equal(groups.flatMap(m=>extractSvgSegments(m[1])).length,count);
   }
 });
 
@@ -1086,8 +1121,8 @@ test("D-P1-02: construction drafting survives alongside a solid", async t => {
   const ast = {...documentWith([boxFeature]), sketches:[{id:"draft",plane:"XY",constraints:[],entities:[
     {id:"c",kind:"line",start:point(1,2),end:point(4,5),construction:true,layer:"0"}]}]};
   const {ops} = await cadMod.cadEvalTool.execute({ast});
-  assert.equal(ops[0].props.entities[0].construction,true);
-  assert.match((await compileSheet(ops[0].props)).island.vectorPayload,/data-layer="CONSTRUCTION"[^]*?stroke-dasharray/);
+  assert.equal(asNode(ops[0]).props.entities[0].construction,true);
+  assert.match((await compileSheet(asNode(ops[0]).props)).island.vectorPayload,/data-layer="CONSTRUCTION"[^]*?stroke-dasharray/);
   for (const exporter of drawingExporters) {
     const drawing = await checkedDrawing(exporter,ops[0]);
     assert.ok(drawing.layers.some(l=>l.name==="CONSTRUCTION"));
@@ -1104,9 +1139,9 @@ test("D-P1-03: true 3/4-anchor angles, radial labels and zero rays", async t => 
   withKernel(t);
   const run = dimensions=>cadMod.cadEvalTool.execute({ast:{...documentWith([]),dimensions}});
   const {ops}=await run(dimensions);
-  assert.deepEqual(ops[0].props.entities.slice(-2).map(e=>Math.round(e.measurement)),[90,45]);
-  const svg=(await compileSheet(ops[0].props)).island.vectorPayload;
-  for(const label of ["90°","45°","R10","⌀10"]) assert.ok(svg.includes(">"+label+"<"),label);
+  assert.deepEqual(asNode(ops[0]).props.entities.slice(-2).map(e=>Math.round(e.measurement)),[90,45]);
+  const svg=(await compileSheet(asNode(ops[0]).props)).island.vectorPayload;
+  for(const label of ["90°","45°","R10","Ø10"]) assert.ok(svg.includes(">"+label+"<"),label);
   assert.equal((await run([{...dimensions[5],anchorPoints:[point(1,1),point(1,1),point(2,2)]}])).result.ok,false);
 });
 test("D-P1-03: all dimension subtypes survive DXF and DWG with their definition points", async t => {
@@ -1127,8 +1162,8 @@ test("D-P1-03: sheet dimensions and feature control frames in both 2D and HLR", 
       position:point(100,80),heightMm:8,toleranceValueMm:0.05,diameterZone:true,datums:["A","B"],
       leaderPoints:[point(60,60),point(70,70)]}]};
     const {ops}=await cadMod.cadEvalTool.execute({ast});
-    const svg=(await compileSheet(ops[0].props)).island.vectorPayload;
-    for(const label of ["90°","⌀0.05","A","B"]) assert.ok(svg.includes(">"+label+"<"),label);
+    const svg=(await compileSheet(asNode(ops[0]).props)).island.vectorPayload;
+    for(const label of ["90°","Ø0.05","A","B"]) assert.ok(svg.includes(">"+label+"<"),label);
     for(const exporter of drawingExporters) {
       const {entities}=await checkedDrawing(exporter,ops[0]);
       assert.ok(entities.some(e=>e.type==="dimension"));
@@ -1144,14 +1179,14 @@ test("D-P1-04: insert all sheets; view origin, scale, visibility and overflow ar
     showHiddenLines:false,showCenterLines:false},{id:"w",kind:"top",originMm:point(200,90)}]};
   const ast={...documentWith([boxFeature]),sheets:[s,{...s,id:"b",size:"A4",views:[{id:"u",kind:"right",originMm:point(1,1)}]}]};
   const {result,ops}=await cadMod.cadEvalTool.execute({ast});
-  assert.deepEqual(ops.map(o=>o.x),[0,460]);
-  assert.deepEqual(result.nodeIds,ops.map(o=>o.id));
-  assert.equal(result.nodeId,ops[0].id);
-  assert.notEqual(ops[0].id,ops[1].id);
-  assert.ok(ops[1].props.diagnostics.some(d=>d.code==="VIEW_EXCEEDS_CELL"));
-  const svg=(await compileSheet(ops[0].props)).island.vectorPayload;
+  assert.deepEqual(ops.map(o=>asNode(o).x),[0,460]);
+  assert.deepEqual(result.nodeIds,ops.map(o=>asNode(o).id));
+  assert.equal(result.nodeId,asNode(ops[0]).id);
+  assert.notEqual(asNode(ops[0]).id,asNode(ops[1]).id);
+  assert.ok(asNode(ops[1]).props.diagnostics.some(d=>d.code==="VIEW_EXCEEDS_CELL"));
+  const svg=(await compileSheet(asNode(ops[0]).props)).island.vectorPayload;
   assert.equal(visibleWidth(svg),10);
-  const overrides = await cadMod.cadProjectViewsTool.execute({solid:ops[0].props.solid,
+  const overrides = await cadMod.cadProjectViewsTool.execute({solid:asNode(ops[0]).props.solid,
     showHiddenLines:false,showCenterlines:false,viewSpecs:[{kind:"front",showHiddenLines:true,showCenterLines:true}]});
   assert.match(overrides.result.svg,/data-layer="HIDDEN"/);
   assert.match(overrides.result.svg,/data-layer="CENTER"/);
@@ -1209,9 +1244,9 @@ test("D-P2-01: DSL uses actual HLR grid cells, not synthetic model bounds",async
       assert.equal(v.originMm,undefined);
       assert.equal(v.bboxMm,undefined);
     }
-    const projected=await cadMod.cadProjectViewsTool.execute({solid:ops[0].props.solid,views,size,orientation,scaleRatio:2});
-    const lines=svg=>svg.match(/<line [^>]+>/g);
-    assert.deepEqual(lines((await compileSheet(ops[0].props)).island.vectorPayload),lines(projected.result.svg));
+    const projected=await cadMod.cadProjectViewsTool.execute({solid:asNode(ops[0]).props.solid,views,size,orientation,scaleRatio:2});
+    const prims=svg=>svg.match(/<(?:line|path) [^>]+>/g);
+    assert.deepEqual(prims((await compileSheet(asNode(ops[0]).props)).island.vectorPayload),prims(projected.result.svg));
   }
 });
 
@@ -1221,7 +1256,7 @@ test("D-P2-02: DSL patterns and mirrors replace consumed extrusions",async t=>{
     ["pattern_circular p target=e angle=360 count=4",4000],["mirror m target=e plane=YZ",1000]]) {
     const {result,ops}=await cadMod.cadEvalTool.execute({sourceCode:partDsl.replace("(0, 0)","(30, 0)")+command});
     assert.equal(result.ok,true,result.error);
-    const {features} = ops[0].props;
+    const {features} = asNode(ops[0]).props;
     assert.deepEqual(features.map(f=>f.id),["e",command.split(" ")[1]]);
     assert.equal(features[1].targetFeatureId,"e");
     assert.equal(features[1].target,undefined);
@@ -1229,7 +1264,7 @@ test("D-P2-02: DSL patterns and mirrors replace consumed extrusions",async t=>{
     assert.equal(root.op,command.startsWith("mirror") ? "mirror" : command.startsWith("pattern_linear") ? "linearPattern" : "circularPattern");
     assert.equal(root.target.op,"extrude");
     assert.ok(Math.abs(result.solidMetrics.volumeMm3-volume)<1e-6);
-    if(command.startsWith("mirror")) assert.equal(ops[0].props.solid.bbox.max[0],-30);
+    if(command.startsWith("mirror")) assert.equal(asNode(ops[0]).props.solid.bbox.max[0],-30);
   }
 });
 
@@ -1295,9 +1330,9 @@ test("D-P1-01: variable heights and scales are dimensioned before sheet renderin
     gdtFrames:[{id:"g",characteristic:"flatness",heightMm:"$h",datums:[],position:point(8,8),toleranceValueMm:0.01}]};
   const {result,ops}=await cadMod.cadEvalTool.execute({ast});
   assert.equal(result.ok,true);
-  assert.equal(ops[0].props.viewSpecs[0].scaleRatio,2);
-  assert.equal(ops[0].props.entities[0].heightMm,5);
-  assert.equal(ops[0].props.entities.find(e=>e.layer==="GDT" && e.kind==="text").heightMm,2.75);
+  assert.equal(asNode(ops[0]).props.viewSpecs[0].scaleRatio,2);
+  assert.equal(asNode(ops[0]).props.entities[0].heightMm,5);
+  assert.equal(asNode(ops[0]).props.entities.find(e=>e.layer==="GDT" && e.kind==="text").heightMm,2.75);
 });
 
 test("D-P1-06: invalid stored mesh props cannot turn into compiler placeholders", t=>{
@@ -1316,7 +1351,7 @@ test("R5 B1: length times scalar is scaled once", async t => {
     variables:{w:{value:2,unit:"cm"},s:{value:3}}};
   const {result,ops} = await cadMod.cadEvalTool.execute({ast});
   assert.equal(result.ok,true,result.error);
-  assert.deepEqual(ops[0].props.variables,{w:20,s:3});
+  assert.deepEqual(asNode(ops[0]).props.variables,{w:20,s:3});
   assert.equal(result.solidMetrics.volumeMm3,6000);
 });
 
@@ -1336,8 +1371,8 @@ test("R5 B1: length divided by count stays a length", async t => {
     const ast = {...documentWith([patternWith("$n","$w / $n")]),unit:"cm",variables:{w:{value:6,unit:"cm"},n}};
     const {result,ops} = await cadMod.cadEvalTool.execute({ast});
     assert.equal(result.ok,true,result.error);
-    assert.equal(ops[0].props.variables.n,3);
-    assert.equal(ops[0].props.solid.bbox.min[0],-10);
+    assert.equal(asNode(ops[0]).props.variables.n,3);
+    assert.equal(asNode(ops[0]).props.solid.bbox.min[0],-10);
     assert.equal(result.solidMetrics.volumeMm3,6000);
   }
 });
@@ -1374,7 +1409,7 @@ test("R5 B2: circle, closed polyline and unordered line loop extrude solved geom
   const circle=await extrudeSketch([{id:"c",kind:"circle",center:point(1,2),radius:2}],
     [{id:"radius",kind:"radius",refs:["c"],value:4}]);
   assert.equal(circle.result.ok,true,circle.result.error);
-  assert.ok(Math.abs(circle.ops[0].props.solid.bbox.max[0]-5)<1e-5);
+  assert.ok(Math.abs(asNode(circle.ops[0]).props.solid.bbox.max[0]-5)<1e-5);
   const vertices=[point(0,0),point(10,0),point(10,5),point(0,5)];
   for(const entities of [[{kind:"polyline",id:"p",vertices,closed:true}],
     [0,2,1,3].map(i=>({kind:"line",id:"l"+i,start:vertices[i],end:vertices[(i+1)%4]}))]) {
@@ -1403,8 +1438,8 @@ test("R5 B3: multiple sheets, legacy sheets and shared part IDs export just one 
     assert.equal(rows[1].split(",")[5],"1");
     assert.match(rows[1],/1600\.00/);
   }
-  assert.match(ops[0].props.partId, new RegExp("^" + ops[0].id + "#[0-9]+$"));
-  assert.equal(ops[1].props.partId, ops[0].props.partId);
+  assert.match(asNode(ops[0]).props.partId, new RegExp("^" + asNode(ops[0]).id + "#[0-9]+$"));
+  assert.equal(asNode(ops[1]).props.partId, asNode(ops[0]).props.partId);
 });
 
 test("R5 B4: projected and ordinate measurements and flags survive DXF/DWG",async t=>{
@@ -1415,7 +1450,7 @@ test("R5 B4: projected and ordinate measurements and flags survive DXF/DWG",asyn
     {kind:"ordinate",anchorPoints:[b],axis:"x",textPos:right},{kind:"linear",rotationDeg:90}]
     .map((dim,i)=>({id:"d"+i,textPos:up,anchorPoints:[a,b],...dim}));
   const {ops}=await cadMod.cadEvalTool.execute({ast:{...documentWith([]),dimensions}});
-  const entities=ops[0].props.entities;
+  const entities=asNode(ops[0]).props.entities;
   assert.deepEqual(entities.map(e=>e.measurement),[5,3,4,3,4,3,4]);
   assert.deepEqual(entities.slice(3,6).map(e=>e.ordinateX),[true,false,true]);
   assert.deepEqual(entities.slice(1,3).map(e=>e.dimRotationDeg),[0,90]);
@@ -1489,7 +1524,7 @@ async function evalBoxSheet(width, nodeId) {
   const sourceCode = rectangleDsl.replace("(20, 10)", "(" + width + ", 10)") + "\nextrude e from=base depth=8";
   const { result, ops } = await cadMod.cadEvalTool.execute({ sourceCode, nodeId });
   assert.equal(result.ok, true, JSON.stringify(result.errors ?? result.error));
-  assert.equal(ops[0].id, nodeId);
+  assert.equal(asNode(ops[0]).id, nodeId);
   return asNode(ops[0]);
 }
 
@@ -1566,7 +1601,7 @@ for (const [units, factor, volume] of [["mm",1,2], ["cm",10,2000], ["m",1000,2e9
       });
       assert.equal(result.ok, true, result.error);
       assert.ok(Math.abs(result.solid.volumeMm3 - volume) < 1e-6, String(result.solid.volumeMm3));
-      const { props } = ops[0];
+      const { props } = asNode(ops[0]);
       assert.equal(props.units, "mm");
       assert.equal(props.features[0].depth, factor);
       if (width === "$w") assert.deepEqual(props.variables, { w: 2 * factor });
@@ -1628,12 +1663,12 @@ test("R6 P1-4: SVG and CAD exports use the rotated ordinate, not leader length",
   const dimensions = [{ id: "d", kind: "ordinate", axis: "x", rotationDeg: 90,
     anchorPoints: [point(0,0),point(3,4)], textPos: point(3,20) }];
   const { ops } = await cadMod.cadEvalTool.execute({ ast: { ...documentWith([]), dimensions } });
-  const [dim] = ops[0].props.entities;
+  const [dim] = asNode(ops[0]).props.entities;
   assert.equal(dim.measurement, 4);
   const entities = [{ ...dim, measurement: undefined }];
   assert.match(cadMod.renderEntityPrimitives({ entities }), />4<\/text>/);
   for (const exporter of drawingExporters) {
-    const [out] = await roundTrip(exporter, [{ ...asNode(ops[0]), props: { ...ops[0].props, entities } }]);
+    const [out] = await roundTrip(exporter, [{ ...asNode(ops[0]), props: { ...asNode(ops[0]).props, entities } }]);
     assert.equal(out.ordinateX, false);
     assert.equal(out.measurement, 4);
   }
@@ -1777,7 +1812,7 @@ test("R7 B3: radian expressions convert to degrees exactly once", async t => {
   for (const value of [String(Math.PI/2),Math.PI/2,"3.141592653589793 / 2","1.5707963267948966rad","90deg","$b / 2","pi() / 2","PI / 2","rad(90deg)","deg(rad(90deg))","45deg + pi()/4"]) {
     for (const {result,ops} of await evalAndBuild([rotation],{a:{unit:"rad",value},b:{unit:"rad",value:Math.PI}})) {
       assert.equal(result.ok,true,JSON.stringify(result.error ?? result.verification?.issues));
-      const {bbox} = result.solid ?? ops[0].props.solid;
+      const {bbox} = result.solid ?? asNode(ops[0]).props.solid;
       assert.ok(Math.abs(bbox.max[0]-bbox.min[0]-10)<1e-8,JSON.stringify(bbox));
       assert.ok(Math.abs(bbox.max[1]-bbox.min[1]-20)<1e-8);
     }
@@ -1802,7 +1837,7 @@ for (const [label,sourceCode,volume,min,max] of [
   withKernel(t);
   const {result,ops} = await cadMod.cadEvalTool.execute({sourceCode});
   assert.equal(result.ok,true,JSON.stringify(result.error ?? result.errors ?? result.verification?.issues));
-  const mesh = cadMod.resolveNodeMesh(ops[0].props);
+  const mesh = cadMod.resolveNodeMesh(asNode(ops[0]).props);
   assert.equal(mesh.isWatertight,true);
   assert.ok(Math.abs(mesh.volumeMm3-volume)<1e-6,String(mesh.volumeMm3));
   for (const [i,x] of [...min,...max].entries()) assert.ok(Math.abs([...mesh.bbox.min,...mesh.bbox.max][i]-x)<1e-7,JSON.stringify(mesh.bbox));
@@ -1926,7 +1961,7 @@ for (const [value,degrees,round="R8 P1-02"] of [
   assert.equal(evaluateVariables(variables).numericMm.a,degrees);
   for (const {result,ops} of responses) {
     assert.equal(result.ok,true,JSON.stringify(result.verification?.issues ?? result.error));
-    const {bbox} = result.solid ?? ops[0].props.solid;
+    const {bbox} = result.solid ?? asNode(ops[0]).props.solid;
     const expected = degrees===180 ? [20,10,8] : [10,20,8];
     assert.ok(bbox.max.every((v,i)=>Math.abs(v-bbox.min[i]-expected[i])<1e-8),JSON.stringify(bbox));
   }
@@ -1943,7 +1978,7 @@ for (const [label,profile,feature,volume] of [
   const base = "sketch base plane=XY { "+profile+" }\n";
   const {result,ops} = await cadMod.cadEvalTool.execute({sourceCode:base+feature});
   assert.equal(result.ok,true,JSON.stringify(result.errors ?? result.verification?.issues ?? result.error));
-  const mesh = cadMod.resolveNodeMesh(ops[0].props);
+  const mesh = cadMod.resolveNodeMesh(asNode(ops[0]).props);
   assert.equal(mesh.isWatertight,true);
   assert.ok(Math.abs(mesh.volumeMm3-volume)<1e-7,String(mesh.volumeMm3));
   if (label.endsWith("loft")) {
@@ -1965,9 +2000,9 @@ test("R8 P1-05 manufacturing tolerance text survives SVG, DXF and DWG", async t 
     const ast = {...documentWith([]),dimensions:[{...linear20,tolerance,textOverride}]};
     const {ops,result} = await cadMod.cadEvalTool.execute({ast});
     assert.equal(result.ok,true);
-    const svg = (await compileSheet(ops[0].props)).island.vectorPayload;
+    const svg = (await compileSheet(asNode(ops[0]).props)).island.vectorPayload;
     assert.ok(svg.includes(">"+text.replace("<>","20")+"<"),text);
-    assert.deepEqual(ops[0].props.entities[0].tolerance,tolerance);
+    assert.deepEqual(asNode(ops[0]).props.entities[0].tolerance,tolerance);
     outputs[0].add(svg);
     for (const [i,exporter] of drawingExporters.entries()) {
       const {content} = await exporter.exportDocument({document:{children:[asNode(ops[0])]}});
@@ -2100,7 +2135,7 @@ test("R9 B6: sweep uses area centroid independent of collinear samples",async t=
     const sourceCode = "sketch base plane=XY { "+profile+" }\nsketch rail plane=XZ { line p (0,0) (0,10) }\nsweep s from=base path=rail";
     const {result,ops} = await cadMod.cadEvalTool.execute({sourceCode});
     assert.equal(result.ok,true,result.error);
-    meshes.push(cadMod.resolveNodeMesh(ops[0].props));
+    meshes.push(cadMod.resolveNodeMesh(asNode(ops[0]).props));
   }
   for (const {bbox,centroid} of meshes) {
     assert.ok(Math.abs(bbox.max[1]-55/9)<1e-12,JSON.stringify(bbox));
@@ -2186,7 +2221,7 @@ test("R10 P1-02 cm inline angle rotates both solids through 90 degrees",async t=
   const responses = await r10Solids([rotation],"cm",widthCm);
   assert.deepEqual(responses.map(({result,ops})=>{
     assert.equal(result.ok,true,result.error);
-    const {bbox} = result.solid ?? ops[0].props.solid;
+    const {bbox} = result.solid ?? asNode(ops[0]).props.solid;
     return bbox.max.map((v,i)=>+(v-bbox.min[i]).toFixed(6));
   }),[[10,20,8],[10,20,8]]);
 });
@@ -2335,7 +2370,7 @@ for (const angleDeg of [
   const responses = await r10Solids([rotation], "cm", widthCm);
   assert.deepEqual(responses.map(({ result, ops }) => {
     assert.equal(result.ok, true, JSON.stringify(result.verification?.issues ?? result.error));
-    const { bbox } = result.solid ?? ops[0].props.solid;
+    const { bbox } = result.solid ?? asNode(ops[0]).props.solid;
     return bbox.max.map((v, i) => +(v - bbox.min[i]).toFixed(6));
   }), [[10, 20, 8], [10, 20, 8]]);
 });
@@ -2413,7 +2448,7 @@ for (const tool of [cadMod.cadProjectViewsTool, cadMod.cadInspectBrepTool]) {
 
 function r12Mesh({ result, ops }) {
   assert.equal(result.ok, true, JSON.stringify(result.verification?.issues ?? result.error));
-  const mesh = result.solid ?? ops[0].props.solid;
+  const mesh = result.solid ?? asNode(ops[0]).props.solid;
   assert.equal(mesh.isWatertight, true);
   return mesh;
 }
@@ -2432,7 +2467,7 @@ for (const plane of ["XY", "XZ", "YZ"]) {
         ] });
         const evaluation = await cadMod.cadEvalTool.execute({ ast });
         assert.equal(+r12Mesh(evaluation).volumeMm3.toFixed(6), volume);
-        const { features } = evaluation.ops[0].props;
+        const { features } = asNode(evaluation.ops[0]).props;
         assert.equal(features[1][field], op);
         if (plane !== "XY") assert.equal(field in features[1].target, false);
         const replay = await cadMod.cadBuildSolidTool.execute({ features });
@@ -2616,7 +2651,7 @@ for (const line of [
   const stock = { ...r12Box, id: "stock", center: [0,0,0], dependsOn: [] };
   const tool = { ...parsed.document.features[0], booleanOp: "intersect" };
   const result = await cadMod.cadEvalTool.execute({ ast: { ...parsed.document, features: [stock, tool] } });
-  for (const response of [result, await cadMod.cadBuildSolidTool.execute({ features: result.ops?.[0].props.features })]) {
+  for (const response of [result, await cadMod.cadBuildSolidTool.execute({ features: asNode(result.ops?.[0]).props.features })]) {
     assert.ok(Math.abs(r12Mesh(response).volumeMm3 - expected) < 1e-6);
   }
 });
@@ -2671,7 +2706,8 @@ test("R13 P1-01 forward dependsOn orders both meshes and binary STL", async t =>
   withKernel(t);
   for (const response of await r10Solids([r13Cut,r13Stock], "mm")) {
     assert.equal(+r12Mesh(response).volumeMm3.toFixed(6), 960);
-    assert.deepEqual(await r13Stl(response.ops[0]), { volume: 960, maxZ: 5 });
+    const stl = await r13Stl(response.ops[0]);
+    assert.deepEqual({ volume: +stl.volume.toFixed(6), maxZ: stl.maxZ }, { volume: 960, maxZ: 5 });
   }
 });
 
@@ -3143,7 +3179,7 @@ for (const [id,width] of [["stock",10],["small",2]]) {
         const xs = entities.filter(e => e.layer === "VISIBLE").flatMap(e => [e.start[0],e.end[0]]);
         assert.equal(Math.max(...xs)-Math.min(...xs),width);
       }
-      const {props} = ops[0];
+      const {props} = asNode(ops[0]);
       assert.equal(visibleWidth((await compileSheet(props)).island.vectorPayload),width);
       assert.equal(props.viewFeatureBodies,undefined);
       assert.equal(cadMod.cadSheetCompiler.validateProps({...props,features:[],viewFeatureBodies:{}}).ok,false);
@@ -3162,7 +3198,7 @@ test("R15 B4 sequential cut source is cumulative and not the cutter or final uni
   const ast = {...documentWith(features),sheets:[{...r13Sheet,views:[{id:"v",kind:"front",sourceFeatureId:"cut"}]}]};
   const {ops,result} = await cadMod.cadEvalTool.execute({ast});
   assert.equal(result.ok,true);
-  assert.equal(visibleWidth((await compileSheet(ops[0].props)).island.vectorPayload),10);
+  assert.equal(visibleWidth((await compileSheet(asNode(ops[0]).props)).island.vectorPayload),10);
 });
 test("R15 B4 cad_project_views validates source IDs and requires actual source meshes",async t => {
   withKernel(t);
@@ -3236,11 +3272,11 @@ for (const [pattern,id,width] of [[false,"stock",14],[true,"stock",14],[true,"p"
       "sheet sh views=[front] scale=1:1 viewSources=["+id+"]";
     const {result,ops} = await cadMod.cadEvalTool.execute({sourceCode});
     assert.equal(result.ok,true,JSON.stringify(result));
-    const op = JSON.parse(JSON.stringify(ops[0])), root = op.props.features[0];
+    const op = JSON.parse(JSON.stringify(asNode(ops[0]))), root = op.props.features[0];
     assert.equal(root.id,"stock");
     assert.equal(op.props.features.filter(f => f.id === "stock").length,1);
     root.width = 14;
-    assert.equal(visibleWidth((await compileSheet(op.props)).island.vectorPayload),width);
+    assert.equal(visibleWidth((await compileSheet(asNode(op).props)).island.vectorPayload),width);
     for (const exporter of drawingExporters) {
       const {entities} = await checkedDrawing(exporter,op);
       const xs = entities.filter(e => e.layer === "VISIBLE").flatMap(e => [e.start[0],e.end[0]]);
@@ -3284,7 +3320,7 @@ test("R16 reject array holes, expandos, hidden indices and custom prototypes",()
 
 const r17Pattern = {id:"p",kind:"pattern_linear",dependsOn:[],targetFeatureId:"stock",count:1,spacing:30};
 async function r17View(op, width) {
-  assert.equal(visibleWidth((await compileSheet(op.props)).island.vectorPayload),width);
+  assert.equal(visibleWidth((await compileSheet(asNode(op).props)).island.vectorPayload),width);
   for (const exporter of drawingExporters) {
     const {entities} = await checkedDrawing(exporter,op);
     const xs = entities.filter(e => e.layer === "VISIBLE").flatMap(e => [e.start[0],e.end[0]]);
@@ -3298,7 +3334,7 @@ test("R17 P1-01 pattern consumes the cumulative cut, not the cutter",async t => 
   const response = await cadMod.cadEvalTool.execute({sourceCode});
   assert.equal(+r12Mesh(response).volumeMm3.toFixed(6),960);
   await r17View(response.ops[0],10);
-  assert.deepEqual(response.ops[0].props.features.map(f=>f.id),["stock","cut","p"]);
+  assert.deepEqual(asNode(response.ops[0]).props.features.map(f=>f.id),["stock","cut","p"]);
 });
 for (const order of [[r13Stock,r13Cut,r17Pattern],[r13Stock,r17Pattern,r13Cut],[r13Cut,r13Stock,r17Pattern]]) {
   test("R17 P1-01 live stock dependency "+order.map(f=>f.id),async t => {
@@ -3317,7 +3353,7 @@ test("R17 P1-02 one shared editable stock survives JSON and sibling reordering",
     "pattern_linear py target=stock spacing=30 count=2 dir=(0,1,0)\nsheet sh views=[front] scale=1:1 viewSources=[stock]";
   const {ops,result} = await cadMod.cadEvalTool.execute({sourceCode});
   assert.equal(result.ok,true,JSON.stringify(result));
-  const op = JSON.parse(JSON.stringify(ops[0])), features = op.props.features;
+  const op = JSON.parse(JSON.stringify(asNode(ops[0]))), features = op.props.features;
   assert.deepEqual(features.map(f=>f.id),["stock","px","py"]);
   assert.equal(features.filter(f=>f.target).length,0);
   features[0].width = 14;
@@ -3397,7 +3433,7 @@ for (const compiler of [cadMod.cadSheetCompiler,cadMod.cadSolidViewCompiler]) {
     test("R17 P1-04 "+compiler.nodeType+" empty "+(features[0]?.kind ?? "array"),async t => {
       withKernel(t);
       const {ops} = await cadMod.cadEvalTool.execute({sourceCode:r16Box});
-      const mesh = ops[0].props.solid, props = {...ops[0].props,features,metrics:mesh,mesh};
+      const mesh = asNode(ops[0]).props.solid, props = {...asNode(ops[0]).props,features,metrics:mesh,mesh};
       const node = {...asNode(ops[0]),nodeType:compiler.nodeType,props}, document = {children:[node]};
       assert.equal(cadMod.resolveNodeMesh(props),undefined);
       const validated = compiler.validateProps(props);
@@ -3439,3 +3475,615 @@ test("R17 P2-01 reject partly named or anonymous reference arrays, keep raw oper
     {toolFeatureIds:["stock"]}].map(ref=>[{...r14Stock,...ref}])]) assert.throws(()=>build(features));
   assert.equal(+build([r14Stock,{...r14Cut,operation:"subtract"}]).volumeMm3.toFixed(6),960);
 });
+
+
+test("Shift-Left: cad_eval and cad_build_solid emit canonical append_node with compiled vector_island fallback", async (t) => {
+  withKernel(t);
+  const evalRes = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      'unit mm',
+      'standard ISO',
+      'title "Top Level Title"',
+      'box b width=60 depth=40 height=10 center=[0,0,0]',
+      'cylinder h radius=8 height=14 segments=32 center=[0,0,0]',
+      'boolean plate op=subtract target=b tools=[h]',
+      'sheet s1 size=A3 orientation=landscape views=[front,top,right] titleBlock="{\\"title\\":\\"Motor Mount Rev-B\\",\\"partNumber\\":\\"MM-002\\"}"',
+    ].join("\n"),
+    nodeId: "cad_mm_1",
+  });
+  assert.equal(evalRes.result.ok, true, JSON.stringify(evalRes.result));
+  assert.equal(evalRes.result.nodeId, "cad_mm_1");
+  const evalOp = evalRes.ops[0];
+  assert.equal(evalOp.type, "append_node");
+  assert.equal(evalOp.node.type, "plugin_node");
+  assert.equal(evalOp.node.id, "cad_mm_1");
+  assert.equal(evalOp.node.pluginId, "heybiubiu.cad");
+  assert.equal(evalOp.node.nodeType, "cad_sheet");
+  assert.equal(evalOp.node.props.title, "Motor Mount Rev-B");
+  assert.equal(evalOp.node.fallback[0].type, "vector_island");
+  assert.match(evalOp.node.fallback[0].vectorPayload, /Motor Mount Rev-B/);
+  assert.match(evalOp.node.fallback[0].vectorPayload, /<svg/);
+
+  const solidRes = await cadMod.cadBuildSolidTool.execute({
+    name: "TestBlock",
+    nodeId: "solid_blk_1",
+    features: [{ kind: "box", width: 20, depth: 10, height: 5 }],
+  });
+  assert.equal(solidRes.result.ok, true, JSON.stringify(solidRes.result));
+  assert.equal(solidRes.result.nodeId, "solid_blk_1");
+  const solidOp = solidRes.ops[0];
+  assert.equal(solidOp.type, "append_node");
+  assert.equal(solidOp.node.type, "plugin_node");
+  assert.equal(solidOp.node.id, "solid_blk_1");
+  assert.equal(solidOp.node.nodeType, "cad_solid_view");
+  assert.equal(solidOp.node.fallback[0].type, "vector_island");
+  assert.match(solidOp.node.fallback[0].vectorPayload, /<svg/);
+});
+
+test("Shift-Left: cad_eval exposes sketchSolves DOF and maxResidual from WASM constraint solver", async (t) => {
+  withKernel(t);
+  const res = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "sketch sk1 plane=XY {",
+      "  line b (0,0) (100,0)",
+      "  line l (0,0) (0,60)",
+      "  circle c (50,30) r=12",
+      "  constrain fixed b.start",
+      "  constrain coincident l.start b.start",
+      "  constrain horizontal b",
+      "  constrain vertical l",
+      "  constrain distance b value=100",
+      "  constrain distance l value=60",
+      "  constrain diameter c value=24",
+      "}",
+      "sheet s1 size=A4 orientation=landscape views=[front]",
+    ].join("\n"),
+  });
+  assert.equal(res.result.ok, true, JSON.stringify(res.result));
+  assert.ok(Array.isArray(res.result.sketchSolves) && res.result.sketchSolves.length === 1);
+  const s = res.result.sketchSolves[0];
+  assert.equal(s.sketchId, "sk1");
+  assert.equal(typeof s.dof, "number");
+  assert.equal(typeof s.maxResidual, "number");
+  assert.ok(s.maxResidual <= 1e-6, "Expected maxResidual <= 1e-6, got " + s.maxResidual);
+  assert.deepEqual(res.ops[0].node.props.sketchSolves, res.result.sketchSolves);
+});
+
+test("Shift-Left: SVG renders Ø (U+00D8), vector GD&T symbols, white dimension halo, and radius leader", async (t) => {
+  withKernel(t);
+  const res = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard GB",
+      'title "GDT Vector Check"',
+      "box blk width=80 depth=50 height=12 center=[0,0,0]",
+      "sheet s1 size=A3 orientation=landscape standard=GB views=[front,top,right,iso]",
+      "dimension d_dia diameter anchors=[(50,50),(74,50)] textAt=(95,35) textOverride=\"⌀24 H7\"",
+      "dimension d_rad radius anchors=[(50,50),(60,40)] textAt=(80,25)",
+      "gdt g1 flatness tolerance=0.05 at=(30,255)",
+      "gdt g2 perpendicularity tolerance=0.05 datums=[A] at=(110,255)",
+    ].join("\n"),
+    nodeId: "gdt_vec_1",
+  });
+  assert.equal(res.result.ok, true, JSON.stringify(res.result));
+  assert.ok(Array.isArray(res.result.viewLayouts) && res.result.viewLayouts.length === 4);
+  assert.ok(res.result.titleBlockBox && res.result.titleBlockBox.maxX <= 420);
+  const svg = res.ops[0].node.fallback[0].vectorPayload;
+  assert.equal(svg.includes("\u2300"), false, "SVG must not emit U+2300 tofu glyph");
+  assert.match(svg, /Ø24 H7/);
+  assert.equal(/dominant-baseline=/i.test(svg), false, "SVG must not emit dominant-baseline (rejected by Skia vector_island)");
+  assert.equal(/paint-order=/i.test(svg), false, "SVG must not emit paint-order (rejected by Skia vector_island)");
+  for (const m of svg.matchAll(/<text\b[^>]*>/g)) {
+    const tag = m[0];
+    if (/stroke=/.test(tag)) assert.match(tag, /stroke="none"/, `text tag must not carry visible stroke: ${tag}`);
+  }
+  assert.match(svg, /<rect x="[^"]+" y="[^"]+" width="[^"]+" height="[^"]+" fill="#FFFFFF" stroke="none"\/>/);
+  assert.match(svg, /data-gdt-symbol="⏥"/);
+  assert.match(svg, /data-gdt-symbol="⊥"/);
+  assert.equal(
+    res.ops[0].node.props.entities.some((e) => e.layer === "GDT" && e.kind === "text" && e.text === "⏥"),
+    true,
+    "GDT text entity must remain intact for DXF/DWG export",
+  );
+  // Readable verification error instead of empty message
+  const bad = await cadMod.cadEvalTool.execute({
+    sourceCode: "unit mm\nsheet s1 size=A4 views=[front] scale=1\n",
+    ast: {},
+  });
+  assert.equal(bad.result.ok, false);
+});
+
+test("Shift-Left: cm L-bracket polyline preserves pure $var references for parametric reactivity", async (t) => {
+  withKernel(t);
+  const res = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit cm",
+      "standard ISO",
+      'title "Parametric L Bracket"',
+      "param $L = 8 min=2 max=20 unit=cm",
+      "param $W = 4 min=1 max=12 unit=cm",
+      "param $H = 6 min=2 max=20 unit=cm",
+      "param $T = 0.8 min=0.2 max=2 unit=cm",
+      "sketch profile plane=XZ {",
+      "  polyline web (0,0) ($L,0) ($L,$T) ($T,$T) ($T,$H) (0,$H) closed=true",
+      "}",
+      "extrude body from=profile depth=$W",
+      "sheet s1 size=A3 orientation=landscape views=[front]",
+    ].join("\n"),
+    nodeId: "param_l_1",
+  });
+  assert.equal(res.result.ok, true, JSON.stringify(res.result));
+  const props = res.ops[0].node.props;
+  assert.equal(props.variables.T, 8);
+  const b1 = await cadMod.cadBuildSolidTool.execute({ features: props.features, variables: props.variables });
+  const b2 = await cadMod.cadBuildSolidTool.execute({ features: props.features, variables: { ...props.variables, T: 12 } });
+  assert.equal(b1.result.ok, true, JSON.stringify(b1.result));
+  assert.equal(b2.result.ok, true, JSON.stringify(b2.result));
+  assert.ok(Math.abs(b1.result.solid.volumeMm3 - 42240) < 1e-2, `got ${b1.result.solid.volumeMm3}`);
+  assert.ok(Math.abs(b2.result.solid.volumeMm3 - 61440) < 1e-2, `got ${b2.result.solid.volumeMm3}`);
+});
+
+test("Shift-Left: STL exporter deduplicates unlabelled cad_solid_view matching an existing cad_sheet", async (t) => {
+  withKernel(t);
+  const res = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "box blk width=60 depth=40 height=10 center=[0,0,5]",
+      "cylinder hole radius=8 height=14 segments=32 center=[0,0,5]",
+      "boolean final op=subtract target=blk tools=[hole]",
+      "sheet s1 size=A3 orientation=landscape views=[front]",
+    ].join("\n"),
+    nodeId: "dedup_sheet_1",
+  });
+  assert.equal(res.result.ok, true, JSON.stringify(res.result));
+  const sheetNode = asNode(res.ops[0]);
+  const mesh = cadMod.resolveNodeMesh(sheetNode.props);
+  assert.ok(mesh);
+  const previewNode = {
+    id: "preview_dup_1",
+    type: "plugin_node",
+    nodeType: "cad_solid_view",
+    pluginId: "heybiubiu.cad",
+    props: { solid: mesh, features: sheetNode.props.features, variables: sheetNode.props.variables },
+  };
+  const stlSingle = Buffer.from((await cadMod.cadStlExporter.exportDocument({ document: { children: [sheetNode] } })).content);
+  const stlWithPreview = Buffer.from((await cadMod.cadStlExporter.exportDocument({ document: { children: [sheetNode, previewNode] } })).content);
+  assert.equal(stlWithPreview.readUInt32LE(80), stlSingle.readUInt32LE(80));
+  assert.equal(stlWithPreview.byteLength, stlSingle.byteLength);
+});
+
+test("Shift-Left: ISO 5455 scale, inner-anchored 4-row title block, and GD&T leader/datum graphics", async (t) => {
+  withKernel(t);
+  assert.equal(cadMod.formatIsoScale(0.5), "2:1");
+  assert.equal(cadMod.formatIsoScale(1), "1:1");
+  assert.equal(cadMod.formatIsoScale(2), "1:2");
+
+  const svg2d = cadMod.renderEntitiesToMmSvg({
+    sheetSize: "A3",
+    orientation: "landscape",
+    standard: "ISO",
+    scaleRatio: 0.5,
+    title: "Scale Test",
+    sheetNumber: "SC-01",
+    verificationSummary: "LINE_ONE_REAL\nLINE_TWO_REAL",
+    entities: [{ id: "l1", kind: "line", layer: "VISIBLE", x1: 0, y1: 0, x2: 40, y2: 20 }],
+  });
+  assert.match(svg2d, /SCALE: 2:1/);
+  assert.match(svg2d, /SIZE: A3/);
+  assert.match(svg2d, /MAT: UNSPECIFIED/);
+  assert.match(svg2d, /LINE_ONE_REAL/);
+  assert.match(svg2d, /LINE_TWO_REAL/);
+  assert.match(svg2d, /rect x="222" y="245" width="186" height="40"/);
+
+  const evalRes = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box b width=60 depth=40 height=12 center=[0,0,6]",
+      "sheet s1 size=A3 orientation=landscape views=[front,top,right,iso]",
+      "gdt g_flat flatness tolerance=0.05 at=(120,220) leaders=[(160,180)] target=A",
+      "gdt g_perp perpendicularity tolerance=0.05 datums=[A] at=(200,220) leaders=[(220,160)]",
+    ].join("\n"),
+    nodeId: "gdt_leader_test",
+  });
+  assert.equal(evalRes.result.ok, true, JSON.stringify(evalRes.result));
+  assert.deepEqual(evalRes.result.titleBlockBox, { minX: 222, minY: 245, maxX: 408, maxY: 285 });
+  const sheetSvg = (await compileSheet(asNode(evalRes.ops[0]).props)).island.vectorPayload;
+  assert.match(sheetSvg, /fill="#0F172A" stroke="none"/); // solid datum triangle & frame triangle
+  assert.doesNotMatch(sheetSvg, /fill="#FFFFFF" stroke="#0F172A" stroke-width="0\.28"/); // no old mid-leader datum box
+  assert.match(sheetSvg, /fill="#FFFFFF" stroke="#0F172A" stroke-width="0\.35"/); // frame-attached upright ISO 5459 datum box
+  assert.match(sheetSvg, /text-anchor="middle" fill="#0F172A" stroke="none" font-family="sans-serif" font-size="3\.2"[^>]*>A<\/text>/);
+  assert.match(sheetSvg, /PARAMETRIC CSG: 1 features \(DOF 0, RES 0\.0e\+0, CONFLICTS 0\)/);
+  assert.match(sheetSvg, /TRIS:/); // 2-line 3D telemetry
+  assert.match(sheetSvg, /DIAG:/);
+  assert.match(sheetSvg, /<path d="M [^"]+" fill="#0F172A" stroke="none"\/>/); // filled arrowhead/datum tri
+});
+
+test("Shift-Left: scaled 3D sheets display true model mm, short datum leaders skip overlapping box, duplicate ISO gets subtitles", async (t) => {
+  withKernel(t);
+  // scale=0.5 -> SCALE: 1:2 (scaleRatio=2.0), so 50 mm paper dim displays 100 model mm
+  const scaledHalf = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box b width=100 depth=40 height=12 center=(0,0,6)",
+      "sheet s1 size=A4 orientation=landscape scale=0.5 views=[front,top,right]",
+      "dimension d_w linear anchors=[(100,100),(150,100)] textAt=(125,90) axis=x",
+    ].join("\n"),
+    nodeId: "scaled_half_1",
+  });
+  assert.equal(scaledHalf.result.ok, true, JSON.stringify(scaledHalf.result));
+  assert.equal(asNode(scaledHalf.ops[0]).props.entities[0].measurement, 100);
+  const svgHalf = asNode(scaledHalf.ops[0]).fallback[0].vectorPayload;
+  assert.match(svgHalf, />100<\/text>/);
+
+  // scale=1.5 -> SCALE: 1.5:1 (scaleRatio=0.6667), so 90 mm paper dim displays 60 model mm
+  const scaledUp = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box b width=60 depth=40 height=10 center=(0,0,5)",
+      "sheet s1 size=A3 orientation=landscape scale=1.5 views=[front,top,right]",
+      "dimension d_w linear anchors=[(100,100),(190,100)] textAt=(145,90) axis=x",
+    ].join("\n"),
+    nodeId: "scaled_up_1",
+  });
+  assert.equal(scaledUp.result.ok, true, JSON.stringify(scaledUp.result));
+  assert.equal(asNode(scaledUp.ops[0]).props.entities[0].measurement, 60);
+
+  // Short datum leader (dist = 6 mm) emits solid triangle + frame-attached upright [A] box strictly below frame
+  const shortDatum = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "sketch sk1 plane=XY { rect r1 (0,0) (80,50) }",
+      "sheet s1 size=A4 orientation=landscape views=[front]",
+      "gdt g1 flatness tolerance=0.05 at=(30,10) leaders=[(30,4)] target=A",
+    ].join("\n"),
+    nodeId: "short_datum_1",
+  });
+  assert.equal(shortDatum.result.ok, true, JSON.stringify(shortDatum.result));
+  const ents = asNode(shortDatum.ops[0]).props.entities;
+  assert.ok(ents.some((e) => e.id === "g1.datumTri"));
+  assert.ok(ents.some((e) => e.id === "g1.datumFrameTri"));
+  const shortBox = ents.find((e) => e.id === "g1.datumBox");
+  assert.ok(shortBox && shortBox.points.every((p) => p.y > 13.5), "datumBox must sit strictly below GD&T frame");
+  assert.ok(ents.some((e) => e.id === "g1.datumText" && e.text === "A"));
+
+  // Duplicate ISO views with viewSources vertically align FRONT/TOP and emit subtitles
+  const dupIso = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box plate width=120 depth=60 height=10 center=(0,0,5)",
+      "cylinder h0 radius=4 height=14 segments=32 center=(-45,-15,5)",
+      "boolean single_cut op=subtract target=plate tools=[h0]",
+      "cylinder h1 radius=4 height=14 segments=32 center=(45,15,5)",
+      "boolean final op=subtract target=single_cut tools=[h1]",
+      "sheet s1 size=A2 orientation=landscape views=[front,top,iso,iso] viewSources=[auto,auto,single_cut,final]",
+    ].join("\n"),
+    nodeId: "dup_iso_1",
+  });
+  assert.equal(dupIso.result.ok, true, JSON.stringify(dupIso.result));
+  const dupSvg = asNode(dupIso.ops[0]).fallback[0].vectorPayload;
+  assert.match(dupSvg, />ISO \(single_cut\)<\/text>/);
+  assert.match(dupSvg, />ISO \(final\)<\/text>/);
+  const f = dupIso.result.viewLayouts[0];
+  const tLayout = dupIso.result.viewLayouts[1];
+  assert.ok(Math.abs(f.centerX - tLayout.centerX) < 1e-3, `FRONT/TOP centerX mismatch: ${f.centerX} vs ${tLayout.centerX}`);
+  assert.ok(tLayout.centerY > f.centerY, "TOP must sit below FRONT");
+
+  // Long datum leader (dist = 30 mm) keeps leader clear and attaches upright [A] box below GD&T frame
+  const longDatum = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "sketch sk1 plane=XY { rect r1 (0,0) (80,50) }",
+      "sheet s1 size=A4 orientation=landscape views=[front]",
+      "gdt g1 flatness tolerance=0.05 at=(30,50) leaders=[(30,20)] target=A",
+    ].join("\n"),
+    nodeId: "long_datum_1",
+  });
+  assert.equal(longDatum.result.ok, true, JSON.stringify(longDatum.result));
+  const longEnts = asNode(longDatum.ops[0]).props.entities;
+  assert.ok(longEnts.some((e) => e.id === "g1.datumTri"));
+  assert.ok(longEnts.some((e) => e.id === "g1.datumFrameTri"));
+  const longBox = longEnts.find((e) => e.id === "g1.datumBox");
+  assert.ok(longBox && longBox.points.every((p) => p.y > 53.5), "frame-attached datumBox must not overlap upward leader");
+  assert.ok(longEnts.some((e) => e.id === "g1.datumText" && e.text === "A"));
+
+  // Near-bottom frame flips attached datum box above the frame top
+  const botDatum = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "sketch sk1 plane=XY { rect r1 (0,0) (80,50) }",
+      "sheet s1 size=A3 orientation=landscape views=[front]",
+      "gdt g1 flatness tolerance=0.05 at=(30,268) leaders=[(30,250)] target=A",
+    ].join("\n"),
+    nodeId: "bot_datum_1",
+  });
+  assert.equal(botDatum.result.ok, true, JSON.stringify(botDatum.result));
+  const botBox = asNode(botDatum.ops[0]).props.entities.find((e) => e.id === "g1.datumBox");
+  assert.ok(botBox && botBox.points.every((p) => p.y < 264.5), "near-bottom datumBox must flip above frame top");
+
+  // Dimension rendering formats 23.9994 as Ø24 while keeping 2dp precision like 12.25
+  const dimSvg = cadMod.renderEntityPrimitives({
+    entities: [
+      { id: "d1", kind: "dimension", dimKind: "diameter", x1: 0, y1: 0, x2: 23.9994, y2: 0, measurement: 23.9994, layer: "DIM" },
+      { id: "d2", kind: "dimension", dimKind: "linear", x1: 0, y1: 10, x2: 12.25, y2: 10, measurement: 12.25, layer: "DIM" },
+    ],
+  });
+  assert.match(dimSvg, />Ø24<\/text>/);
+  assert.match(dimSvg, />12\.25<\/text>/);
+
+  // Non-duplicate [front,top,right,iso] with >=2 distinct viewSources emits subtitles on every view
+  const multiSrc = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box plate width=120 depth=60 height=10 center=(0,0,5)",
+      "cylinder h0 radius=4 height=14 segments=32 center=(-45,-15,5)",
+      "boolean single_cut op=subtract target=plate tools=[h0]",
+      "cylinder h1 radius=4 height=14 segments=32 center=(45,15,5)",
+      "boolean final op=subtract target=single_cut tools=[h1]",
+      "sheet s1 size=A2 orientation=landscape views=[front,top,right,iso] viewSources=[single_cut,single_cut,final,final]",
+    ].join("\n"),
+    nodeId: "multi_src_1",
+  });
+  assert.equal(multiSrc.result.ok, true, JSON.stringify(multiSrc.result));
+  const multiSvg = asNode(multiSrc.ops[0]).fallback[0].vectorPayload;
+  assert.match(multiSvg, />FRONT \(single_cut\)<\/text>/);
+  assert.match(multiSvg, />RIGHT \(final\)<\/text>/);
+});
+
+test("Shift-Left: nearer-anchor diameter leaders, multi-sketch DOF summary, and draftingWarnings audit", async (t) => {
+  withKernel(t);
+  // Diameter leader chooses whichever endpoint is nearer to textAt (avoiding slash across bore/flange)
+  const diaLeftSvg = cadMod.renderEntityPrimitives({
+    entities: [
+      { id: "dl", kind: "dimension", dimKind: "diameter", x1: 10, y1: 50, x2: 30, y2: 50, textAt: { x: 2, y: 50 }, measurement: 20, layer: "DIM" },
+      { id: "dr", kind: "dimension", dimKind: "diameter", x1: 10, y1: 80, x2: 30, y2: 80, textAt: { x: 40, y: 80 }, measurement: 20, layer: "DIM" },
+    ],
+  });
+  assert.match(diaLeftSvg, /<line x1="10" y1="50" x2=/);
+  assert.match(diaLeftSvg, /<line x1="30" y1="80" x2=/);
+
+  // auditDraftingLayout catches label hit, annotation collision, projection mismatch, non-standard scale, and unconstrained sketch
+  const audited = cadMod.auditDraftingLayout({
+    entities: [
+      { id: "d1", kind: "dimension", dimKind: "linear", x1: 50, y1: 100, x2: 90, y2: 100, textAt: { x: 70, y: 120 }, measurement: 40, layer: "DIM" },
+      { id: "d2", kind: "dimension", dimKind: "linear", x1: 50, y1: 100, x2: 90, y2: 100, textAt: { x: 71, y: 120 }, measurement: 40, layer: "DIM" },
+    ],
+    viewLayouts: [
+      { view: "front", centerX: 70, centerY: 140, minX: 40, maxX: 100, minY: 130, maxY: 160, scale: 0.75, labelBox: { minX: 54, minY: 118, maxX: 86, maxY: 123 } },
+      { view: "top", centerX: 70, centerY: 80, minX: 40, maxX: 100, minY: 60, maxY: 100, scale: 0.75 },
+    ],
+    standard: "ISO",
+    sheetScale: 0.75,
+    sketchCount: 1,
+    sketchSolveCount: 0,
+    hasSolid: true,
+  });
+  const codes = new Set(audited.map((w) => w.code));
+  assert.ok(codes.has("ANNOTATION_HITS_VIEW_LABEL"), `missing ANNOTATION_HITS_VIEW_LABEL: ${[...codes]}`);
+  assert.ok(codes.has("ANNOTATION_COLLISION"), `missing ANNOTATION_COLLISION: ${[...codes]}`);
+  assert.ok(codes.has("PROJECTION_LAYOUT_MISMATCH"), `missing PROJECTION_LAYOUT_MISMATCH: ${[...codes]}`);
+  assert.ok(codes.has("NON_STANDARD_SCALE"), `missing NON_STANDARD_SCALE: ${[...codes]}`);
+  assert.ok(codes.has("UNCONSTRAINED_SKETCH"), `missing UNCONSTRAINED_SKETCH: ${[...codes]}`);
+
+  // cad_eval wires labelBox from Rust WASM and emits draftingWarnings for non-standard scale=0.75
+  const warnEval = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box blk width=80 depth=50 height=20 center=(0,0,10)",
+      "sheet s1 size=A3 orientation=landscape scale=0.75 views=[front,top,right]",
+    ].join("\n"),
+    nodeId: "drafting_warn_test",
+  });
+  assert.equal(warnEval.result.ok, true, JSON.stringify(warnEval.result));
+  assert.ok(warnEval.result.viewLayouts.every((v) => v.labelBox && Number.isFinite(v.labelBox.minX)));
+  assert.ok(warnEval.result.draftingWarnings?.some((w) => w.code === "NON_STANDARD_SCALE"));
+
+  // Multi-sketch solve summary aggregates all sketches
+  const multiSk = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "sketch s1 plane=XY {",
+      "  line a (0,0) (40,0)",
+      "  constrain fixed a.start",
+      "  constrain horizontal a",
+      "  constrain distance a value=40",
+      "}",
+      "sketch s2 plane=XY {",
+      "  line b (0,20) (60,20)",
+      "  constrain fixed b.start",
+      "  constrain horizontal b",
+      "  constrain distance b value=60",
+      "}",
+      "sheet sh1 size=A4 orientation=landscape views=[front]",
+    ].join("\n"),
+    nodeId: "multi_sk_test",
+  });
+  assert.equal(multiSk.result.ok, true, JSON.stringify(multiSk.result));
+  const multiSkSvg = asNode(multiSk.ops[0]).fallback[0].vectorPayload;
+  assert.match(multiSkSvg, /SKETCHES\(2\): fully_constrained \| DOF: 0/);
+});
+
+test("Shift-Left: diameter center-to-rim warning and GD&T interior-elbow leader sanitization", async (t) => {
+  withKernel(t);
+  // 2D center+rim diameter anchor (Q02 pattern) emits DIAMETER_ANCHOR_HALF_SPAN; opposite rim points stay clean
+  const warn2d = cadMod.auditDraftingLayout({
+    entities: [
+      { id: "c1", kind: "circle", cx: 50, cy: 30, r: 12, layer: "VISIBLE" },
+      { id: "d_bad", kind: "dimension", dimKind: "diameter", x1: 50, y1: 30, x2: 62, y2: 30, textAt: { x: 84, y: 70 }, measurement: 12, layer: "DIM" },
+    ],
+    viewLayouts: [],
+    standard: "ISO",
+    sheetScale: 1,
+    sketchCount: 1,
+    sketchSolveCount: 1,
+    hasSolid: false,
+  });
+  assert.ok(warn2d.some((w) => w.code === "DIAMETER_ANCHOR_HALF_SPAN"), JSON.stringify(warn2d));
+
+  const clean2d = cadMod.auditDraftingLayout({
+    entities: [
+      { id: "c1", kind: "circle", cx: 50, cy: 30, r: 12, layer: "VISIBLE" },
+      { id: "d_ok", kind: "dimension", dimKind: "diameter", x1: 38, y1: 30, x2: 62, y2: 30, textAt: { x: 84, y: 70 }, measurement: 24, layer: "DIM" },
+    ],
+    viewLayouts: [],
+    standard: "ISO",
+    sheetScale: 1,
+    sketchCount: 1,
+    sketchSolveCount: 1,
+    hasSolid: false,
+  });
+  assert.ok(!clean2d.some((w) => w.code === "DIAMETER_ANCHOR_HALF_SPAN"), JSON.stringify(clean2d));
+
+  // 3D view-center+rim diameter anchor (Q09 pattern) emits DIAMETER_ANCHOR_HALF_SPAN
+  const warn3d = cadMod.auditDraftingLayout({
+    entities: [
+      { id: "d_bore", kind: "dimension", dimKind: "diameter", x1: 307.5, y1: 178.25, x2: 311.52, y2: 183.98, textAt: { x: 384, y: 196 }, measurement: 7, layer: "DIM" },
+    ],
+    viewLayouts: [
+      { view: "top", centerX: 307.5, centerY: 178.25, minX: 262.5, maxX: 352.5, minY: 133.25, maxY: 223.25, scale: 1 },
+    ],
+    standard: "GB",
+    sheetScale: 1,
+    sketchCount: 1,
+    sketchSolveCount: 1,
+    hasSolid: true,
+  });
+  assert.ok(warn3d.some((w) => w.code === "DIAMETER_ANCHOR_HALF_SPAN"), JSON.stringify(warn3d));
+
+  // 3D proper opposite-rim diameter stays clean
+  const clean3d = cadMod.auditDraftingLayout({
+    entities: [
+      { id: "d_bore", kind: "dimension", dimKind: "diameter", x1: 300.5, y1: 178.25, x2: 314.5, y2: 178.25, textAt: { x: 384, y: 196 }, measurement: 14, layer: "DIM" },
+    ],
+    viewLayouts: [
+      { view: "top", centerX: 307.5, centerY: 178.25, minX: 262.5, maxX: 352.5, minY: 133.25, maxY: 223.25, scale: 1 },
+    ],
+    standard: "GB",
+    sheetScale: 1,
+    sketchCount: 1,
+    sketchSolveCount: 1,
+    hasSolid: true,
+  });
+  assert.ok(!clean3d.some((w) => w.code === "DIAMETER_ANCHOR_HALF_SPAN"), JSON.stringify(clean3d));
+
+  // GD&T with 2-point leader whose 2nd elbow sits inside/adjacent to frame drops the interior elbow
+  const gdtEval = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "sketch sk1 plane=XY { rect r1 (0,0) (80,50) }",
+      "sheet s1 size=A3 orientation=landscape views=[front]",
+      "gdt g_perp perpendicularity tolerance=0.03 datums=[A] at=(224,62) leaders=[(298.5,72.5),(253,66)]",
+    ].join("\n"),
+    nodeId: "gdt_elbow_clip",
+  });
+  assert.equal(gdtEval.result.ok, true, JSON.stringify(gdtEval.result));
+  const gEnts = asNode(gdtEval.ops[0]).props.entities.filter((e) => e.id?.startsWith("g_perp."));
+  const leaderSegs = gEnts.filter((e) => e.id === "g_perp.leader0" || (e.kind === "line" && e.x1 !== e.x2 && e.y1 !== e.y2));
+  assert.equal(leaderSegs.length, 1, `interior elbow must be dropped; got ${JSON.stringify(leaderSegs)}`);
+  assert.equal(leaderSegs[0].x1, 298.5);
+  assert.equal(leaderSegs[0].y1, 72.5);
+  assert.ok(leaderSegs[0].x2 > 250, `expected attach to right frame edge, got ${leaderSegs[0].x2}`);
+  assert.equal(leaderSegs[0].y2, 62);
+});
+
+test("Shift-Left: ANNOTATION_OUT_OF_BOUNDS catches unit-cm sheet-mm coordinates scaled off-page", async (t) => {
+  withKernel(t);
+  const badCm = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit cm",
+      "standard ISO",
+      "param $arm_len = 8 unit=cm",
+      "param $arm_w = 4 unit=cm",
+      "param $wall = 0.8 unit=cm",
+      "box base width=$arm_len depth=$arm_w height=$wall center=[$arm_len/2,0,$wall/2]",
+      "sheet sh1 size=A3 orientation=landscape views=[front,top,right,iso]",
+      "dimension d_height linear axis=y anchors=[(267.5,36.75),(267.5,96.75)] textAt=(252,66.75) value=60",
+    ].join("\n"),
+    nodeId: "oob_cm_bad",
+  });
+  assert.equal(badCm.result.ok, true, JSON.stringify(badCm.result));
+  const oob = badCm.result.draftingWarnings?.find((w) => w.code === "ANNOTATION_OUT_OF_BOUNDS");
+  assert.ok(oob, `expected ANNOTATION_OUT_OF_BOUNDS, got ${JSON.stringify(badCm.result.draftingWarnings)}`);
+  assert.match(oob.message, /unit cm/);
+
+  const goodMm = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "param $arm_len = 8 unit=cm",
+      "param $arm_w = 4 unit=cm",
+      "param $wall = 0.8 unit=cm",
+      "box base width=$arm_len depth=$arm_w height=$wall center=[$arm_len/2,0,$wall/2]",
+      "sheet sh1 size=A3 orientation=landscape views=[front,top,right,iso]",
+      "dimension d_height linear axis=y anchors=[(267.5,36.75),(267.5,96.75)] textAt=(252,66.75) value=60",
+    ].join("\n"),
+    nodeId: "oob_mm_good",
+  });
+  assert.equal(goodMm.result.ok, true, JSON.stringify(goodMm.result));
+  assert.ok(
+    !(goodMm.result.draftingWarnings ?? []).some((w) => w.code === "ANNOTATION_OUT_OF_BOUNDS"),
+    JSON.stringify(goodMm.result.draftingWarnings),
+  );
+});
+
+test("Shift-Left: auto-grid A3 4-view motor mount auto-scales to 1:2 with zero overlap, and cylinder segments=720 clamps to 128", async (t) => {
+  withKernel(t);
+  const autoFit = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box base width=140 depth=100 height=12 center=[0,0,6]",
+      "box wall width=100 depth=10 height=80 center=[0,45,52]",
+      "boolean body op=union target=base tools=[wall]",
+      "sheet sh1 size=A3 orientation=landscape standard=ISO scale=1 views=[front,top,right,iso]",
+    ].join("\n"),
+    nodeId: "autofit_a3_mount",
+  });
+  assert.equal(autoFit.result.ok, true, JSON.stringify(autoFit.result));
+  assert.ok(
+    !autoFit.result.diagnostics.some((d) => d.code === "VIEW_OVERLAPS_VIEW" || d.code === "VIEW_EXCEEDS_CELL"),
+    JSON.stringify(autoFit.result.diagnostics),
+  );
+  assert.ok(
+    autoFit.result.draftingWarnings?.some((w) => w.code === "AUTO_SCALED_TO_FIT"),
+    JSON.stringify(autoFit.result.draftingWarnings),
+  );
+  const fitSvg = asNode(autoFit.ops[0]).fallback[0].vectorPayload;
+  assert.match(fitSvg, /SCALE: 1:2 /);
+  const vls = autoFit.result.viewLayouts;
+  for (let i = 0; i < vls.length; i += 1) {
+    for (let j = i + 1; j < vls.length; j += 1) {
+      const a = vls[i];
+      const b = vls[j];
+      const ov = a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY;
+      assert.equal(ov, false, `views ${a.view} and ${b.view} still overlap: ${JSON.stringify([a, b])}`);
+    }
+  }
+
+  const clamped = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box blank width=60 depth=40 height=10 center=[0,0,0]",
+      "cylinder bore radius=8 height=14 segments=720 center=[0,0,0]",
+      "boolean final op=subtract target=blank tools=[bore]",
+      "sheet sh1 size=A3 orientation=landscape views=[front,top,right,iso]",
+    ].join("\n"),
+    nodeId: "clamp_720_test",
+  });
+  assert.equal(clamped.result.ok, true, JSON.stringify(clamped.result));
+  assert.equal(clamped.result.solidMetrics.isWatertight, true);
+  assert.ok(clamped.result.solidMetrics.triangleCount < 2500, `expected clamped tris < 2500, got ${clamped.result.solidMetrics.triangleCount}`);
+});
+

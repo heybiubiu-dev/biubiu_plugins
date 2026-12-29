@@ -262,3 +262,461 @@ fn r12_single_copy_circular_pattern_still_validates_angle() {
         assert!(circular(angle).is_ok());
     }
 }
+
+#[test]
+fn q09_loft_flange_with_bore_and_circular_bolts_is_watertight() {
+    let circle_pts = |r: f64, z: f64, n: usize| -> Vec<[f64; 3]> {
+        (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * (i as f64 / n as f64);
+                [r * a.cos(), r * a.sin(), z]
+            })
+            .collect()
+    };
+    let loft = SolidFeature::Loft {
+        profiles: vec![circle_pts(20.0, 12.0, 64), circle_pts(12.0, 62.0, 64)],
+        divs_u: 64,
+        divs_v: 12,
+    };
+    let base = SolidFeature::Cylinder {
+        radius: 45.0,
+        height: 12.0,
+        segments: 48,
+        center: [0.0, 0.0, 6.0],
+    };
+    let body = SolidFeature::Union {
+        a: Box::new(base),
+        b: Box::new(loft),
+    };
+    let bore = SolidFeature::Cylinder {
+        radius: 8.0,
+        height: 80.0,
+        segments: 48,
+        center: [0.0, 0.0, 30.0],
+    };
+    let bolt_seed = SolidFeature::Cylinder {
+        radius: 4.0,
+        height: 20.0,
+        segments: 24,
+        center: [34.0, 0.0, 6.0],
+    };
+    let bolts = SolidFeature::CircularPattern {
+        target: Box::new(bolt_seed),
+        axis: [0.0, 0.0, 1.0],
+        count: 4,
+        total_angle_deg: 360.0,
+    };
+    let bored = SolidFeature::Subtract {
+        a: Box::new(body.clone()),
+        b: Box::new(bore.clone()),
+    };
+    let final_seq = SolidFeature::Subtract {
+        a: Box::new(bored),
+        b: Box::new(bolts),
+    };
+    let mesh = evaluate_feature(&final_seq).unwrap();
+    let metrics = cad_solid3d::checked_metrics(&mesh).expect("loft+flange+bore+bolts should be watertight");
+    assert!(metrics.is_watertight, "{metrics:?}");
+    assert!(metrics.volume_mm3 > 100_000.0 && metrics.volume_mm3 < 105_000.0, "{metrics:?}");
+    assert!(mesh.indices.len() < 12_000, "unexpected triangle explosion: {}", mesh.indices.len());
+}
+
+#[test]
+fn q10_motor_mount_watertight_and_bounded_triangles() {
+    let base = SolidFeature::Box { width: 140.0, depth: 100.0, height: 12.0, center: [0.0, 0.0, 6.0] };
+    let wall = SolidFeature::Box { width: 100.0, depth: 10.0, height: 80.0, center: [0.0, -45.0, 52.0] };
+    // Side gusset ribs overlapping slightly into base & wall to avoid edge-only non-manifold contact
+    let rib_l = SolidFeature::Rotate {
+        axis: [0.0, 1.0, 0.0],
+        angle_deg: -90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: vec![[12.0, -40.0], [12.0, 10.0], [62.0, -40.0]],
+            holes: vec![],
+            height: 8.0,
+            z0: -48.0,
+        }),
+    };
+    let rib_r = SolidFeature::Rotate {
+        axis: [0.0, 1.0, 0.0],
+        angle_deg: -90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: vec![[12.0, -40.0], [12.0, 10.0], [62.0, -40.0]],
+            holes: vec![],
+            height: 8.0,
+            z0: 40.0,
+        }),
+    };
+    let mut body = SolidFeature::Union { a: Box::new(base), b: Box::new(wall) };
+    body = SolidFeature::Union { a: Box::new(body), b: Box::new(rib_l) };
+    body = SolidFeature::Union { a: Box::new(body), b: Box::new(rib_r) };
+    // Corner holes in base
+    for (cx, cy) in [(-55.0, -25.0), (55.0, -25.0), (-55.0, 35.0), (55.0, 35.0)] {
+        body = SolidFeature::Subtract {
+            a: Box::new(body),
+            b: Box::new(SolidFeature::Cylinder { radius: 5.0, height: 24.0, segments: 24, center: [cx, cy, 6.0] }),
+        };
+    }
+    // Bore + 4xM6 on vertical wall (along Y axis; Rotate(X, +90) maps (x, y, z) -> (x, -z, y))
+    let bore = SolidFeature::Rotate {
+        axis: [1.0, 0.0, 0.0],
+        angle_deg: 90.0,
+        target: Box::new(SolidFeature::Cylinder { radius: 25.0, height: 30.0, segments: 48, center: [0.0, 52.0, 45.0] }),
+    };
+    body = SolidFeature::Subtract { a: Box::new(body), b: Box::new(bore) };
+    for i in 0..4 {
+        let ang = (i as f64) * std::f64::consts::FRAC_PI_2;
+        let mx = 35.0 * ang.cos();
+        let mz = 52.0 + 35.0 * ang.sin();
+        let m6 = SolidFeature::Rotate {
+            axis: [1.0, 0.0, 0.0],
+            angle_deg: 90.0,
+            target: Box::new(SolidFeature::Cylinder { radius: 3.3, height: 30.0, segments: 24, center: [mx, mz, 45.0] }),
+        };
+        body = SolidFeature::Subtract { a: Box::new(body), b: Box::new(m6) };
+    }
+    let mesh = evaluate_feature(&body).unwrap();
+    let metrics = cad_solid3d::checked_metrics(&mesh).expect("motor mount should be watertight");
+    assert!(metrics.is_watertight, "{metrics:?}");
+    assert!(metrics.volume_mm3 > 200_000.0 && metrics.volume_mm3 < 245_000.0, "{metrics:?}");
+    assert!(mesh.indices.len() < 12_000, "unexpected triangle explosion: {}", mesh.indices.len());
+}
+
+#[test]
+fn q10_inset_ribs_and_four_corner_holes_no_t_junction_cracks() {
+    let base = SolidFeature::Box { width: 140.0, depth: 100.0, height: 12.0, center: [0.0, 0.0, 6.0] };
+    let back = SolidFeature::Box { width: 100.0, depth: 10.0, height: 80.0, center: [0.0, 45.0, 52.0] };
+    // Match exact YZ extrusion lowered by mcp-tools.ts (Rotate(Y, +90) maps (x, y, z) -> (z, y, -x))
+    let make_rib = |z0: f64| SolidFeature::Rotate {
+        axis: [0.0, 1.0, 0.0],
+        angle_deg: 90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: vec![[-10.0, 42.0], [-70.0, 42.0], [-10.0, -10.0]],
+            holes: vec![],
+            height: 10.0,
+            z0,
+        }),
+    };
+    let mut body = SolidFeature::Union { a: Box::new(base), b: Box::new(back) };
+    body = SolidFeature::Union { a: Box::new(body), b: Box::new(make_rib(39.0)) };
+    body = SolidFeature::Union { a: Box::new(body), b: Box::new(make_rib(-49.0)) };
+    for (cx, cy) in [(-55.0, -35.0), (55.0, -35.0), (-55.0, 35.0), (55.0, 35.0)] {
+        body = SolidFeature::Subtract {
+            a: Box::new(body),
+            b: Box::new(SolidFeature::Cylinder { radius: 5.0, height: 14.0, segments: 32, center: [cx, cy, 6.0] }),
+        };
+    }
+    let mesh = evaluate_feature(&body).unwrap();
+    let metrics = cad_solid3d::checked_metrics(&mesh)
+        .expect("inset ribs + 4 corner holes across 140x100 plate must stay watertight");
+    assert!(metrics.is_watertight, "{metrics:?}");
+    assert_eq!(metrics.open_edge_count, 0, "{metrics:?}");
+    assert_eq!(metrics.non_manifold_edge_count, 0, "{metrics:?}");
+    assert!(mesh.indices.len() < 12_000, "unexpected triangle explosion: {}", mesh.indices.len());
+}
+
+#[test]
+fn q10_symmetric_m6_holes_zero_t_junction_open_edges() {
+    let circle_pts = |cx: f64, cy: f64, r: f64, segs: usize| -> Vec<[f64; 2]> {
+        (0..segs)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (segs as f64);
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect()
+    };
+    let base = SolidFeature::Extrude {
+        outer: vec![[-70.0, -50.0], [70.0, -50.0], [70.0, 50.0], [-70.0, 50.0]],
+        holes: vec![],
+        height: 12.0,
+        z0: 0.0,
+    };
+    let plate = SolidFeature::Rotate {
+        axis: [1.0, 0.0, 0.0],
+        angle_deg: -90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: vec![[-50.0, -10.0], [50.0, -10.0], [50.0, -92.0], [-50.0, -92.0]],
+            holes: vec![],
+            height: 10.0,
+            z0: 38.0,
+        }),
+    };
+    let make_rib = |z0: f64| SolidFeature::Rotate {
+        axis: [0.0, 1.0, 0.0],
+        angle_deg: 90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: vec![[-10.0, 0.0], [-20.0, 0.0], [-68.0, 40.0], [-68.0, 42.0], [-10.0, 42.0]],
+            holes: vec![],
+            height: 8.0,
+            z0,
+        }),
+    };
+    let mut body = SolidFeature::Union { a: Box::new(base), b: Box::new(plate) };
+    body = SolidFeature::Union { a: Box::new(body), b: Box::new(make_rib(36.0)) };
+    body = SolidFeature::Union { a: Box::new(body), b: Box::new(make_rib(-44.0)) };
+    for (cx, cy) in [(55.0, 30.0), (55.0, -30.0), (-55.0, 30.0), (-55.0, -30.0)] {
+        body = SolidFeature::Subtract {
+            a: Box::new(body),
+            b: Box::new(SolidFeature::Cylinder { radius: 5.5, height: 16.0, segments: 32, center: [cx, cy, 6.0] }),
+        };
+    }
+    let bore_cut = SolidFeature::Rotate {
+        axis: [1.0, 0.0, 0.0],
+        angle_deg: -90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: circle_pts(0.0, -52.0, 25.0, 64),
+            holes: vec![],
+            height: 14.0,
+            z0: 36.0,
+        }),
+    };
+    body = SolidFeature::Subtract { a: Box::new(body), b: Box::new(bore_cut) };
+    for (cx, cy) in [(24.04, -76.04), (-24.04, -76.04), (24.04, -27.96), (-24.04, -27.96)] {
+        let cut = SolidFeature::Rotate {
+            axis: [1.0, 0.0, 0.0],
+            angle_deg: -90.0,
+            target: Box::new(SolidFeature::Extrude {
+                outer: circle_pts(cx, cy, 2.5, 64),
+                holes: vec![],
+                height: 14.0,
+                z0: 36.0,
+            }),
+        };
+        body = SolidFeature::Subtract { a: Box::new(body), b: Box::new(cut) };
+    }
+    let mesh = evaluate_feature(&body).unwrap();
+    let metrics = cad_solid3d::checked_metrics(&mesh)
+        .expect("symmetric 4xM6 holes on vertical plate must stay watertight");
+    assert!(metrics.is_watertight, "{metrics:?}");
+    assert_eq!(metrics.open_edge_count, 0, "{metrics:?}");
+    assert_eq!(metrics.non_manifold_edge_count, 0, "{metrics:?}");
+    assert!(mesh.indices.len() < 12_000, "unexpected triangle explosion: {}", mesh.indices.len());
+}
+
+#[test]
+fn q10_base_four_diagonal_corner_holes_watertight() {
+    let mut body = SolidFeature::Box {
+        width: 140.0,
+        depth: 100.0,
+        height: 12.0,
+        center: [0.0, 0.0, 6.0],
+    };
+    for (cx, cy) in [(57.0, 38.0), (-57.0, 38.0), (-57.0, -38.0), (57.0, -38.0)] {
+        body = SolidFeature::Subtract {
+            a: Box::new(body),
+            b: Box::new(SolidFeature::Cylinder {
+                radius: 5.5,
+                height: 16.0,
+                segments: 32,
+                center: [cx, cy, 6.0],
+            }),
+        };
+    }
+    let mesh = evaluate_feature(&body).unwrap();
+    let metrics = cad_solid3d::checked_metrics(&mesh)
+        .expect("base plate subtracting 4 diagonal corner holes must stay watertight");
+    assert!(metrics.is_watertight, "{metrics:?}");
+    assert_eq!(metrics.open_edge_count, 0, "{metrics:?}");
+    assert_eq!(metrics.non_manifold_edge_count, 0, "{metrics:?}");
+    assert!(mesh.indices.len() < 8_000, "unexpected triangle explosion: {}", mesh.indices.len());
+}
+
+#[test]
+fn q10_split_base_union_upright_ribs_watertight() {
+    let circle_pts = |cx: f64, cy: f64, r: f64, segs: usize| -> Vec<[f64; 2]> {
+        (0..segs)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (segs as f64);
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect()
+    };
+    let mut bl = SolidFeature::Box { width: 72.0, depth: 100.0, height: 12.0, center: [-34.0, 0.0, 6.0] };
+    for (cx, cy) in [(-57.0, 38.0), (-57.0, -38.0)] {
+        bl = SolidFeature::Subtract {
+            a: Box::new(bl),
+            b: Box::new(SolidFeature::Cylinder { radius: 5.5, height: 16.0, segments: 32, center: [cx, cy, 6.0] }),
+        };
+    }
+    let mut br = SolidFeature::Box { width: 72.0, depth: 100.0, height: 12.0, center: [34.0, 0.0, 6.0] };
+    for (cx, cy) in [(57.0, 38.0), (57.0, -38.0)] {
+        br = SolidFeature::Subtract {
+            a: Box::new(br),
+            b: Box::new(SolidFeature::Cylinder { radius: 5.5, height: 16.0, segments: 32, center: [cx, cy, 6.0] }),
+        };
+    }
+    let b0 = SolidFeature::Union { a: Box::new(bl), b: Box::new(br) };
+    let mut up = SolidFeature::Box { width: 100.0, depth: 10.0, height: 82.0, center: [0.0, 25.0, 51.0] };
+    let bore = SolidFeature::Rotate {
+        axis: [1.0, 0.0, 0.0],
+        angle_deg: -90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: circle_pts(0.0, -52.0, 25.0, 64),
+            holes: vec![],
+            height: 14.0,
+            z0: 18.0,
+        }),
+    };
+    up = SolidFeature::Subtract { a: Box::new(up), b: Box::new(bore) };
+    for (cx, cy) in [(28.284, -80.284), (-28.284, -80.284), (-28.284, -23.716), (28.284, -23.716)] {
+        let m6 = SolidFeature::Rotate {
+            axis: [1.0, 0.0, 0.0],
+            angle_deg: -90.0,
+            target: Box::new(SolidFeature::Extrude {
+                outer: circle_pts(cx, cy, 2.5, 64),
+                holes: vec![],
+                height: 14.0,
+                z0: 18.0,
+            }),
+        };
+        up = SolidFeature::Subtract { a: Box::new(up), b: Box::new(m6) };
+    }
+    let make_rib = |z0: f64| SolidFeature::Rotate {
+        axis: [0.0, 1.0, 0.0],
+        angle_deg: 90.0,
+        target: Box::new(SolidFeature::Extrude {
+            outer: vec![[-10.0, 28.0], [-10.0, 46.0], [-54.0, 28.0]],
+            holes: vec![],
+            height: 8.0,
+            z0,
+        }),
+    };
+    let rib_r = make_rib(41.0);
+    let rib_l = make_rib(-49.0);
+    // Order A (implicit union order: b0 + rib_r + rib_l + up2)
+    let order_a = SolidFeature::Union {
+        a: Box::new(SolidFeature::Union {
+            a: Box::new(SolidFeature::Union { a: Box::new(b0.clone()), b: Box::new(rib_r.clone()) }),
+            b: Box::new(rib_l.clone()),
+        }),
+        b: Box::new(up.clone()),
+    };
+    // Order B (explicit union order: b0 + up2 + rib_l + rib_r)
+    let order_b = SolidFeature::Union {
+        a: Box::new(SolidFeature::Union {
+            a: Box::new(SolidFeature::Union { a: Box::new(b0), b: Box::new(up) }),
+            b: Box::new(rib_l),
+        }),
+        b: Box::new(rib_r),
+    };
+    for (label, feat) in [("order_a", order_a), ("order_b", order_b)] {
+        let mesh = evaluate_feature(&feat).unwrap();
+        let metrics = cad_solid3d::checked_metrics(&mesh)
+            .unwrap_or_else(|e| panic!("{label} must stay watertight: {e}"));
+        assert!(metrics.is_watertight, "{label}: {metrics:?}");
+        assert_eq!(metrics.open_edge_count, 0, "{label}: {metrics:?}");
+        assert_eq!(metrics.non_manifold_edge_count, 0, "{label}: {metrics:?}");
+    }
+}
+
+#[test]
+fn q10_motor_mount_chained_unions_and_subtractions_watertight() {
+    let circle_pts = |cx: f64, cy: f64, r: f64, segs: usize| -> Vec<[f64; 2]> {
+        (0..segs)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (segs as f64);
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect()
+    };
+    let build_mount = |base_h: f64, segs: usize| -> SolidFeature {
+        let base_blk = SolidFeature::Box {
+            width: 140.0,
+            depth: 100.0,
+            height: base_h,
+            center: [0.0, 0.0, base_h * 0.5],
+        };
+        let plate_blk = SolidFeature::Box {
+            width: 100.0,
+            depth: 10.0,
+            height: 80.0,
+            center: [0.0, 45.0, base_h + 40.0],
+        };
+        let mut solid = SolidFeature::Union {
+            a: Box::new(base_blk),
+            b: Box::new(plate_blk),
+        };
+        let rib_tri = |x0: f64| SolidFeature::Rotate {
+            axis: [0.0, 1.0, 0.0],
+            angle_deg: 90.0,
+            target: Box::new(SolidFeature::Extrude {
+                outer: vec![[-base_h, 12.0], [-base_h, 40.0], [-(base_h + 60.0), 40.0]],
+                holes: vec![],
+                height: 8.0,
+                z0: x0,
+            }),
+        };
+        solid = SolidFeature::Union { a: Box::new(solid), b: Box::new(rib_tri(40.0)) };
+        solid = SolidFeature::Union { a: Box::new(solid), b: Box::new(rib_tri(-48.0)) };
+        for (cx, cy) in [(56.0, 36.0), (56.0, -36.0), (-56.0, 36.0), (-56.0, -36.0)] {
+            solid = SolidFeature::Subtract {
+                a: Box::new(solid),
+                b: Box::new(SolidFeature::Cylinder {
+                    radius: 5.5,
+                    height: base_h + 8.0,
+                    segments: segs,
+                    center: [cx, cy, base_h * 0.5],
+                }),
+            };
+        }
+        let xz_cyl = |u: f64, v: f64, r: f64| SolidFeature::Rotate {
+            axis: [1.0, 0.0, 0.0],
+            angle_deg: -90.0,
+            target: Box::new(SolidFeature::Extrude {
+                outer: circle_pts(u, -v, r, segs),
+                holes: vec![],
+                height: 18.0,
+                z0: 36.0,
+            }),
+        };
+        solid = SolidFeature::Subtract { a: Box::new(solid), b: Box::new(xz_cyl(0.0, base_h + 40.0, 25.0)) };
+        for (u, v) in [(34.0, base_h + 40.0), (-34.0, base_h + 40.0), (0.0, base_h + 74.0), (0.0, base_h + 6.0)] {
+            solid = SolidFeature::Subtract { a: Box::new(solid), b: Box::new(xz_cyl(u, v, 3.0)) };
+        }
+        solid
+    };
+
+    // 1. Exact Q10 base+plate - 4 holes (segments=64 AND segments=32)
+    for segs in [64usize, 32usize] {
+        let mut s = SolidFeature::Union {
+            a: Box::new(SolidFeature::Box { width: 140.0, depth: 100.0, height: 12.0, center: [0.0, 0.0, 6.0] }),
+            b: Box::new(SolidFeature::Box { width: 100.0, depth: 10.0, height: 80.0, center: [0.0, 45.0, 52.0] }),
+        };
+        for (cx, cy) in [(56.0, 36.0), (56.0, -36.0), (-56.0, 36.0), (-56.0, -36.0)] {
+            s = SolidFeature::Subtract {
+                a: Box::new(s),
+                b: Box::new(SolidFeature::Cylinder { radius: 5.5, height: 20.0, segments: segs, center: [cx, cy, 6.0] }),
+            };
+        }
+        let mesh = evaluate_feature(&s).unwrap();
+        let metrics = cad_solid3d::checked_metrics(&mesh)
+            .unwrap_or_else(|e| panic!("(base+plate)-4holes seg={segs} failed: {e}"));
+        let analytic = 140.0 * 100.0 * 12.0 + 100.0 * 10.0 * 80.0 - 4.0 * std::f64::consts::PI * 5.5 * 5.5 * 12.0;
+        let rel_err = (metrics.volume_mm3 - analytic).abs() / analytic;
+        assert!(rel_err < 0.005, "seg={segs} vol={} analytic={analytic} rel_err={rel_err}", metrics.volume_mm3);
+    }
+
+    // 2. Full Q10 Turn 1 (base_h=12) and Turn 2 (base_h=16)
+    let m1 = cad_solid3d::checked_metrics(&evaluate_feature(&build_mount(12.0, 64)).unwrap())
+        .expect("Q10 Turn 1 must be watertight");
+    let m2 = cad_solid3d::checked_metrics(&evaluate_feature(&build_mount(16.0, 64)).unwrap())
+        .expect("Q10 Turn 2 must be watertight");
+    let base_hole_area = 4.0 * std::f64::consts::PI * 5.5 * 5.5;
+    let plate_bore_area = std::f64::consts::PI * 25.0 * 25.0 + 4.0 * std::f64::consts::PI * 3.0 * 3.0;
+    let rib_vol = 2.0 * (0.5 * 28.0 * 60.0) * 8.0;
+    let analytic_t1 = 140.0 * 100.0 * 12.0 + 100.0 * 10.0 * 80.0 + rib_vol - base_hole_area * 12.0 - plate_bore_area * 10.0;
+    assert!((m1.volume_mm3 - analytic_t1).abs() / analytic_t1 < 0.005, "t1={} analytic={analytic_t1}", m1.volume_mm3);
+    let analytic_delta = (140.0 * 100.0 - base_hole_area) * 4.0;
+    assert!(((m2.volume_mm3 - m1.volume_mm3) - analytic_delta).abs() / analytic_delta < 0.01, "delta={} analytic={analytic_delta}", m2.volume_mm3 - m1.volume_mm3);
+
+    // 3. Overlapping multi-cylinder subtraction
+    let ov = SolidFeature::Subtract {
+        a: Box::new(SolidFeature::Subtract {
+            a: Box::new(SolidFeature::Box { width: 60.0, depth: 40.0, height: 10.0, center: [0.0, 0.0, 5.0] }),
+            b: Box::new(SolidFeature::Cylinder { radius: 10.0, height: 20.0, segments: 64, center: [0.0, 0.0, 5.0] }),
+        }),
+        b: Box::new(SolidFeature::Cylinder { radius: 10.0, height: 20.0, segments: 64, center: [6.0, 0.0, 5.0] }),
+    };
+    let ov_metrics = cad_solid3d::checked_metrics(&evaluate_feature(&ov).unwrap())
+        .expect("overlapping cylinder subtraction must stay watertight");
+    assert!(ov_metrics.is_watertight && ov_metrics.open_edge_count == 0 && ov_metrics.non_manifold_edge_count == 0);
+}

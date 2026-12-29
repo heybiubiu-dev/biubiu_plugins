@@ -4,7 +4,7 @@ import {
 import { hasCadWasm } from "./wasm-bridge.js";
 import { resolveSketchGeometry } from "./compilers.js";
 import { projectedLength, transformEntity, type Matrix } from "./transform-2d.js";
-import { entityLayer, type CadEntity2D, type CadPoint2D } from "./types.js";
+import { entityLayer, type CadEntity2D, type CadPoint2D, type CadSketchSolveSummary } from "./types.js";
 
 function dimensionText(override: string | undefined, tolerance: CadEntity2D["tolerance"]) {
   if (!tolerance) return override;
@@ -137,11 +137,14 @@ function entityLowerer(vars: Record<string, number>) {
   };
 }
 
-export function lowerSketch(sk: CadDocumentAst["sketches"][number], vars: Record<string, number>): CadEntity2D[] {
+export function lowerSketchWithSolve(
+  sk: CadDocumentAst["sketches"][number],
+  vars: Record<string, number>,
+): { entities: CadEntity2D[]; solve?: CadSketchSolveSummary } {
   const lower = entityLowerer(vars);
   const number = (value: string | number) => resolveNumericParam(value, vars);
   const entities = sk.entities.flatMap(e => lower(e, sk.layer));
-  if (!sk.constraints.length) return entities;
+  if (!sk.constraints.length) return { entities };
   if (!hasCadWasm()) throw new Error("Sketch constraints require the CAD solver");
   const points = new Map<string, Point>();
   function add(id:string, x:number, y:number) {
@@ -190,7 +193,7 @@ export function lowerSketch(sk: CadDocumentAst["sketches"][number], vars: Record
     units:"mm", offsetMm:0, dofStatus:"under_constrained" });
   if (solved.solvedStatus === "over_constrained") throw new Error("Over-constrained sketch " + sk.id);
   const coords = new Map(solved.points.map((p) => [p.id,p]));
-  return solved.entities.map(e => {
+  const lowered = solved.entities.map(e => {
     if (e.kind === "polyline" && e.points) return { ...e, points:e.points.map((v,i) => {
       const pt = coords.get(e.id+".p"+i)!;
       return { ...v, x:pt.x, y:pt.y };
@@ -198,6 +201,22 @@ export function lowerSketch(sk: CadDocumentAst["sketches"][number], vars: Record
     const p = e.kind === "point" && coords.get(e.id);
     return p ? { ...e,x1:p.x,y1:p.y } : e;
   });
+  return {
+    entities: lowered,
+    solve: {
+      sketchId: sk.id,
+      status: solved.solvedStatus,
+      dof: solved.remainingDof ?? 0,
+      maxResidual: solved.maxResidual ?? 0,
+      converged: solved.converged ?? false,
+      ...(solved.conflictingConstraintIds?.length ? { conflictingConstraintIds: solved.conflictingConstraintIds } : {}),
+      ...(solved.redundantConstraintIds?.length ? { redundantConstraintIds: solved.redundantConstraintIds } : {}),
+    },
+  };
+}
+
+export function lowerSketch(sk: CadDocumentAst["sketches"][number], vars: Record<string, number>): CadEntity2D[] {
+  return lowerSketchWithSolve(sk, vars).entities;
 }
 
 // A sketch extrusion consumes one closed, solved profile, not construction geometry.
@@ -260,7 +279,8 @@ function samePoint(a: Point,b: Point) {
 
 export function lowerDrawing(doc: CadDocumentAst, vars: Record<string, number>,
     excluded: ReadonlySet<string> = new Set(), sheetId?: string,
-    solved?: ReadonlyMap<string, CadEntity2D[]>): CadEntity2D[] {
+    solved?: ReadonlyMap<string, CadEntity2D[]>,
+    sheetScaleRatio = 1): CadEntity2D[] {
   const number = (value: string | number) => resolveNumericParam(value, vars);
   const point = (p: Point2DExpr) => ({ x: number(p.x), y: number(p.y) });
   const output: CadEntity2D[] = [];
@@ -322,7 +342,13 @@ export function lowerDrawing(doc: CadDocumentAst, vars: Record<string, number>,
       ...(ordinate && { definition:a, x1:b.x, y1:b.y, x2:leader.x, y2:leader.y, ordinateX, dimRotationDeg }),
       ...(angular && (three ? { definition:textAt, p15:b } : { definition:anchors[3], p15:anchors[2], p16:textAt })),
       ...(radial && { definition:a, p15:b }),
-      measurement:dim.value === undefined ? measured : number(dim.value) });
+      measurement: (() => {
+        if (dim.value !== undefined) return number(dim.value);
+        if (dim.kind !== "angular" && Math.abs(sheetScaleRatio - 1) > 1e-9) {
+          return Number((measured * sheetScaleRatio).toFixed(3));
+        }
+        return measured;
+      })() });
   }
   for (const g of doc.gdtFrames ?? []) {
     if (sheetId && g.sheetId && sheetId !== g.sheetId) continue;
@@ -337,18 +363,106 @@ export function lowerDrawing(doc: CadDocumentAst, vars: Record<string, number>,
       output.push({ id:g.id+".l"+serial++, layer, kind:"line", x1,y1,x2,y2 });
     line(x,top,x,bottom);
     for (const text of cells) {
-      const width = Math.max(1.2*h, (text.length*0.4+0.6)*h);
+      const charUnits = [...text].reduce((acc, ch) => acc + (ch.charCodeAt(0) > 0x7f ? 0.62 : 0.42), 0);
+      const width = Math.max(1.25 * h, (charUnits + 0.75) * h);
       output.push({ id:g.id+".t"+serial++, layer, kind:"text", text, heightMm:h*0.55,
-        x1:x+(width-text.length*h*0.34)/2, y1:at.y+h*0.19 });
+        x1:x+Math.max(0.25*h, (width-charUnits*h*0.85)/2), y1:at.y+h*0.19 });
       x += width;
       line(x,top,x,bottom);
     }
     line(at.x,top,x,top);
     line(at.x,bottom,x,bottom);
-    const leader = [...(g.leaderPoints ?? []).map(point),at];
-    for (let i=1; i<leader.length; i++) {
-      const a = leader[i-1]!, b = leader[i]!;
-      if (a.x !== b.x || a.y !== b.y) line(a.x,a.y,b.x,b.y);
+    const frameRightX = x;
+    const rawLeaders = (g.leaderPoints ?? []).map(point);
+    if (rawLeaders.length > 0) {
+      // Keep the feature target point (index 0) and drop trailing elbow points that fall
+      // inside/adjacent to the GD&T frame envelope so leaders never slash across cells like "A".
+      const cleaned = [rawLeaders[0]!];
+      for (let i = 1; i < rawLeaders.length; i += 1) {
+        const pt = rawLeaders[i]!;
+        const insideFrameEnv =
+          pt.x >= at.x - 2 && pt.x <= frameRightX + 2 && pt.y >= top - 5 && pt.y <= bottom + 5;
+        if (!insideFrameEnv) cleaned.push(pt);
+      }
+      const last = cleaned[cleaned.length - 1]!;
+      const attachX = last.x <= (at.x + frameRightX) * 0.5 ? at.x : frameRightX;
+      const leader = [...cleaned, { x: attachX, y: at.y }];
+      const datumTag = g.targetRef && /^[A-Z]$/.test(g.targetRef.trim()) ? g.targetRef.trim() : undefined;
+      for (let i = 1; i < leader.length; i++) {
+        const a = leader[i - 1]!, b = leader[i]!;
+        if (a.x !== b.x || a.y !== b.y) {
+          const segId = i === 1 && !datumTag ? g.id + ".leader0" : g.id + ".l" + serial++;
+          output.push({ id: segId, layer, kind: "line", x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+        }
+      }
+      if (datumTag) {
+        const a = leader[0]!;
+        const b = leader[1]!;
+        const dist = Math.hypot(b.x - a.x, b.y - a.y);
+        const ux = dist > 1e-3 ? (b.x - a.x) / dist : 0;
+        const uy = dist > 1e-3 ? (b.y - a.y) / dist : -1;
+        const px = -uy;
+        const py = ux;
+        output.push({
+          id: g.id + ".datumTri",
+          layer,
+          kind: "polyline",
+          closed: true,
+          points: [
+            { x: a.x + px * 1.4, y: a.y + py * 1.4 },
+            { x: a.x - px * 1.4, y: a.y - py * 1.4 },
+            { x: a.x + ux * 2.2, y: a.y + uy * 2.2 },
+          ],
+        });
+        // Attach upright ISO 5459 datum box flush below/above the GD&T frame center (no tilted leader overlap).
+        const cx = (at.x + frameRightX) * 0.5;
+        const flipAbove = bottom + 11 > 275;
+        const dir = flipAbove ? -1 : 1;
+        const edgeY = flipAbove ? top : bottom;
+        const boxTop = Math.min(edgeY + dir * 4.2, edgeY + dir * 9.4);
+        const boxBot = Math.max(edgeY + dir * 4.2, edgeY + dir * 9.4);
+        output.push({
+          id: g.id + ".datumFrameTri",
+          layer,
+          kind: "polyline",
+          closed: true,
+          points: [
+            { x: cx - 1.5, y: edgeY },
+            { x: cx + 1.5, y: edgeY },
+            { x: cx, y: edgeY + dir * 2.0 },
+          ],
+        });
+        output.push({
+          id: g.id + ".datumStem",
+          layer,
+          kind: "line",
+          x1: cx,
+          y1: edgeY + dir * 2.0,
+          x2: cx,
+          y2: edgeY + dir * 4.2,
+        });
+        output.push({
+          id: g.id + ".datumBox",
+          layer,
+          kind: "polyline",
+          closed: true,
+          points: [
+            { x: cx - 2.6, y: boxTop },
+            { x: cx + 2.6, y: boxTop },
+            { x: cx + 2.6, y: boxBot },
+            { x: cx - 2.6, y: boxBot },
+          ],
+        });
+        output.push({
+          id: g.id + ".datumText",
+          layer,
+          kind: "text",
+          text: datumTag,
+          heightMm: 3.2,
+          x1: cx,
+          y1: edgeY + dir * 6.8 + 3.2 * 0.35,
+        });
+      }
     }
   }
   return output;

@@ -70,11 +70,11 @@ export function assertDocumentIdentifiers(doc: CadDocumentAst): void {
   for (const name of Object.keys(doc.variables)) {
     if (!isValidVariableName(name)) throw new SyntaxError("Invalid variable name: " + name);
   }
-  for (const layer of doc.layers) id(layer.id);
+  for (const layer of doc.layers === undefined ? [] : doc.layers) id(layer.id);
   for (const sk of doc.sketches) {
     id(sk.id);
-    for (const entity of sk.entities) id(entity.id);
-    for (const c of sk.constraints) {
+    for (const entity of sk.entities ?? []) id(entity.id);
+    for (const c of sk.constraints ?? []) {
       id(c.id);
       optional(c.axisRef);
       if (!validList(c.refs)) throw new SyntaxError("Invalid constraint references: " + c.id);
@@ -188,7 +188,7 @@ export function assertDocumentValues(doc: CadDocumentAst): void {
   choice(doc.standard, standards, "standard");
   fields(doc, "string", "id", "title");
   assertVariableValues(doc.variables);
-  for (const layer of doc.layers) {
+  for (const layer of doc.layers === undefined ? [] : doc.layers) {
     choice(layer.lineType, ["continuous", "dashed", "center", "phantom", "hidden"], "lineType");
     fields(layer, "string", "name", "colorToken", "colorHex", "spotColor");
     fields(layer, "number", "lineWeightMm");
@@ -202,13 +202,13 @@ export function assertDocumentValues(doc: CadDocumentAst): void {
     fields(sk, "scalar", "offsetMm");
     fields(sk, "number", "dofCount", "residualMm");
     choice(sk.dofStatus, ["fully_constrained", "under_constrained", "over_constrained", "unknown"], "dofStatus");
-    for (const c of sk.constraints) {
+    for (const c of sk.constraints ?? []) {
       fields(c, "scalar", "value", "valueDeg");
       assertConstraintValues(c);
     }
   }
   for (const group of [...doc.sketches, ...doc.blocks ?? []]) {
-    for (const e of group.entities) {
+    for (const e of group.entities ?? []) {
       choice(e.kind, ["point", "line", "rect", "arc", "circle", "ellipse", "polyline", "spline", "text"], "entity kind");
       fields(e, "boolean", "construction", "closed");
       for (const key of ["p", "start", "end", "center", "origin", "position"]) pointValues(Reflect.get(e, key));

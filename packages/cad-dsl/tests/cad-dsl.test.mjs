@@ -691,3 +691,77 @@ test("R7 B4: sketch plane offsets survive formatting and unit normalization", ()
   assert.equal(doc.sketches[0].offsetMm,2);
   assert.equal(normalizeDocumentToMm(doc).sketches[0].offsetMm,20);
 });
+
+test("titleBlock without bboxMm never crashes verifyCadDocument and still detects default bottom-right overlap", () => {
+  const parsed = parseCadDsl(
+    'unit mm\nstandard ISO\ntitle "No BBox Test"\nsheet s1 size=A3 orientation=landscape views=[front] partNumber=P-01',
+  );
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.errors));
+  const report = verifyCadDocument(parsed.document, { autoHeal: true });
+  assert.equal(report.passed, true);
+  assert.ok(report.hotspotCrops.some((c) => c.reason === "title_block"));
+
+  const overlapDoc = {
+    ...parsed.document,
+    sheets: [
+      {
+        ...parsed.document.sheets[0],
+        titleBlock: { id: "tb1", standard: "ISO", title: "Overlap Check" },
+        views: [
+          {
+            id: "v1",
+            kind: "front",
+            bboxMm: { minX: 250, minY: 255, maxX: 350, maxY: 280 },
+          },
+        ],
+      },
+    ],
+  };
+  const overlapReport = verifyCadDocument(overlapDoc, { autoHeal: false });
+  assert.equal(overlapReport.passed, false);
+  assert.ok(
+    overlapReport.layer2.issues.some((i) => i.code === "VIEW_OVERLAPS_TITLE_BLOCK"),
+    JSON.stringify(overlapReport.layer2.issues),
+  );
+});
+
+test("Shift-Left: standard GB/T aliases to GB at top-level and inside titleBlock JSON", () => {
+  const src = [
+    "unit mm",
+    "standard GB/T",
+    'title "GBT Alias Test"',
+    'sheet s1 size=A3 orientation=landscape standard=GB/T views=[front] titleBlock="{\\"title\\":\\"GBT Alias\\",\\"standard\\":\\"GB/T\\"}"',
+  ].join("\n");
+  const parsed = parseCadDsl(src);
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.errors));
+  assert.equal(parsed.document.standard, "GB");
+  assert.equal(parsed.document.sheets[0].standard, "GB");
+  assert.equal(parsed.document.sheets[0].titleBlock.standard, "GB");
+  const report = verifyCadDocument(parsed.document, { autoHeal: true });
+  assert.equal(report.passed, true, JSON.stringify(report));
+});
+
+test("Shift-Left: JSON AST sketch omitting constraints normalizes and validates without throwing", () => {
+  const ast = {
+    schemaVersion: 1,
+    id: "missing_constraints_doc",
+    title: "Missing Constraints",
+    unit: "mm",
+    standard: "ISO",
+    variables: {},
+    layers: [],
+    sketches: [
+      {
+        id: "sk1",
+        plane: "XY",
+        entities: [
+          { id: "r1", kind: "rect", origin: { x: 0, y: 0 }, width: 40, height: 20 },
+        ],
+      },
+    ],
+    features: [],
+    sheets: [{ id: "s1", size: "A3", orientation: "landscape", standard: "ISO", views: [] }],
+  };
+  const report = verifyCadDocument(ast, { autoHeal: true });
+  assert.equal(report.passed, true, JSON.stringify(report));
+});

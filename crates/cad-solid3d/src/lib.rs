@@ -53,7 +53,15 @@ pub fn checked_metrics(mesh: &SolidMesh) -> Result<SolidMetrics, String> {
     if mesh.positions.is_empty() || mesh.indices.is_empty() || !metrics.is_watertight
         || !metrics.area_mm2.is_finite() || !metrics.volume_mm3.is_finite() || metrics.volume_mm3 <= 0.0
     {
-        return Err("expected a non-empty watertight solid with positive volume".into());
+        return Err(format!(
+            "expected a non-empty watertight solid with positive volume (verts={}, tris={}, vol={:.3}, area={:.3}, open_edges={}, non_manifold_edges={})",
+            mesh.positions.len(),
+            mesh.indices.len(),
+            metrics.volume_mm3,
+            metrics.area_mm2,
+            metrics.open_edge_count,
+            metrics.non_manifold_edge_count
+        ));
     }
     Ok(metrics)
 }

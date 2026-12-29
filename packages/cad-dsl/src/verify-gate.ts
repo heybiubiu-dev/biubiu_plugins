@@ -253,13 +253,13 @@ export function assertFeatureFlags(input: unknown, requireKind = false): void {
 
 export function normalizeDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
   assertFeatureFlags(doc.features);
-  for (const layer of doc.layers) assertFlags(layer, "visible", "locked", "printable");
+  for (const layer of doc.layers === undefined ? [] : doc.layers) assertFlags(layer, "visible", "locked", "printable");
   for (const sketch of doc.sketches) {
     assertFlags(sketch, "expectedClosed");
-    for (const c of sketch.constraints) assertConstraintValues(c);
+    for (const c of sketch.constraints ?? []) assertConstraintValues(c);
   }
   for (const group of [...doc.sketches, ...doc.blocks ?? []]) {
-    for (const entity of group.entities) assertFlags(entity, "construction", "closed");
+    for (const entity of group.entities ?? []) assertFlags(entity, "construction", "closed");
   }
   const viewFlags = ["showHiddenLines", "showCenterlines", "showCenterLines"];
   for (const sheet of doc.sheets) {
@@ -477,8 +477,8 @@ function convertDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
   const sketches: CadSketch[] = doc.sketches.map((sk) => ({
     ...sk,
     ...(sk.offsetMm !== undefined && { offsetMm: scaleExprValue(sk.offsetMm, factor, lengthVars) }),
-    entities: sk.entities.map(scaleEntity),
-    constraints: sk.constraints.map(c => ({
+    entities: (sk.entities ?? []).map(scaleEntity),
+    constraints: (sk.constraints ?? []).map(c => ({
       ...c,
       ...(c.value !== undefined && { value: c.kind === "angle" ? scalar(c.value)
         : scaleExprValue(c.value, factor, lengthVars) }),
@@ -963,6 +963,27 @@ function summarizeLayer(issues: VerificationIssue[]): CadLayerResult {
   };
 }
 
+function resolveTitleBlockBBoxMm(sheet: CadDrawingSheet): BBox2D | undefined {
+  const tb = sheet.titleBlock;
+  if (!tb) return undefined;
+  const raw = tb.bboxMm;
+  if (
+    raw &&
+    Number.isFinite(raw.minX) &&
+    Number.isFinite(raw.minY) &&
+    Number.isFinite(raw.maxX) &&
+    Number.isFinite(raw.maxY)
+  ) {
+    return raw;
+  }
+  const dim = getSheetDimensionsMm(sheet);
+  const tbW = Math.min(180, dim.widthMm * 0.45);
+  const tbH = 34;
+  const tbX = dim.widthMm - 12 - tbW;
+  const tbY = dim.heightMm - 12 - tbH;
+  return { minX: tbX, minY: tbY, maxX: tbX + tbW, maxY: tbY + tbH };
+}
+
 function buildHotspotCrops(
   doc: CadDocumentAst,
   env: Readonly<Record<string, CadScalarValue>>,
@@ -977,8 +998,9 @@ function buildHotspotCrops(
     const bounds: BBox2D = { minX: 0, minY: 0, maxX: dim.widthMm, maxY: dim.heightMm };
     sheetBounds.set(sheet.id, bounds);
 
-    if (sheet.titleBlock) {
-      const padded = clampBBox(padBBox(sheet.titleBlock.bboxMm, opts.hotspotPaddingMm), bounds);
+    const tbBox = resolveTitleBlockBBoxMm(sheet);
+    if (tbBox) {
+      const padded = clampBBox(padBBox(tbBox, opts.hotspotPaddingMm), bounds);
       rawCrops.push({
         id: `crop_title_${sheet.id}`,
         reason: "title_block",
@@ -1642,7 +1664,8 @@ export function verifyCadDocument(
         });
       }
 
-      if (sheet.titleBlock && bboxesOverlap(v.bboxMm, sheet.titleBlock.bboxMm, 0.5)) {
+      const tbBox = resolveTitleBlockBBoxMm(sheet);
+      if (tbBox && bboxesOverlap(v.bboxMm, tbBox, 0.5)) {
         layer2Issues.push({
           code: "VIEW_OVERLAPS_TITLE_BLOCK",
           layer: 2,
@@ -1651,7 +1674,7 @@ export function verifyCadDocument(
           i18nKey: "cad.lint.view_overlaps_title_block",
           sheetId: sheet.id,
           entityId: v.id,
-          bboxMm: mergeBBoxes(v.bboxMm, sheet.titleBlock.bboxMm),
+          bboxMm: mergeBBoxes(v.bboxMm, tbBox),
         });
       }
     }

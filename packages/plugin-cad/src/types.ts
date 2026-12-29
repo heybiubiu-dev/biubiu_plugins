@@ -43,6 +43,7 @@ export function sheetDimensions(size: CadSheetSize, orientation: CadOrientation 
 export interface CadViewSpec {
   kind: CadViewKind;
   sourceFeatureId?: string;
+  label?: string;
   scaleRatio?: number;
   originMm?: { x: number; y: number };
   showHiddenLines?: boolean;
@@ -163,10 +164,22 @@ export interface CadMesh3D {
   }>;
 }
 
+export interface CadSketchSolveSummary {
+  readonly sketchId: string;
+  readonly status: CadDofStatus;
+  readonly dof: number;
+  readonly maxResidual: number;
+  readonly converged: boolean;
+  readonly conflictingConstraintIds?: readonly string[];
+  readonly redundantConstraintIds?: readonly string[];
+}
+
 export interface CadSheetProps extends Record<string, unknown> {
   partId?: string;
   title: string;
   sheetNumber: string;
+  material?: string;
+  verificationSummary?: string;
   sheetSize: CadSheetSize;
   orientation: CadOrientation;
   standard: CadStandard;
@@ -185,6 +198,7 @@ export interface CadSheetProps extends Record<string, unknown> {
   viewFeatureBodies?: Record<string, Record<string, unknown>>;
   features?: ReadonlyArray<Record<string, unknown>>;
   diagnostics?: ReadonlyArray<CadImportDiagnostic>;
+  sketchSolves?: ReadonlyArray<CadSketchSolveSummary>;
 }
 
 export interface CadSketchProps extends Record<string, unknown> {

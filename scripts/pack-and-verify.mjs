@@ -198,7 +198,32 @@ try {
   builtSolid = solidRes.result.solid;
   assert.equal(builtSolid.isWatertight, true, "CSG solid must be watertight");
   assert.ok(builtSolid.volumeMm3 > 30_000 && builtSolid.volumeMm3 < 38_400, `Unexpected subtracted CSG volume: ${builtSolid.volumeMm3}`);
-  console.log(`[pack-and-verify] cad_build_solid (WASM CSG): watertight=${builtSolid.isWatertight}, V=${builtSolid.volumeMm3.toFixed(1)} mm³, verts=${builtSolid.vertices.length / 3}, tris=${builtSolid.indices.length / 3}`);
+  // Shift-Left: verify cad_build_solid ops apply cleanly through Biubiu's canonical applyPluginDocumentOps
+  const canvasMcpMod = await importHost("packages/canvas-mcp/dist/index.js");
+  const appliedSolid = canvasMcpMod.applyPluginDocumentOps(
+    { version: "2.40", activePageId: "p1", pages: [{ id: "p1", name: "Page 1", children: [] }], children: [] },
+    solidRes.ops,
+    { pageId: "p1", pluginId: "heybiubiu.cad" },
+  );
+  assert.equal(appliedSolid.appliedCount, 1, "cad_build_solid ops must apply via applyPluginDocumentOps");
+  assert.equal(appliedSolid.document.pages[0].children[0]?.fallback?.[0]?.type, "vector_island");
+  console.log(`[pack-and-verify] cad_build_solid (WASM CSG): watertight=${builtSolid.isWatertight}, V=${builtSolid.volumeMm3.toFixed(1)} mm³, verts=${builtSolid.vertices.length / 3}, tris=${builtSolid.indices.length / 3}, applyPluginDocumentOps=OK`);
+
+  // Shift-Left: verify cad_eval ops apply cleanly through Biubiu's canonical applyPluginDocumentOps with vector_island fallback
+  const evalCheck = await nodeHost.invokePluginMcpTool("heybiubiu.cad", "cad_eval", {
+    sourceCode: 'unit mm\nstandard ISO\ntitle "Pack Verify"\nbox b width=40 depth=20 height=10 center=[0,0,0]\nsheet s1 size=A4 orientation=landscape views=[front,top,right] partNumber=PV-01',
+    nodeId: "pv_sheet_1",
+  }, { document: { pages: [] }, resolvedVariables: {}, unitConfig: { unit: "mm", scaleRatio: 1 } });
+  assert.equal(evalCheck.result?.ok, true, `cad_eval failed: ${JSON.stringify(evalCheck)}`);
+  const appliedEval = canvasMcpMod.applyPluginDocumentOps(
+    { version: "2.40", activePageId: "p1", pages: [{ id: "p1", name: "Page 1", children: [] }], children: [] },
+    evalCheck.ops,
+    { pageId: "p1", pluginId: "heybiubiu.cad" },
+  );
+  assert.equal(appliedEval.appliedCount, 1, "cad_eval ops must apply via applyPluginDocumentOps");
+  assert.equal(appliedEval.document.pages[0].children[0]?.fallback?.[0]?.type, "vector_island");
+  assert.ok(appliedEval.document.pages[0].children[0]?.fallback?.[0]?.vectorPayload?.includes("<svg"));
+  console.log(`[pack-and-verify] cad_eval (applyPluginDocumentOps): applied=${appliedEval.appliedCount}, vector_island=OK`);
 
   // Test HLR projection & cad_sheet compilation (vector_island + CMYK colorMappings + fallbacks)
   const compiled = await nodeHost.compilePluginNode("heybiubiu.cad", {

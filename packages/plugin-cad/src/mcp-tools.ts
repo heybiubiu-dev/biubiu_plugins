@@ -9,16 +9,24 @@ import {
   sortFeatureTimeline,
   verifyCadDocument,
 } from "@heybiubiu/cad-dsl";
-import { lowerDrawing, lowerSketch, sketchSection } from "./lower-2d.js";
+import { lowerDrawing, lowerSketchWithSolve, sketchSection } from "./lower-2d.js";
+import {
+  cadSolidViewCompiler,
+  compileSheetToResult,
+  wrapCompiledFallback,
+} from "./compilers.js";
 import { utf8ByteLength } from "./svg-render.js";
 import { tCad } from "./i18n.js";
 import { getTier2AdapterIfVerified, getTier2Status } from "./tier2-bridge.js";
 import {
   DEFAULT_CAD_CMYK_COLOR_MAPPINGS,
+  type CadEntity2D,
   type CadImportDiagnostic,
   type CadMesh3D,
+  type CadSketchSolveSummary,
   sheetOptions, sheetDimensions,
   type CadStandard,
+  type CadViewKind,
 } from "./types.js";
 import {
   assertValidSolid,
@@ -128,6 +136,419 @@ function invalidTimeline(features: Feature[]) {
     : invalidInput();
 }
 
+const ISO_5455_SCALES = [5, 2, 1, 0.5, 0.2, 0.1, 0.05] as const;
+
+export interface DraftingBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export interface DraftingViewLayout {
+  view: CadViewKind;
+  sourceFeatureId?: string;
+  centerX: number;
+  centerY: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  scale: number;
+  labelBox?: DraftingBox;
+}
+
+export interface DraftingWarning {
+  code:
+    | "ANNOTATION_HITS_VIEW_LABEL"
+    | "ANNOTATION_COLLISION"
+    | "ANNOTATION_OVERLAPS_GEOMETRY"
+    | "PROJECTION_LAYOUT_MISMATCH"
+    | "NON_STANDARD_SCALE"
+    | "VIEW_OVERLAP"
+    | "UNCONSTRAINED_SKETCH"
+    | "DIAMETER_ANCHOR_HALF_SPAN"
+    | "ANNOTATION_OUT_OF_BOUNDS"
+    | "AUTO_SCALED_TO_FIT";
+  severity: "warn";
+  message: string;
+  ids?: string[];
+}
+
+function boxesOverlap(a: DraftingBox, b: DraftingBox, pad = 0): boolean {
+  return (
+    a.minX - pad < b.maxX &&
+    b.minX - pad < a.maxX &&
+    a.minY - pad < b.maxY &&
+    b.minY - pad < a.maxY
+  );
+}
+
+function segmentIntersectsBox(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  box: DraftingBox,
+): boolean {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  let t0 = 0;
+  let t1 = 1;
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-9) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  return (
+    clip(-dx, x1 - box.minX) &&
+    clip(dx, box.maxX - x1) &&
+    clip(-dy, y1 - box.minY) &&
+    clip(dy, box.maxY - y1) &&
+    t0 <= t1
+  );
+}
+
+function estimateDimTextBox(e: CadEntity2D): DraftingBox | null {
+  if (
+    e.kind !== "dimension" ||
+    typeof e.x1 !== "number" ||
+    typeof e.y1 !== "number" ||
+    typeof e.x2 !== "number" ||
+    typeof e.y2 !== "number"
+  ) {
+    return null;
+  }
+  const x = e.textAt?.x ?? (e.x1 + e.x2) * 0.5;
+  const y = e.textAt?.y ?? (e.y1 + e.y2) * 0.5;
+  const fontSize = e.heightMm ?? 3.5;
+  const sampleVal = typeof e.measurement === "number" && Number.isFinite(e.measurement)
+    ? Number(e.measurement.toFixed(2)).toString()
+    : "00";
+  const formatted = e.dimKind === "angular" ? `${sampleVal}°`
+    : e.dimKind === "radius" ? `R${sampleVal}`
+    : e.dimKind === "diameter" ? `Ø${sampleVal}`
+    : sampleVal;
+  const label = (e.text ?? "<>").replaceAll("<>", formatted);
+  let estW = 0;
+  for (const ch of label) {
+    estW += ch.charCodeAt(0) > 0x7f ? fontSize * 0.92 : fontSize * 0.62;
+  }
+  const w = Math.max(fontSize * 1.4, estW + fontSize * 0.5);
+  const h = fontSize * 1.32;
+  return { minX: x - w * 0.5, minY: y - h * 0.5, maxX: x + w * 0.5, maxY: y + h * 0.5 };
+}
+
+function collectGdtFrameBoxes(entities: ReadonlyArray<CadEntity2D>): Array<{ id: string; box: DraftingBox }> {
+  const byId = new Map<string, DraftingBox>();
+  const expand = (id: string, px: number, py: number) => {
+    const cur = byId.get(id);
+    if (!cur) byId.set(id, { minX: px, minY: py, maxX: px, maxY: py });
+    else {
+      cur.minX = Math.min(cur.minX, px);
+      cur.minY = Math.min(cur.minY, py);
+      cur.maxX = Math.max(cur.maxX, px);
+      cur.maxY = Math.max(cur.maxY, py);
+    }
+  };
+  const gdtPartRe = /^(.+)\.(l\d+|t\d+|datumBox|datumText|datumStem|datumFrameTri)$/;
+  const groupLines = new Map<string, Array<{ x1: number; y1: number; x2: number; y2: number }>>();
+  for (const e of entities) {
+    if (typeof e.id !== "string") continue;
+    const m = gdtPartRe.exec(e.id);
+    if (!m) continue;
+    const gid = m[1]!;
+    const suffix = m[2]!;
+    if (suffix === "datumBox" || suffix === "datumFrameTri") {
+      for (const p of e.points ?? []) expand(gid, p.x, p.y);
+    } else if (suffix === "datumStem" && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+      expand(gid, e.x1, e.y1);
+      expand(gid, e.x2, e.y2);
+    } else if (suffix.startsWith("l") && e.kind === "line" && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+      const list = groupLines.get(gid) ?? [];
+      list.push({ x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2 });
+      groupLines.set(gid, list);
+    }
+  }
+  for (const [gid, segs] of groupLines) {
+    const first = segs[0];
+    if (!first) continue;
+    const frameTop = Math.min(first.y1, first.y2);
+    const frameBot = Math.max(first.y1, first.y2);
+    for (const s of segs) {
+      const isFrameHoriz = Math.abs(s.y1 - s.y2) < 1e-6 && (Math.abs(s.y1 - frameTop) < 1e-6 || Math.abs(s.y1 - frameBot) < 1e-6);
+      const isFrameVert = Math.abs(s.x1 - s.x2) < 1e-6 && Math.abs(Math.min(s.y1, s.y2) - frameTop) < 1e-6 && Math.abs(Math.max(s.y1, s.y2) - frameBot) < 1e-6;
+      if (isFrameHoriz || isFrameVert) {
+        expand(gid, s.x1, s.y1);
+        expand(gid, s.x2, s.y2);
+      }
+    }
+  }
+  return [...byId.entries()].map(([id, box]) => ({ id, box }));
+}
+
+export function auditDraftingLayout(input: {
+  entities: ReadonlyArray<CadEntity2D>;
+  viewLayouts: ReadonlyArray<DraftingViewLayout>;
+  titleBlockBox?: DraftingBox;
+  standard: CadStandard;
+  sheetScale: number;
+  sketchCount: number;
+  sketchSolveCount: number;
+  hasSolid: boolean;
+  sheetWidthMm?: number;
+  sheetHeightMm?: number;
+  docUnit?: string;
+}): DraftingWarning[] {
+  const warnings: DraftingWarning[] = [];
+  if (input.sketchCount > 0 && input.sketchSolveCount === 0) {
+    warnings.push({
+      code: "UNCONSTRAINED_SKETCH",
+      severity: "warn",
+      message: `${input.sketchCount} sketch(es) have no solver constraints; add minimal constrain rules to verify DOF 0.`,
+    });
+  }
+  if (Number.isFinite(input.sheetScale) && input.sheetScale > 0) {
+    const isStd = ISO_5455_SCALES.some((s) => Math.abs(input.sheetScale - s) / s <= 0.01);
+    if (!isStd) {
+      const nearest = ISO_5455_SCALES.reduce((best, s) =>
+        Math.abs(Math.log(input.sheetScale / s)) < Math.abs(Math.log(input.sheetScale / best)) ? s : best,
+      );
+      warnings.push({
+        code: "NON_STANDARD_SCALE",
+        severity: "warn",
+        message: `Scale ${Number(input.sheetScale.toFixed(4))} is not an ISO 5455 standard ratio; use nearest standard scale ${nearest}.`,
+      });
+    }
+  }
+
+  if (!input.hasSolid || input.viewLayouts.length === 0) {
+    const circles = input.entities.filter(
+      (e): e is CadEntity2D & { cx: number; cy: number; r: number } =>
+        e.kind === "circle" && typeof e.cx === "number" && typeof e.cy === "number" && typeof e.r === "number",
+    );
+    for (const e of input.entities) {
+      if (
+        e.kind !== "dimension" ||
+        e.dimKind !== "diameter" ||
+        typeof e.x1 !== "number" ||
+        typeof e.y1 !== "number" ||
+        typeof e.x2 !== "number" ||
+        typeof e.y2 !== "number"
+      ) {
+        continue;
+      }
+      const span = Math.hypot(e.x2 - e.x1, e.y2 - e.y1);
+      const hitHalf = circles.find((c) => {
+        const d1 = Math.hypot(e.x1! - c.cx, e.y1! - c.cy);
+        const d2 = Math.hypot(e.x2! - c.cx, e.y2! - c.cy);
+        return (d1 <= 0.5 || d2 <= 0.5) && Math.abs(span - c.r) <= 0.5;
+      });
+      if (hitHalf) {
+        warnings.push({
+          code: "DIAMETER_ANCHOR_HALF_SPAN",
+          severity: "warn",
+          message: `Diameter "${e.id ?? "dim"}" anchors appear to connect circle center to rim (span=${span.toFixed(2)} ≈ radius ${hitHalf.r.toFixed(2)}). Pass TWO OPPOSITE rim points [(cx-r,cy),(cx+r,cy)] so Ø prints full diameter ${(hitHalf.r * 2).toFixed(2)}.`,
+          ids: [e.id ?? "dim"],
+        });
+      }
+    }
+    return warnings;
+  }
+
+  for (const e of input.entities) {
+    if (
+      e.kind !== "dimension" ||
+      e.dimKind !== "diameter" ||
+      typeof e.x1 !== "number" ||
+      typeof e.y1 !== "number" ||
+      typeof e.x2 !== "number" ||
+      typeof e.y2 !== "number"
+    ) {
+      continue;
+    }
+    const span = Math.hypot(e.x2 - e.x1, e.y2 - e.y1);
+    if (span < 1.0) continue;
+    const hitCenter = input.viewLayouts.find((vl) => {
+      const d1 = Math.hypot(e.x1! - vl.centerX, e.y1! - vl.centerY);
+      const d2 = Math.hypot(e.x2! - vl.centerX, e.y2! - vl.centerY);
+      return (d1 <= 0.5 && d2 >= 1.0) || (d2 <= 0.5 && d1 >= 1.0);
+    });
+    if (hitCenter) {
+      warnings.push({
+        code: "DIAMETER_ANCHOR_HALF_SPAN",
+        severity: "warn",
+        message: `Diameter "${e.id ?? "dim"}" has an anchor at "${hitCenter.view.toUpperCase()}" view center (span=${span.toFixed(2)}). Pass TWO OPPOSITE rim points [(cx-r,cy),(cx+r,cy)] instead of (center, rim) so Ø prints full diameter.`,
+        ids: [e.id ?? "dim", hitCenter.view],
+      });
+    }
+  }
+
+  for (let i = 0; i < input.viewLayouts.length; i += 1) {
+    const a = input.viewLayouts[i]!;
+    for (let j = i + 1; j < input.viewLayouts.length; j += 1) {
+      const b = input.viewLayouts[j]!;
+      if (boxesOverlap(a, b)) {
+        warnings.push({
+          code: "VIEW_OVERLAP",
+          severity: "warn",
+          message: `Views "${a.view}" and "${b.view}" overlap in paper space; use a smaller ISO 5455 scale or larger sheet.`,
+          ids: [a.view, b.view],
+        });
+      }
+    }
+  }
+
+  const isThirdAngle = input.standard === "ASME";
+  const front = input.viewLayouts.find((v) => v.view === "front");
+  const top = input.viewLayouts.find((v) => v.view === "top");
+  const right = input.viewLayouts.find((v) => v.view === "right");
+  if (front && top) {
+    const topOk = isThirdAngle ? top.centerY < front.centerY : top.centerY > front.centerY;
+    if (!topOk) {
+      warnings.push({
+        code: "PROJECTION_LAYOUT_MISMATCH",
+        severity: "warn",
+        message: isThirdAngle
+          ? "ASME third-angle requires TOP above FRONT; omit origins= for automatic placement."
+          : `${input.standard} first-angle requires TOP below FRONT; omit origins= for automatic placement.`,
+        ids: ["front", "top"],
+      });
+    }
+  }
+  if (front && right) {
+    const rightOk = isThirdAngle ? right.centerX > front.centerX : right.centerX < front.centerX;
+    if (!rightOk) {
+      warnings.push({
+        code: "PROJECTION_LAYOUT_MISMATCH",
+        severity: "warn",
+        message: isThirdAngle
+          ? "ASME third-angle requires RIGHT to the right of FRONT; omit origins= for automatic placement."
+          : `${input.standard} first-angle requires RIGHT to the left of FRONT; omit origins= for automatic placement.`,
+        ids: ["front", "right"],
+      });
+    }
+  }
+
+  const annBoxes: Array<{ id: string; box: DraftingBox; isDim: boolean; leader?: [number, number, number, number] }> = [];
+  for (const e of input.entities) {
+    const box = estimateDimTextBox(e);
+    if (!box) continue;
+    let leader: [number, number, number, number] | undefined;
+    if ((e.dimKind === "diameter" || e.dimKind === "radius") && e.textAt && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+      let ax = e.x2;
+      let ay = e.y2;
+      if (e.dimKind === "diameter") {
+        const d1 = Math.hypot(e.textAt.x - e.x1, e.textAt.y - e.y1);
+        const d2 = Math.hypot(e.textAt.x - e.x2, e.textAt.y - e.y2);
+        if (d1 < d2) {
+          ax = e.x1;
+          ay = e.y1;
+        }
+      }
+      leader = [ax, ay, e.textAt.x, e.textAt.y];
+    }
+    annBoxes.push({ id: e.id ?? "dim", box, isDim: true, ...(leader ? { leader } : {}) });
+  }
+  for (const g of collectGdtFrameBoxes(input.entities)) {
+    annBoxes.push({ id: g.id, box: g.box, isDim: false });
+  }
+
+  for (const ann of annBoxes) {
+    if (
+      typeof input.sheetWidthMm === "number" &&
+      typeof input.sheetHeightMm === "number" &&
+      input.sheetWidthMm > 24 &&
+      input.sheetHeightMm > 24
+    ) {
+      const innerMin = 12;
+      const innerMaxX = input.sheetWidthMm - 12;
+      const innerMaxY = input.sheetHeightMm - 12;
+      if (
+        ann.box.minX < innerMin ||
+        ann.box.maxX > innerMaxX ||
+        ann.box.minY < innerMin ||
+        ann.box.maxY > innerMaxY
+      ) {
+        const unitHint =
+          input.docUnit && input.docUnit !== "mm"
+            ? ` Document declares unit ${input.docUnit}, so bare dimension/gdt coordinates are scaled from ${input.docUnit} to mm; declare unit mm at top with param ... unit=${input.docUnit} (or divide sheet-mm coords by the unit factor).`
+            : " Move textAt/at inside the inner drawing border [12..W-12, 12..H-12].";
+        warnings.push({
+          code: "ANNOTATION_OUT_OF_BOUNDS",
+          severity: "warn",
+          message: `Annotation "${ann.id}" falls outside sheet inner border (${input.sheetWidthMm}x${input.sheetHeightMm} mm).${unitHint}`,
+          ids: [ann.id],
+        });
+      }
+    }
+    for (const vl of input.viewLayouts) {
+      if (vl.labelBox) {
+        const hitBox = boxesOverlap(ann.box, vl.labelBox, 0.3);
+        const hitLeader = ann.leader
+          ? segmentIntersectsBox(ann.leader[0], ann.leader[1], ann.leader[2], ann.leader[3], vl.labelBox)
+          : false;
+        if (hitBox || hitLeader) {
+          warnings.push({
+            code: "ANNOTATION_HITS_VIEW_LABEL",
+            severity: "warn",
+            message: `Annotation "${ann.id}" overlaps view label "${vl.view.toUpperCase()}"; move textAt/at at least 12 mm away.`,
+            ids: [ann.id, vl.view],
+          });
+        }
+      }
+      if (ann.isDim) {
+        const shrunk: DraftingBox = {
+          minX: vl.minX + 1.5,
+          minY: vl.minY + 1.5,
+          maxX: vl.maxX - 1.5,
+          maxY: vl.maxY - 1.5,
+        };
+        if (shrunk.minX < shrunk.maxX && shrunk.minY < shrunk.maxY && boxesOverlap(ann.box, shrunk)) {
+          warnings.push({
+            code: "ANNOTATION_OVERLAPS_GEOMETRY",
+            severity: "warn",
+            message: `Dimension "${ann.id}" overlaps "${vl.view.toUpperCase()}" view contour; place textAt outside the part outline.`,
+            ids: [ann.id, vl.view],
+          });
+        }
+      }
+    }
+    if (input.titleBlockBox && boxesOverlap(ann.box, input.titleBlockBox, 0.5)) {
+      warnings.push({
+        code: "ANNOTATION_COLLISION",
+        severity: "warn",
+        message: `Annotation "${ann.id}" overlaps title block; shift clear of titleBlockBox.`,
+        ids: [ann.id, "titleBlock"],
+      });
+    }
+  }
+
+  for (let i = 0; i < annBoxes.length; i += 1) {
+    const a = annBoxes[i]!;
+    for (let j = i + 1; j < annBoxes.length; j += 1) {
+      const b = annBoxes[j]!;
+      if (boxesOverlap(a.box, b.box, 0.2)) {
+        warnings.push({
+          code: "ANNOTATION_COLLISION",
+          severity: "warn",
+          message: `Annotations "${a.id}" and "${b.id}" overlap; stagger textAt/at coordinates.`,
+          ids: [a.id, b.id],
+        });
+      }
+    }
+  }
+
+  return warnings;
+}
+
 let evalPartCounter = 0;
 
 export const cadEvalTool: PluginMcpToolHandler = {
@@ -177,7 +598,23 @@ export const cadEvalTool: PluginMcpToolHandler = {
         return { result: { ok: false, stage: "verify", verification, code: diagnostics[0]!.code,
           error: diagnostics[0]!.message, diagnostics } };
       }
-      return { result: { ok: false, stage: "verify", verification } };
+      const allIssues = [
+        ...(verification.issues ?? []),
+        ...(verification.layer1?.issues ?? []),
+        ...(verification.layer2?.issues ?? []),
+      ];
+      const summary = allIssues
+        .slice(0, 4)
+        .map((i) => `${i.code}: ${i.message}`)
+        .join("; ");
+      return {
+        result: {
+          ok: false,
+          stage: "verify",
+          ...(summary ? { error: summary } : {}),
+          verification,
+        },
+      };
     }
     const diagnostics: CadImportDiagnostic[] = [];
     const tier2Info = detectTier2Promotion(verification.healedDocument);
@@ -185,7 +622,8 @@ export const cadEvalTool: PluginMcpToolHandler = {
     let solid: CadMesh3D | null = null;
     const timeline = verification.healedDocument.features as Array<Record<string, unknown>>;
     const doc = verification.healedDocument as unknown as CadDocumentAst;
-    const solved = new Map<string, ReturnType<typeof lowerSketch>>();
+    const solved = new Map<string, ReturnType<typeof lowerSketchWithSolve>["entities"]>();
+    const sketchSolves: CadSketchSolveSummary[] = [];
     const byId = new Map(timeline.map((f) => [f.id, f]));
     const numericVars = extractVariablesMap(verification.evaluatedVariables);
     const consumedSketches = new Set<string>();
@@ -223,13 +661,38 @@ export const cadEvalTool: PluginMcpToolHandler = {
         const sketch = section(body.sketchId);
         if (kind === "extrude") {
           const loop = sketch.profile();
+          // Preserve pure unit-safe variable references (0, $var, -$var) on unconstrained closed
+          // polylines so editing props.variables updates the solid parametrically without re-parsing.
+          const rawSk = doc.sketches.find(sk => sk.id === body.sketchId);
+          const rawOnly = rawSk && rawSk.constraints.length === 0 && rawSk.entities.length === 1
+            ? rawSk.entities[0]
+            : undefined;
+          const isPureRef = (v: unknown): v is number | string =>
+            (typeof v === "number" && v === 0) ||
+            (typeof v === "string" && /^\s*[+-]?\s*\$[A-Za-z_][A-Za-z0-9_]*\s*$/.test(v));
+          const negateRef = (v: number | string): number | string => {
+            if (typeof v === "number") return v === 0 ? 0 : -v;
+            const trimmed = v.trim();
+            if (trimmed.startsWith("-")) return trimmed.slice(1).trim();
+            if (trimmed.startsWith("+")) return "-" + trimmed.slice(1).trim();
+            return "-" + trimmed;
+          };
+          const canPreserveSymbolic =
+            rawOnly?.kind === "polyline" &&
+            rawOnly.closed === true &&
+            rawOnly.vertices.length >= 3 &&
+            rawOnly.vertices.length === loop.length &&
+            rawOnly.vertices.every(v => v.bulge === undefined && isPureRef(v.x) && isPureRef(v.y)) &&
+            rawOnly.vertices.some(v => typeof v.x === "string" || typeof v.y === "string");
           body.z0 = body.z0 ?? sketch.offset;
           // Extrude in local +Z, then place the solid along the positive
           // missing coordinate. Compensate the in-plane axis flip before rotating.
           if (sketch.plane === "XZ" || sketch.plane === "YZ") {
             const xz = sketch.plane === "XZ";
             const project = (x: number, y: number) => xz ? [x, -y] : [-y, x];
-            body.outer = loop.map(({ x, y }) => project(x, y));
+            body.outer = canPreserveSymbolic && rawOnly?.kind === "polyline"
+              ? rawOnly.vertices.map(v => xz ? [v.x, negateRef(v.y)] : [negateRef(v.y), v.x])
+              : loop.map(({ x, y }) => project(x, y));
             if (body.holes !== undefined) {
               body.holes = resolveExtrudeHoles(body.holes, numericVars)
                 .map(hole => hole.map(([x, y]) => project(x, y)));
@@ -242,7 +705,9 @@ export const cadEvalTool: PluginMcpToolHandler = {
               ...(typeof operation === "string" && { operation }),
             };
           }
-          body.outer = loop;
+          body.outer = canPreserveSymbolic && rawOnly?.kind === "polyline"
+            ? rawOnly.vertices.map(v => [v.x, v.y])
+            : loop;
         } else if (kind === "revolve") {
           body.profileRz = sketch.profile().map(({x,y}) => [x,y+sketch.offset]);
         } else if (kind === "sweep") {
@@ -253,7 +718,11 @@ export const cadEvalTool: PluginMcpToolHandler = {
       return body;
     }
     try {
-      for (const sk of doc.sketches) solved.set(sk.id, lowerSketch(sk,numericVars));
+      for (const sk of doc.sketches) {
+        const res = lowerSketchWithSolve(sk, numericVars);
+        solved.set(sk.id, res.entities);
+        if (res.solve) sketchSolves.push(res.solve);
+      }
       // Persist each definition exactly once. Only sketch profiles are lowered
       // here; all solid references remain editable edges in the ordered timeline.
       for (const id of verification.featureOrder) features.push(resolveProfiles(byId.get(id)!));
@@ -283,61 +752,245 @@ export const cadEvalTool: PluginMcpToolHandler = {
     const evalPartId = `${baseId}#${++evalPartCounter}`;
     const ops: Array<Record<string, unknown>> = [];
     const changes: string[] = [];
+    let primaryViewLayouts: DraftingViewLayout[] = [];
+    let primaryTitleBlockBox: { minX: number; minY: number; maxX: number; maxY: number } | undefined;
+    const draftingWarnings: DraftingWarning[] = [];
     let x = 0;
     for (const [index, sheet] of sheets.entries()) {
+      let sheetScale = parseScaleRatio(sheet.scale ?? 1);
+      let scaleRatio = 1 / sheetScale;
       let entities;
       try {
-        entities = lowerDrawing(doc, numericVars, solid ? consumedSketches : undefined, sheet.id, solved);
+        entities = lowerDrawing(doc, numericVars, solid ? consumedSketches : undefined, sheet.id, solved, solid ? scaleRatio : 1);
       } catch (err) {
         return { result: { ok: false, stage: "sketch", error: String(err) } };
       }
       const viewSpecs = sheet.views?.map(v => ({
         kind:v.kind, originMm:v.originMm, showHiddenLines:v.showHiddenLines,
         ...(v.sourceFeatureId !== undefined && { sourceFeatureId:v.sourceFeatureId }),
+        ...(v.label !== undefined && { label:v.label }),
         showCenterlines:v.showCenterlines ?? v.showCenterLines,
         ...(v.scale !== undefined && { scaleRatio:1 / parseScaleRatio(v.scale) }),
       }));
       const options = sheetOptions({ sheetSize:sheet.size, orientation:sheet.orientation, viewSpecs });
       if (!options) return { result: { ok:false, stage:"verify", error:"INVALID_SHEET" } };
       const standard = asStandard(sheet.standard ?? doc.standard);
-      const title = doc.title ?? sheet.name ?? tCad("sheet.title_default", undefined, locale);
-      const scaleRatio = 1 / parseScaleRatio(sheet.scale ?? 1);
+      const title =
+        sheet.titleBlock?.title?.trim() ||
+        doc.title?.trim() ||
+        sheet.name?.trim() ||
+        tCad("sheet.title_default", undefined, locale);
       const sheetNumber = sheet.titleBlock?.partNumber ?? "CAD-" + String(index+1).padStart(3,"0");
+      const material = sheet.titleBlock?.material?.trim() || undefined;
       for (const { sourceFeatureId: id } of viewSpecs ?? []) {
         if (id === undefined) continue;
         if (!featureBodies?.[id] || verificationInput !== ast) {
           return { result: { ok:false, stage:"verify", code:"VIEW_MISSING_SOURCE" } };
         }
       }
-      const params = { ...options, standard, title, scaleRatio, sheetNumber, variables:numericVars,
+      const tier2Status = getTier2Status(locale);
+      const t2Label = tier2Status.available ? "T2 OCCT: ready" : "T2 OCCT: absent";
+      let paramsBase = { ...options, standard, title, scaleRatio, sheetNumber,
+        ...(material ? { material } : {}),
+        variables:numericVars,
         showHiddenLines:sheet.showHiddenLines !== false,
         showCenterlines:(sheet.showCenterlines ?? sheet.showCenterLines) !== false };
-      let localDiagnostics: CadImportDiagnostic[];
+      let projected: ReturnType<typeof projectViewsViaWasm> | null = null;
+      let localDiagnostics: CadImportDiagnostic[] = [];
+      let verificationSummary: string;
+      const summarizeSketches = () => {
+        const totalDof = sketchSolves.reduce((s, sk) => s + sk.dof, 0);
+        const maxRes = sketchSolves.reduce((m, sk) => Math.max(m, sk.maxResidual), 0);
+        const conflicts = sketchSolves.reduce((s, sk) => s + (sk.conflictingConstraintIds?.length ?? 0), 0);
+        const allFull = sketchSolves.every((sk) => sk.status === "fully_constrained");
+        const status = conflicts > 0
+          ? "over_constrained"
+          : allFull
+            ? "fully_constrained"
+            : sketchSolves[0]!.status;
+        return { status, totalDof, maxRes, conflicts };
+      };
+      const buildVerifySummary = (diagCount: number) => {
+        if (solid) {
+          const triCount = Math.floor(solid.indices.length / 3);
+          const line1 = `SOLID: ${solid.isWatertight ? "WATERTIGHT" : "OPEN"} | V: ${solid.volumeMm3.toFixed(1)} mm3 | A: ${solid.surfaceAreaMm2.toFixed(1)} mm2 | TRIS: ${triCount}`;
+          let skText: string;
+          if (sketchSolves.length > 0) {
+            const agg = summarizeSketches();
+            const label = sketchSolves.length > 1 ? `SKETCHES(${sketchSolves.length})` : "SKETCH";
+            skText = `${label}: ${agg.status} (DOF ${agg.totalDof}, RES ${agg.maxRes.toExponential(1)}, CONFLICTS ${agg.conflicts})`;
+          } else if (doc.sketches.length === 0) {
+            skText = `PARAMETRIC CSG: ${features.length} features (DOF 0, RES 0.0e+0, CONFLICTS 0)`;
+          } else {
+            skText = `CSG: ${features.length} features (0 conflicts)`;
+          }
+          const line2 = `${skText} | T1: MIT (${t2Label}) | DIAG: ${diagCount}`;
+          return `${line1}\n${line2}`;
+        }
+        if (sketchSolves.length > 0) {
+          const agg = summarizeSketches();
+          const label = sketchSolves.length > 1 ? `SKETCHES(${sketchSolves.length})` : "SKETCH";
+          const line1 = `${label}: ${agg.status} | DOF: ${agg.totalDof} | MAX RES: ${agg.maxRes.toExponential(1)} mm | CONFLICTS: ${agg.conflicts}`;
+          const line2 = `2D DRAWING | ENTITIES: ${entities.length} | T1: MIT (${t2Label}) | DIAG: ${diagCount}`;
+          return `${line1}\n${line2}`;
+        }
+        const line1 = `2D PARAMETRIC SKETCH | ENTITIES: ${entities.length} | CONSTRAINTS: 0 | CONFLICTS: 0`;
+        const line2 = `EXPORT: DXF/DWG ready | T1: MIT (${t2Label}) | DIAG: ${diagCount}`;
+        return `${line1}\n${line2}`;
+      };
+      verificationSummary = buildVerifySummary(0);
+      let params = { ...paramsBase, verificationSummary };
       try {
-        localDiagnostics = solid && hasCadWasm() ? projectViewsViaWasm({solid,features,...params,locale}).diagnostics : [];
+        if (solid && hasCadWasm()) {
+          projected = projectViewsViaWasm({ solid, features, ...params, locale });
+          const hasExplicitOrigins = Boolean(sheet.views?.some(v => v.originMm !== undefined));
+          const hasExplicitViewScales = Boolean(sheet.views?.some(v => v.scale !== undefined));
+          if (
+            !hasExplicitOrigins &&
+            !hasExplicitViewScales &&
+            projected.diagnostics.some(d => d.code === "VIEW_OVERLAPS_VIEW")
+          ) {
+            const origScale = sheetScale;
+            const fitCandidates = [2, 1, 0.5, 0.2, 0.1, 0.05].filter((s) => s < sheetScale - 1e-6);
+            let bestNoOverlap: { scale: number; ratio: number; proj: typeof projected } | null = null;
+            let bestClean: { scale: number; ratio: number; proj: typeof projected } | null = null;
+            for (const candScale of fitCandidates) {
+              const candRatio = 1 / candScale;
+              const candProj = projectViewsViaWasm({ solid, features, ...params, scaleRatio: candRatio, locale });
+              const hasOv = candProj.diagnostics.some((d) => d.code === "VIEW_OVERLAPS_VIEW");
+              const hasEx = candProj.diagnostics.some((d) => d.code === "VIEW_EXCEEDS_CELL");
+              if (!hasOv && !bestNoOverlap) bestNoOverlap = { scale: candScale, ratio: candRatio, proj: candProj };
+              if (!hasOv && !hasEx) {
+                bestClean = { scale: candScale, ratio: candRatio, proj: candProj };
+                break;
+              }
+            }
+            const chosen = bestClean ?? bestNoOverlap;
+            if (chosen) {
+              sheetScale = chosen.scale;
+              scaleRatio = chosen.ratio;
+              paramsBase = { ...paramsBase, scaleRatio };
+              verificationSummary = buildVerifySummary(chosen.proj.diagnostics.length);
+              params = { ...paramsBase, verificationSummary };
+              projected = projectViewsViaWasm({ solid, features, ...params, locale });
+              entities = lowerDrawing(doc, numericVars, solid ? consumedSketches : undefined, sheet.id, solved, scaleRatio);
+              draftingWarnings.push({
+                code: "AUTO_SCALED_TO_FIT",
+                severity: "warn",
+                message: `Views overlapped at scale=${Number(origScale.toFixed(4))}; auto-scaled sheet to ISO 5455 scale=${chosen.scale} (${chosen.scale >= 1 ? `${chosen.scale}:1` : `1:${Math.round(1 / chosen.scale)}`}). Pass scale=${chosen.scale} in sourceCode on Pass 2.`,
+              });
+            }
+          }
+          localDiagnostics = hasExplicitOrigins
+            ? projected.diagnostics.map(d =>
+                d.code === "VIEW_EXCEEDS_CELL"
+                  ? {
+                      ...d,
+                      message:
+                        `${d.message} (Note: origins=[(cx,cy)] specifies view centers, not top-left corners; omit origins= for automatic 2x2 grid placement.)`,
+                    }
+                  : d,
+              )
+            : projected.diagnostics;
+          if (localDiagnostics.length > 0) {
+            verificationSummary = buildVerifySummary(localDiagnostics.length);
+            params = { ...paramsBase, verificationSummary };
+            projected = projectViewsViaWasm({ solid, features, ...params, locale });
+          }
+        }
       } catch (err) {
         return { result: { ok:false, stage:"project", error:String(err) } };
       }
       diagnostics.push(...localDiagnostics);
+      const sourceText = typeof input.sourceCode === "string" ? input.sourceCode : JSON.stringify(ast);
       const props = compactProps({
         ...params, partId:evalPartId, units:"mm", ...(entities.length && { entities }), features,
+        ...(sketchSolves.length && { sketchSolves }),
         colorMappings:DEFAULT_CAD_CMYK_COLOR_MAPPINGS, diagnostics:localDiagnostics,
-        sourceCode:typeof input.sourceCode === "string" ? input.sourceCode : JSON.stringify(ast),
+        sourceCode: sourceText,
       }, "solid", solid);
       if (!props) return propsTooLarge();
-      ops.push({ type:"insert_plugin_node", id:index ? baseId+"_"+(index+1) : baseId,
-        pluginId:"heybiubiu.cad", nodeType:"cad_sheet", x, y:0, props });
+      const [sheetW, sheetH] = sheetDimensions(options.sheetSize, options.orientation);
+      const tbScale = Math.min(1.45, Math.max(1.0, Math.sqrt(sheetW / 297)));
+      const tbW = Math.min(Math.round(156 * tbScale), sheetW - 28);
+      const tbH = Math.round(34 * tbScale);
+      const sheetTitleBlockBox: DraftingBox = {
+        minX: Number((sheetW - 12 - tbW).toFixed(2)),
+        minY: Number((sheetH - 12 - tbH).toFixed(2)),
+        maxX: Number((sheetW - 12).toFixed(2)),
+        maxY: Number((sheetH - 12).toFixed(2)),
+      };
+      const sheetViewLayouts = projected?.viewLayouts ?? [];
+      if (index === 0) {
+        primaryViewLayouts = sheetViewLayouts;
+        primaryTitleBlockBox = sheetTitleBlockBox;
+      }
+      draftingWarnings.push(
+        ...auditDraftingLayout({
+          entities,
+          viewLayouts: sheetViewLayouts,
+          titleBlockBox: sheetTitleBlockBox,
+          standard,
+          sheetScale,
+          sketchCount: doc.sketches.length,
+          sketchSolveCount: sketchSolves.length,
+          hasSolid: Boolean(solid),
+          sheetWidthMm: sheetW,
+          sheetHeightMm: sheetH,
+          docUnit: String(ast.unit ?? "mm"),
+        }),
+      );
+      const nodeId = index ? baseId + "_" + (index + 1) : baseId;
+      const compiledSheet = compileSheetToResult(
+        {
+          ...(props as Parameters<typeof compileSheetToResult>[0]),
+          ctbProfile: "monochrome-cmyk",
+          ...(entities.length ? { entities } : {}),
+          ...(solid ? { solid } : {}),
+        },
+        sourceText,
+        projected,
+      );
+      const fallback = wrapCompiledFallback(
+        nodeId,
+        title,
+        "heybiubiu.cad",
+        compiledSheet,
+        { width: sheetW, height: sheetH },
+      );
+      ops.push({
+        type: "append_node",
+        node: {
+          id: nodeId,
+          type: "plugin_node",
+          name: title,
+          pluginId: "heybiubiu.cad",
+          nodeType: "cad_sheet",
+          propsVersion: 1,
+          x,
+          y: 0,
+          width: sheetW,
+          height: sheetH,
+          props,
+          fallback,
+        },
+      });
       changes.push(`Evaluated CAD sheet "${title}" (${standard} ${options.sheetSize})`);
-      x += sheetDimensions(options.sheetSize, options.orientation)[0] + 40;
+      x += sheetW + 40;
     }
+    const nodeIds = ops.map(o => String((o.node as Record<string, unknown>).id));
     return {
       result: {
         ok: true,
-        nodeId: ops[0]!.id,
-        nodeIds: ops.map(o => o.id),
+        nodeId: nodeIds[0]!,
+        nodeIds,
         verification,
         tier2Promotion: tier2Info,
         diagnostics,
+        ...(draftingWarnings.length ? { draftingWarnings } : {}),
+        ...(primaryViewLayouts.length ? { viewLayouts: primaryViewLayouts } : {}),
+        ...(primaryTitleBlockBox ? { titleBlockBox: primaryTitleBlockBox } : {}),
+        ...(sketchSolves.length ? { sketchSolves } : {}),
         ...(solid
           ? {
               solidMetrics: {
@@ -496,7 +1149,7 @@ export const cadBuildSolidTool: PluginMcpToolHandler = {
     if (!isRecord(input) || !Array.isArray(input.features) || !input.features.length ||
         !input.features.every(f => isRecord(f) && (f.op !== undefined || f.kind !== undefined) &&
           (f.op === undefined || nonblank(f.op)) && (f.kind === undefined || nonblank(f.kind))) ||
-        !validStrings(input,"name","locale") ||
+        !validStrings(input,"name","locale","nodeId") ||
         (input.variables !== undefined && (!isRecord(input.variables) || !Object.keys(input.variables).every(isValidVariableName))) ||
         (input.tierPreference !== undefined && input.tierPreference !== "auto" &&
          input.tierPreference !== "tier1-mit" && input.tierPreference !== "tier2-occt")) return invalidInput();
@@ -590,15 +1243,65 @@ export const cadBuildSolidTool: PluginMcpToolHandler = {
       return { result: { ok: false, stage: "build", error: String(err) } };
     }
 
-    function insertSolid(solid: CadMesh3D) {
+    async function insertSolid(solid: CadMesh3D) {
       const props = compactProps(baseProps, "mesh", solid);
       if (!props) return propsTooLarge();
+      const nodeId =
+        typeof input.nodeId === "string" && input.nodeId.trim()
+          ? input.nodeId.trim()
+          : `cad_solid_${Date.now()}`;
+      const compiledSolid = await cadSolidViewCompiler.compileGeometry({
+        props: {
+          name: baseProps.name,
+          units: "mm",
+          viewMode: "iso",
+          projection: "perspective",
+          showEdges: true,
+          tierPreference,
+          features,
+          variables,
+          mesh: solid,
+        },
+        bounds: { x: 0, y: 0, width: 360, height: 280, rotation: 0 },
+        unitSystem: {
+          unit: "mm",
+          scaleRatio: 1,
+          toWorldPx: (v) => v,
+          fromWorldPx: (v) => v,
+          formatLength: (v) => `${v} mm`,
+          formatArea: (v) => `${v} mm²`,
+        },
+        resolveVariable: () => undefined,
+      });
+      const fallback = wrapCompiledFallback(
+        nodeId,
+        baseProps.name,
+        "heybiubiu.cad",
+        compiledSolid,
+        { width: 360, height: 280 },
+      );
       return {
-        result: { ok: true, solid, diagnostics, tier2Promotion: promotion },
-        ops: [{
-          type: "insert_plugin_node", pluginId: "heybiubiu.cad", nodeType: "cad_solid_view",
-          x: 0, y: 0, width: 360, height: 280, props,
-        }],
+        result: { ok: true, nodeId, solid, diagnostics, tier2Promotion: promotion },
+        ops: [
+          {
+            type: "append_node",
+            node: {
+              id: nodeId,
+              type: "plugin_node",
+              name: baseProps.name,
+              pluginId: "heybiubiu.cad",
+              nodeType: "cad_solid_view",
+              propsVersion: 1,
+              x: 0,
+              y: 0,
+              width: 360,
+              height: 280,
+              props,
+              fallback,
+            },
+          },
+        ],
+        changes: [`Built 3D CAD solid "${baseProps.name}" (${solid.volumeMm3.toFixed(1)} mm³)`],
       };
     }
   },

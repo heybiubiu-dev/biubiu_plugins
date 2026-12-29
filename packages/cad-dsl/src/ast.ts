@@ -312,7 +312,7 @@ export interface CadTitleBlock {
   readonly projection?: ProjectionAngle;
   readonly sheetIndex?: number;
   readonly sheetCount?: number;
-  readonly bboxMm: BBox2D;
+  readonly bboxMm?: BBox2D;
   readonly customFields?: Readonly<Record<string, string>>;
 }
 

@@ -84,21 +84,31 @@ fn quant_key(p: [f64; 3], inv_eps: f64) -> (i64, i64, i64) {
 /// Welds coincident vertices, drops degenerate triangles, enforces positive outward volume,
 /// and recomputes smooth-or-flat vertex normals.
 pub fn weld_triangles(tris: &[[[f64; 3]; 3]], eps: f64) -> SolidMesh {
-    let inv_eps = 1.0 / eps.max(1e-7);
-    let mut map: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let weld_eps = eps.max(1e-7);
+    let inv_eps = 1.0 / weld_eps;
+    let mut map: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
     let mut positions: Vec<[f64; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
 
     let mut intern = |p: [f64; 3]| -> u32 {
         let k = quant_key(p, inv_eps);
-        if let Some(&id) = map.get(&k) {
-            id
-        } else {
-            let id = positions.len() as u32;
-            positions.push(p);
-            map.insert(k, id);
-            id
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = map.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                        for &id in bucket {
+                            if len3(sub3(p, positions[id as usize])) <= weld_eps {
+                                return id;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        let id = positions.len() as u32;
+        positions.push(p);
+        map.entry(k).or_default().push(id);
+        id
     };
 
     for t in tris {

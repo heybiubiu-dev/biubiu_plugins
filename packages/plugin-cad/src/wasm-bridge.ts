@@ -614,6 +614,9 @@ function lowerTree(rec: Feature, variables: Readonly<Record<string, number>>, lo
     return xyz;
   };
   const coordinates = (value: unknown): unknown => Array.isArray(value) ? value.map(coordinates) : numeric(value);
+  const MAX_PRIMITIVE_SEGMENTS = 128;
+  const clampSegments = (v: number): number =>
+    Number.isFinite(v) && v > MAX_PRIMITIVE_SEGMENTS ? MAX_PRIMITIVE_SEGMENTS : v;
   if (kind === "cone") {
     const rBottom = numeric(rec.rBottom ?? rec.r_bottom);
     const rTop = numeric(rec.rTop ?? rec.r_top);
@@ -622,7 +625,7 @@ function lowerTree(rec: Feature, variables: Readonly<Record<string, number>>, lo
     }
     for (const radius of [rBottom, rTop]) if (radius !== 0) dimension(radius, "radius");
     return { op: "cone", rBottom, rTop, height: dimension(rec.height, "height"),
-      segments: numeric(rec.segments ?? 64), center: vector(rec.center ?? [0, 0, 0]) };
+      segments: clampSegments(numeric(rec.segments ?? 64)), center: vector(rec.center ?? [0, 0, 0]) };
   }
   if (["linearpattern", "linear_pattern", "pattern_linear"].includes(kind)) {
     const target = childOpt(rec.target);
@@ -680,7 +683,7 @@ function lowerTree(rec: Feature, variables: Readonly<Record<string, number>>, lo
         return [Math.max(0,r), numeric(p[1])];
       });
       const target = { op:kind, profileRz, angleDeg:numeric(rec.angleDeg ?? rec.angle_deg ?? rec.angle ?? 360),
-        ...(rec.segments !== undefined && { segments:numeric(rec.segments) }) };
+        ...(rec.segments !== undefined && { segments: clampSegments(numeric(rec.segments)) }) };
       // The kernel revolves in RZ about +Z. Rotate that axis onto the requested direction.
       const [x,y,z] = transformVector(rec.axis ?? [0,0,1], true) as [number,number,number];
       const radial = Math.hypot(x,y);
@@ -707,12 +710,12 @@ function lowerTree(rec: Feature, variables: Readonly<Record<string, number>>, lo
       op: "cylinder",
       radius: dimension(rec.radius, "radius"),
       height: dimension(rec.height, "height"),
-      segments: numeric(rec.segments ?? 24),
+      segments: clampSegments(numeric(rec.segments ?? 24)),
       center: vector(rec.center ?? [0, 0, 0]),
     };
   }
   if (kind === "sphere") {
-    return { op: "sphere", radius: dimension(rec.radius, "radius"), segments: numeric(rec.segments ?? 24),
+    return { op: "sphere", radius: dimension(rec.radius, "radius"), segments: clampSegments(numeric(rec.segments ?? 24)),
       center: vector(rec.center ?? [0, 0, 0]) };
   }
   if (kind === "extrude") {
@@ -1058,6 +1061,8 @@ export function projectViewsViaWasm(req: {
   locale?: string;
   title?: string;
   sheetNumber?: string;
+  material?: string;
+  verificationSummary?: string;
   showHiddenLines?: boolean;
   showCenterlines?: boolean;
   showCenterLines?: boolean;
@@ -1070,6 +1075,20 @@ export function projectViewsViaWasm(req: {
   colorMappings: Record<string, Record<string, unknown>>;
   labelsStaggered: number;
   diagnostics: CadImportDiagnostic[];
+  viewLayouts: Array<{
+    view: CadViewKind;
+    sourceFeatureId?: string;
+    centerX: number;
+    centerY: number;
+    modelCenterX: number;
+    modelCenterY: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    scale: number;
+    labelBox?: { minX: number; minY: number; maxX: number; maxY: number };
+  }>;
 } {
   if (conflictingCenterlines(req) || req.viewSpecs?.some(conflictingCenterlines)) {
     throw new Error("Conflicting attributes: showCenterlines and showCenterLines");
@@ -1113,6 +1132,8 @@ export function projectViewsViaWasm(req: {
     sheet: {
       svg: string;
       viewCells: [number, number, number, number, number][];
+      viewLabelBoxes?: [number, number, number, number][];
+      view_label_boxes?: [number, number, number, number][];
       widthMm: number;
       heightMm: number;
       colorMappings: Record<string, { strokeHex: string; strokeWidthMm: number; spotName?: string; cmyk?: [number, number, number, number] }>;
@@ -1131,6 +1152,9 @@ export function projectViewsViaWasm(req: {
     scaleRatio: req.scaleRatio,
     titleBlockFields: {
       sheetNumber: req.sheetNumber ?? "CAD-001",
+      sheetSize: req.sheetSize,
+      ...(req.material ? { material: req.material } : {}),
+      ...(req.verificationSummary ? { verification: req.verificationSummary } : {}),
       units: "mm",
     },
   });
@@ -1160,12 +1184,44 @@ export function projectViewsViaWasm(req: {
     if (v.strokeHex) colorMappings[v.strokeHex] = spec;
   }
 
+  const rawLabelBoxes = sheetRes.sheet.viewLabelBoxes ?? sheetRes.sheet.view_label_boxes;
+  const viewLayouts = projectedViews.map((pv, index) => {
+    const [cx, cy, mx, my, scale] = sheetRes.sheet.viewCells[index]!;
+    const spec = req.viewSpecs?.[index];
+    const xs = [pv.bboxMin[0], pv.bboxMax[0]].map((vx) => cx + (vx - mx) * scale);
+    const ys = [pv.bboxMin[1], pv.bboxMax[1]].map((vy) => cy - (vy - my) * scale);
+    const lb = rawLabelBoxes?.[index];
+    const labelBox = Array.isArray(lb) && lb.length === 4 && lb.every(Number.isFinite)
+      ? {
+          minX: Number(lb[0]!.toFixed(3)),
+          minY: Number(lb[1]!.toFixed(3)),
+          maxX: Number(lb[2]!.toFixed(3)),
+          maxY: Number(lb[3]!.toFixed(3)),
+        }
+      : undefined;
+    return {
+      view: req.views[index]!,
+      ...(spec?.sourceFeatureId ? { sourceFeatureId: spec.sourceFeatureId } : {}),
+      centerX: Number(cx.toFixed(3)),
+      centerY: Number(cy.toFixed(3)),
+      modelCenterX: Number(mx.toFixed(3)),
+      modelCenterY: Number(my.toFixed(3)),
+      minX: Number(Math.min(...xs).toFixed(3)),
+      maxX: Number(Math.max(...xs).toFixed(3)),
+      minY: Number(Math.min(...ys).toFixed(3)),
+      maxY: Number(Math.max(...ys).toFixed(3)),
+      scale: Number(scale.toFixed(6)),
+      ...(labelBox ? { labelBox } : {}),
+    };
+  });
+
   return {
     svg: sheetRes.sheet.svg,
     views: [...req.views], widthMm, heightMm,
     standard: req.standard,
     colorMappings,
     labelsStaggered: sheetRes.sheet.labelsStaggered,
+    viewLayouts,
     diagnostics: sheetRes.sheet.diagnostics.map(({ code, viewIndex, widthMm, heightMm }) => {
       const messageParams = { view: req.views[viewIndex]!, widthMm, heightMm };
       const messageKey = code === "VIEW_OVERLAPS_VIEW" ? "diag.view_overlap" : "diag.view_overflow";

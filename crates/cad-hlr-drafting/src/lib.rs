@@ -4,10 +4,10 @@
 //! frames, R-Tree label anti-overlap, and millimeter `viewBox` self-contained SVG
 //! emission with layer / CTB / Spot `colorMappings`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use cad_solid3d::mesh::{SolidMesh, cross3, dot3, norm3, sub3};
+use cad_solid3d::mesh::{SolidMesh, cross3, dot3, len3, norm3, sub3};
 use cad_solid3d::builders::section_cut_2d;
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,7 @@ pub fn project_hlr_view(
     let proj_verts: Vec<[f64; 3]> = mesh.positions.iter().copied().map(proj).collect();
 
     let mut face_normals: Vec<[f64; 3]> = Vec::with_capacity(mesh.indices.len());
+    let mut is_sliver: Vec<bool> = Vec::with_capacity(mesh.indices.len());
     let mut rtree_tris: Vec<ProjTri> = Vec::with_capacity(mesh.indices.len());
     let mut edge_faces: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
 
@@ -152,7 +153,15 @@ pub fn project_hlr_view(
         let a3 = mesh.positions[tri[0] as usize];
         let b3 = mesh.positions[tri[1] as usize];
         let c3 = mesh.positions[tri[2] as usize];
-        let n = norm3(cross3(sub3(b3, a3), sub3(c3, a3)));
+        let cr = cross3(sub3(b3, a3), sub3(c3, a3));
+        let twice_area = len3(cr);
+        let e0 = len3(sub3(b3, a3));
+        let e1 = len3(sub3(c3, b3));
+        let e2 = len3(sub3(a3, c3));
+        let longest = e0.max(e1).max(e2).max(1e-12);
+        let alt = twice_area / longest;
+        is_sliver.push(alt < 1e-3 && (alt / longest) < 1e-3);
+        let n = norm3(cr);
         face_normals.push(n);
 
         let pa = proj_verts[tri[0] as usize];
@@ -176,6 +185,32 @@ pub fn project_hlr_view(
         for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             let key = if u < v { (u, v) } else { (v, u) };
             edge_faces.entry(key).or_default().push(fi);
+        }
+    }
+
+    if is_sliver.iter().any(|&s| s) {
+        let mut adj_normal_acc = vec![[0.0_f64; 3]; mesh.indices.len()];
+        for (&(u, v), faces) in &edge_faces {
+            if let [f1, f2] = faces.as_slice() {
+                let s1 = is_sliver[*f1];
+                let s2 = is_sliver[*f2];
+                if s1 != s2 {
+                    let edge_len = len3(sub3(mesh.positions[v as usize], mesh.positions[u as usize]));
+                    let (sliver_idx, neighbor_n) = if s1 {
+                        (*f1, face_normals[*f2])
+                    } else {
+                        (*f2, face_normals[*f1])
+                    };
+                    adj_normal_acc[sliver_idx][0] += neighbor_n[0] * edge_len;
+                    adj_normal_acc[sliver_idx][1] += neighbor_n[1] * edge_len;
+                    adj_normal_acc[sliver_idx][2] += neighbor_n[2] * edge_len;
+                }
+            }
+        }
+        for (fi, acc) in adj_normal_acc.into_iter().enumerate() {
+            if is_sliver[fi] && len3(acc) > 1e-12 {
+                face_normals[fi] = norm3(acc);
+            }
         }
     }
 
@@ -206,7 +241,12 @@ pub fn project_hlr_view(
                 let n1 = face_normals[*f1];
                 let n2 = face_normals[*f2];
                 let sharp = dot3(n1, n2) < crease_cos;
-                let sil = dot3(n1, cam) * dot3(n2, cam) <= 0.0;
+                let d1 = dot3(n1, cam);
+                let d2 = dot3(n2, cam);
+                // Exclude coplanar edge-on interior diagonals while keeping silhouettes of
+                // curved cylinders (including high-segment bores) whose facet normal is orthogonal to the view ray.
+                let non_coplanar = dot3(n1, n2) < 1.0 - 1e-9;
+                let sil = non_coplanar && ((d1 > 1e-6 && d2 <= 1e-6) || (d2 > 1e-6 && d1 <= 1e-6));
                 sharp || sil
             }
             _ => true,
@@ -249,20 +289,141 @@ pub fn project_hlr_view(
         }
     }
 
-    // Centerlines across projected bbox symmetry axes.
+    // Smart engineering centerlines: omit 2D crosshairs on isometric views; on orthographic
+    // views emit symmetry axes only when geometry is actually symmetric, add hole crosshairs
+    // on detected visible circles, and draw a PCD pitch circle when >=3 equal holes share a center.
     let cx = 0.5 * (bmin[0] + bmax[0]);
     let cy = 0.5 * (bmin[1] + bmax[1]);
-    let ext = diag * 0.04;
-    let centerlines = vec![
-        PathSegment2D {
-            start: [bmin[0] - ext, cy],
-            end: [bmax[0] + ext, cy],
-        },
-        PathSegment2D {
-            start: [cx, bmin[1] - ext],
-            end: [cx, bmax[1] + ext],
-        },
-    ];
+    let ext = 2.5_f64.min(diag * 0.03);
+    let mut centerlines = Vec::new();
+    if !matches!(view, ProjectionView::Iso) {
+        let sym_tol = (diag * 0.02).max(0.4);
+        let cell_size = sym_tol.max(0.4);
+        let mut vert_buckets: BTreeMap<(i64, i64), Vec<[f64; 2]>> = BTreeMap::new();
+        // Weight symmetry checks by visible segment length so dense hole chords cannot mask an asymmetric L-wall.
+        let mut weighted_samples: Vec<([f64; 2], f64)> = Vec::with_capacity(visible.len() * 3);
+        let mut total_w = 0.0_f64;
+        for s in &visible {
+            let slen = (s.end[0] - s.start[0]).hypot(s.end[1] - s.start[1]);
+            if slen < 1e-6 {
+                continue;
+            }
+            let w = slen / 3.0;
+            let mid = [0.5 * (s.start[0] + s.end[0]), 0.5 * (s.start[1] + s.end[1])];
+            for p in [s.start, s.end, mid] {
+                let key = ((p[0] / cell_size).floor() as i64, (p[1] / cell_size).floor() as i64);
+                vert_buckets.entry(key).or_default().push(p);
+                weighted_samples.push((p, w));
+                total_w += w;
+            }
+        }
+        let has_near = |qx: f64, qy: f64| -> bool {
+            let bx = (qx / cell_size).floor() as i64;
+            let by = (qy / cell_size).floor() as i64;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(bucket) = vert_buckets.get(&(bx + dx, by + dy)) {
+                        if bucket.iter().any(|p| (p[0] - qx).hypot(p[1] - qy) <= sym_tol) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let x_hit_w: f64 = weighted_samples
+            .iter()
+            .filter(|(p, _)| has_near(2.0 * cx - p[0], p[1]))
+            .map(|(_, w)| *w)
+            .sum();
+        let y_hit_w: f64 = weighted_samples
+            .iter()
+            .filter(|(p, _)| has_near(p[0], 2.0 * cy - p[1]))
+            .map(|(_, w)| *w)
+            .sum();
+        // Require >=92% length-weighted symmetric visible edges (tolerates T-junction splits while rejecting L-profiles).
+        let is_x_sym = total_w > 0.0 && (x_hit_w / total_w) >= 0.92;
+        let is_y_sym = total_w > 0.0 && (y_hit_w / total_w) >= 0.92;
+        if is_y_sym {
+            centerlines.push(PathSegment2D {
+                start: [bmin[0] - ext, cy],
+                end: [bmax[0] + ext, cy],
+            });
+        }
+        if is_x_sym {
+            centerlines.push(PathSegment2D {
+                start: [cx, bmin[1] - ext],
+                end: [cx, bmax[1] + ext],
+            });
+        }
+
+        let circles = detect_visible_circles(&visible);
+        let covered_by_axis = |ox: f64, oy: f64| -> (bool, bool) {
+            (is_y_sym && (oy - cy).abs() <= 0.35, is_x_sym && (ox - cx).abs() <= 0.35)
+        };
+        for &(center, r) in &circles {
+            let (has_h, has_v) = covered_by_axis(center[0], center[1]);
+            let c_ext = r + 2.0;
+            if !has_h {
+                centerlines.push(PathSegment2D {
+                    start: [center[0] - c_ext, center[1]],
+                    end: [center[0] + c_ext, center[1]],
+                });
+            }
+            if !has_v {
+                centerlines.push(PathSegment2D {
+                    start: [center[0], center[1] - c_ext],
+                    end: [center[0], center[1] + c_ext],
+                });
+            }
+        }
+        // Detect >=3 equal-radius holes sharing a common pitch circle around their centroid.
+        let mut used_circle = vec![false; circles.len()];
+        for i in 0..circles.len() {
+            if used_circle[i] {
+                continue;
+            }
+            let r0 = circles[i].1;
+            let group: Vec<usize> = (0..circles.len())
+                .filter(|&j| !used_circle[j] && (circles[j].1 - r0).abs() <= 0.15)
+                .collect();
+            if group.len() >= 3 {
+                let mut px = 0.0;
+                let mut py = 0.0;
+                for &j in &group {
+                    px += circles[j].0[0];
+                    py += circles[j].0[1];
+                }
+                px /= group.len() as f64;
+                py /= group.len() as f64;
+                let dists: Vec<f64> = group
+                    .iter()
+                    .map(|&j| (circles[j].0[0] - px).hypot(circles[j].0[1] - py))
+                    .collect();
+                let r_pcd = dists.iter().sum::<f64>() / dists.len() as f64;
+                // Only emit a PCD pitch circle when it lies inside the projected part bbox
+                // (avoids drawing an oversized circumcircle around 4 corner holes of a rectangular plate).
+                let fits_inside_bbox = px - r_pcd >= bmin[0] - 0.5
+                    && px + r_pcd <= bmax[0] + 0.5
+                    && py - r_pcd >= bmin[1] - 0.5
+                    && py + r_pcd <= bmax[1] + 0.5;
+                if fits_inside_bbox && r_pcd > r0 * 1.5 && dists.iter().all(|&d| (d - r_pcd).abs() <= 0.25) {
+                    for &j in &group {
+                        used_circle[j] = true;
+                    }
+                    let steps = 64usize;
+                    for s in 0..steps {
+                        let a0 = (s as f64) * std::f64::consts::TAU / (steps as f64);
+                        let a1 = ((s + 1) as f64) * std::f64::consts::TAU / (steps as f64);
+                        centerlines.push(PathSegment2D {
+                            start: [px + r_pcd * a0.cos(), py + r_pcd * a0.sin()],
+                            end: [px + r_pcd * a1.cos(), py + r_pcd * a1.sin()],
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     // Section hatch lines (45° ISO/GB metal hatch clipped across section loops).
     let mut section_hatch = Vec::new();
@@ -297,6 +458,257 @@ pub fn project_hlr_view(
         bbox_min: bmin,
         bbox_max: bmax,
     })
+}
+
+fn chain_segments(segs: &[PathSegment2D]) -> Vec<(Vec<[f64; 2]>, bool)> {
+    const TOL: f64 = 1e-3;
+    const CELL: f64 = 1e-3;
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let key = |p: [f64; 2]| ((p[0] / CELL).round() as i64, (p[1] / CELL).round() as i64);
+    let mut adj: BTreeMap<(i64, i64), Vec<(usize, bool)>> = BTreeMap::new();
+    for (idx, s) in segs.iter().enumerate() {
+        adj.entry(key(s.start)).or_default().push((idx, false));
+        adj.entry(key(s.end)).or_default().push((idx, true));
+    }
+    let take_next = |pt: [f64; 2], prev_pt: Option<[f64; 2]>, used: &mut [bool]| -> Option<[f64; 2]> {
+        let (bx, by) = key(pt);
+        let mut fallback: Option<(usize, [f64; 2])> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(entries) = adj.get(&(bx + dx, by + dy)) {
+                    for &(idx, is_end) in entries {
+                        if used[idx] {
+                            continue;
+                        }
+                        let s = &segs[idx];
+                        let here = if is_end { s.end } else { s.start };
+                        if (here[0] - pt[0]).hypot(here[1] - pt[1]) <= TOL {
+                            let other = if is_end { s.start } else { s.end };
+                            let is_backtrack = prev_pt
+                                .map(|pp| (other[0] - pp[0]).hypot(other[1] - pp[1]) <= TOL)
+                                .unwrap_or(false);
+                            if !is_backtrack {
+                                used[idx] = true;
+                                return Some(other);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some((idx, other));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((idx, other)) = fallback {
+            used[idx] = true;
+            return Some(other);
+        }
+        None
+    };
+    let mut used = vec![false; segs.len()];
+    let mut chains = Vec::new();
+    for i in 0..segs.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut pts = vec![segs[i].start, segs[i].end];
+        while let Some(next) = take_next(
+            *pts.last().unwrap(),
+            (pts.len() >= 2).then(|| pts[pts.len() - 2]),
+            &mut used,
+        ) {
+            pts.push(next);
+        }
+        while let Some(prev) = take_next(pts[0], (pts.len() >= 2).then(|| pts[1]), &mut used) {
+            pts.insert(0, prev);
+        }
+        let closed = pts.len() >= 3
+            && (pts[0][0] - pts[pts.len() - 1][0]).hypot(pts[0][1] - pts[pts.len() - 1][1]) <= TOL;
+        if closed {
+            pts.pop();
+        }
+        chains.push((pts, closed));
+    }
+    chains
+}
+
+fn detect_visible_circles(visible: &[PathSegment2D]) -> Vec<([f64; 2], f64)> {
+    const CELL: f64 = 1e-2;
+    const TOL: f64 = 1e-2;
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    let key = |p: [f64; 2]| ((p[0] / CELL).round() as i64, (p[1] / CELL).round() as i64);
+    let mut adj: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, s) in visible.iter().enumerate() {
+        adj.entry(key(s.start)).or_default().push(idx);
+        adj.entry(key(s.end)).or_default().push(idx);
+    }
+    let mut visited = vec![false; visible.len()];
+    let mut out: Vec<([f64; 2], f64)> = Vec::new();
+    for start_idx in 0..visible.len() {
+        if visited[start_idx] {
+            continue;
+        }
+        visited[start_idx] = true;
+        let mut stack = vec![start_idx];
+        let mut raw_pts: Vec<[f64; 2]> = Vec::new();
+        while let Some(curr) = stack.pop() {
+            let s = &visible[curr];
+            raw_pts.push(s.start);
+            raw_pts.push(s.end);
+            for pt in [s.start, s.end] {
+                let (bx, by) = key(pt);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if let Some(neighbors) = adj.get(&(bx + dx, by + dy)) {
+                            for &ni in neighbors {
+                                if visited[ni] {
+                                    continue;
+                                }
+                                let ns = &visible[ni];
+                                if (ns.start[0] - pt[0]).hypot(ns.start[1] - pt[1]) <= TOL
+                                    || (ns.end[0] - pt[0]).hypot(ns.end[1] - pt[1]) <= TOL
+                                {
+                                    visited[ni] = true;
+                                    stack.push(ni);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Deduplicate vertices within 1e-3 mm.
+        let mut unique_buckets: BTreeMap<(i64, i64), Vec<[f64; 2]>> = BTreeMap::new();
+        let mut unique_pts: Vec<[f64; 2]> = Vec::new();
+        for p in raw_pts {
+            let k = ((p[0] * 500.0).round() as i64, (p[1] * 500.0).round() as i64);
+            let mut exists = false;
+            'outer: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(bucket) = unique_buckets.get(&(k.0 + dx, k.1 + dy)) {
+                        if bucket.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 1e-3) {
+                            exists = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if !exists {
+                unique_buckets.entry(k).or_default().push(p);
+                unique_pts.push(p);
+            }
+        }
+        if unique_pts.len() < 12 {
+            continue;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in &unique_pts {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+        let wx = max_x - min_x;
+        let wy = max_y - min_y;
+        let ox = 0.5 * (min_x + max_x);
+        let oy = 0.5 * (min_y + max_y);
+        let r = 0.25 * (wx + wy);
+        if r < 1.5 {
+            continue;
+        }
+        if (wx - wy).abs() > (0.04 * 2.0 * r).max(0.25) {
+            continue;
+        }
+        let tol = (0.04 * r).max(0.2);
+        if !unique_pts.iter().all(|p| ((p[0] - ox).hypot(p[1] - oy) - r).abs() <= tol) {
+            continue;
+        }
+        let mut quads = [false; 4];
+        for p in &unique_pts {
+            let dx = p[0] - ox;
+            let dy = p[1] - oy;
+            let q = match (dx >= 0.0, dy >= 0.0) {
+                (true, true) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, false) => 3,
+            };
+            quads[q] = true;
+        }
+        if !quads.into_iter().all(|v| v) {
+            continue;
+        }
+        let dup = out
+            .iter()
+            .any(|&(c, cr)| (c[0] - ox).hypot(c[1] - oy) <= 0.25 && (cr - r).abs() <= 0.25);
+        if !dup {
+            out.push(([ox, oy], r));
+        }
+    }
+    out
+}
+
+fn format_chained_paths(svg: &mut String, segs: &[PathSegment2D], tx: impl Fn([f64; 2]) -> [f64; 2]) {
+    for (pts, closed) in chain_segments(segs) {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut d = String::with_capacity(pts.len() * 18);
+        let p0 = tx(pts[0]);
+        let _ = write!(d, "M {:.3} {:.3}", p0[0], p0[1]);
+        for &p in &pts[1..] {
+            let tp = tx(p);
+            let _ = write!(d, " L {:.3} {:.3}", tp[0], tp[1]);
+        }
+        if closed {
+            d.push_str(" Z");
+        }
+        let _ = writeln!(svg, "      <path d=\"{d}\"/>");
+    }
+}
+
+fn trim_2dp(val: f64) -> String {
+    let s = format!("{val:.2}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn dedup_segments(segs: &[PathSegment2D]) -> Vec<PathSegment2D> {
+    let q = |p: [f64; 2]| ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
+    let mut seen: std::collections::HashSet<((i64, i64), (i64, i64))> =
+        std::collections::HashSet::with_capacity(segs.len());
+    let mut out = Vec::with_capacity(segs.len());
+    for s in segs {
+        let a = q(s.start);
+        let b = q(s.end);
+        let key = if a <= b { (a, b) } else { (b, a) };
+        if seen.insert(key) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+fn format_iso_scale_label(scale_ratio: f64) -> String {
+    if !scale_ratio.is_finite() || scale_ratio <= 1e-6 {
+        "1:1".to_string()
+    } else if scale_ratio >= 1.0 - 1e-6 {
+        format!("1:{}", trim_2dp(scale_ratio))
+    } else {
+        format!("{}:1", trim_2dp(1.0 / scale_ratio))
+    }
 }
 
 fn generate_45_hatch(loops: &[Vec<[f64; 2]>], spacing: f64) -> Vec<PathSegment2D> {
@@ -393,6 +805,10 @@ pub struct ViewSpec {
     pub show_hidden_lines: Option<bool>,
     #[serde(alias = "showCenterLines")]
     pub show_centerlines: Option<bool>,
+    #[serde(default)]
+    pub source_feature_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -445,6 +861,8 @@ fn default_standard() -> String {
 pub struct SheetSvgResult {
     /// Paper center, projected model center and reciprocal scale, shared with CAD exporters.
     pub view_cells: Vec<[f64; 5]>,
+    #[serde(default)]
+    pub view_label_boxes: Vec<[f64; 4]>,
     pub diagnostics: Vec<SheetDiagnostic>,
     pub svg: String,
     pub width_mm: f64,
@@ -466,7 +884,7 @@ fn default_ctb_mappings() -> BTreeMap<String, LayerColorMapping> {
         "VISIBLE".to_string(),
         LayerColorMapping {
             stroke_hex: "#111317".to_string(),
-            stroke_width_mm: 0.35,
+            stroke_width_mm: 0.45,
             spot_name: Some("CAD_VISIBLE".to_string()),
             cmyk: Some([0.0, 0.0, 0.0, 1.0]),
         },
@@ -474,10 +892,10 @@ fn default_ctb_mappings() -> BTreeMap<String, LayerColorMapping> {
     m.insert(
         "HIDDEN".to_string(),
         LayerColorMapping {
-            stroke_hex: "#4B5563".to_string(),
-            stroke_width_mm: 0.18,
+            stroke_hex: "#334155".to_string(),
+            stroke_width_mm: 0.22,
             spot_name: Some("CAD_HIDDEN".to_string()),
-            cmyk: Some([0.0, 0.0, 0.0, 0.65]),
+            cmyk: Some([0.0, 0.0, 0.0, 0.72]),
         },
     );
     m.insert(
@@ -556,16 +974,22 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         svg,
         "  <rect x=\"0\" y=\"0\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"#FFFFFF\"/>"
     );
-    // Drawing border (ISO/GB 10 mm margin)
+    // Drawing border (ISO 7200 double border: outer 10 mm frame + inner 12 mm frame)
     let _ = writeln!(
         svg,
-        "  <g id=\"layer-border\" data-layer=\"BORDER\" fill=\"none\" stroke=\"#111317\" stroke-width=\"0.5\">"
+        "  <g id=\"layer-border\" data-layer=\"BORDER\" fill=\"none\">"
     );
     let _ = writeln!(
         svg,
-        "    <rect x=\"10\" y=\"10\" width=\"{:.2}\" height=\"{:.2}\"/>",
+        "    <rect x=\"10\" y=\"10\" width=\"{:.2}\" height=\"{:.2}\" stroke=\"#0F172A\" stroke-width=\"0.65\"/>",
         w - 20.0,
         h - 20.0
+    );
+    let _ = writeln!(
+        svg,
+        "    <rect x=\"12\" y=\"12\" width=\"{:.2}\" height=\"{:.2}\" stroke=\"#475569\" stroke-width=\"0.25\"/>",
+        w - 24.0,
+        h - 24.0
     );
     let _ = writeln!(svg, "  </g>");
 
@@ -578,27 +1002,143 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
     let (ctr_col, ctr_sw, ctr_spot) = get_style("CENTER");
     let (hat_col, hat_sw, hat_spot) = get_style("HATCH");
 
+    // Compute title block geometry anchored flush to the inner drawing frame (12 mm margin),
+    // scaling proportionally on larger ISO sheets (A4 156x34, A3 186x40, A2 221x48).
+    let tb_scale = (w / 297.0).sqrt().clamp(1.0, 1.45);
+    let tb_w = (156.0 * tb_scale).round().min(w - 28.0);
+    let tb_h = (34.0 * tb_scale).round();
+    let tb_x = w - 12.0 - tb_w;
+    let tb_y = h - 12.0 - tb_h;
+    let tb_rect = LabelRect {
+        min: [tb_x - 1.5, tb_y - 1.5],
+        max: [tb_x + tb_w + 1.5, tb_y + tb_h + 1.5],
+    };
+
     let n_views = req.views.len().max(1);
     let cols = if n_views == 1 { 1 } else { 2 };
     let rows = (n_views + cols - 1) / cols;
     let avail_w = (w - 30.0).max(20.0);
-    let avail_h = (h - 48.0).max(20.0);
+    let avail_h = (h - 34.0 - tb_h).max(20.0);
     let cell_w = avail_w / cols as f64;
     let cell_h = avail_h / rows as f64;
 
+    // Assign standard ISO/GB first-angle or ASME third-angle slots for distinct 3/4-view sheets.
+    let is_third_angle = req.standard.eq_ignore_ascii_case("ASME");
+    let slot_for: Vec<(usize, usize)> = {
+        let mut slots: Vec<(usize, usize)> = (0..req.views.len())
+            .map(|idx| (idx % cols, idx / cols))
+            .collect();
+        if cols == 2 && rows == 2 && req.views.len() >= 3 {
+            let has_front = req.views.iter().any(|v| v.view == ProjectionView::Front);
+            let has_top = req.views.iter().any(|v| v.view == ProjectionView::Top);
+            let has_right = req.views.iter().any(|v| v.view == ProjectionView::Right);
+            let has_left = req.views.iter().any(|v| v.view == ProjectionView::Left);
+            let has_side = has_right || has_left;
+            let all_distinct = {
+                let mut seen = Vec::with_capacity(req.views.len());
+                req.views.iter().all(|v| {
+                    let dup = seen.contains(&v.view);
+                    seen.push(v.view);
+                    !dup
+                })
+            };
+            if has_front && has_top && has_side && all_distinct {
+                let right_only = has_right && !has_left;
+                for (idx, view) in req.views.iter().enumerate() {
+                    slots[idx] = match (is_third_angle, right_only, view.view) {
+                        // ISO/GB First-Angle: Right sits left of Front; Left sits right of Front; Top sits below Front.
+                        (false, true, ProjectionView::Right) => (0, 0),
+                        (false, true, ProjectionView::Front) => (1, 0),
+                        (false, true, ProjectionView::Top) => (1, 1),
+                        (false, true, _) => (0, 1),
+                        (false, false, ProjectionView::Front) => (0, 0),
+                        (false, false, ProjectionView::Left) => (1, 0),
+                        (false, false, ProjectionView::Top) => (0, 1),
+                        (false, false, _) => (1, 1),
+                        // ASME Third-Angle: Top sits above Front; Right sits right of Front; Left sits left of Front.
+                        (true, true, ProjectionView::Top) => (0, 0),
+                        (true, true, ProjectionView::Front) => (0, 1),
+                        (true, true, ProjectionView::Right) => (1, 1),
+                        (true, true, _) => (1, 0),
+                        (true, false, ProjectionView::Top) => (1, 0),
+                        (true, false, ProjectionView::Left) => (0, 1),
+                        (true, false, ProjectionView::Front) => (1, 1),
+                        (true, false, _) => (0, 0),
+                    };
+                }
+            } else if has_front && has_top && !has_side {
+                // Keep FRONT and TOP vertically aligned in column 0 even when auxiliary/ISO views repeat (e.g., viewSources).
+                let front_idx = req.views.iter().position(|v| v.view == ProjectionView::Front);
+                let top_idx = req.views.iter().position(|v| v.view == ProjectionView::Top);
+                if let (Some(fi), Some(ti)) = (front_idx, top_idx) {
+                    slots[fi] = if is_third_angle { (0, 1) } else { (0, 0) };
+                    slots[ti] = if is_third_angle { (0, 0) } else { (0, 1) };
+                    let mut extra_row = 0usize;
+                    for idx in 0..req.views.len() {
+                        if idx == fi || idx == ti {
+                            continue;
+                        }
+                        slots[idx] = (1, extra_row.min(rows - 1));
+                        extra_row += 1;
+                    }
+                }
+            }
+        }
+        slots
+    };
+
+    // Precompute all view placements and footprints so label collision checks see every view.
     let mut diagnostics = Vec::new();
     let mut view_cells = Vec::with_capacity(req.views.len());
+    let mut view_label_boxes = Vec::with_capacity(req.views.len());
     let mut footprints: Vec<LabelRect> = Vec::with_capacity(req.views.len());
+    let mut placements: Vec<(f64, f64, f64, f64, f64, f64, f64, bool, bool)> = Vec::with_capacity(req.views.len());
     for (idx, view) in req.views.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
+        let (col, row) = slot_for[idx];
         let vw = view.bbox_max[0] - view.bbox_min[0];
         let vh = view.bbox_max[1] - view.bbox_min[1];
         let spec = req.view_specs.get(idx);
         let scale = spec.and_then(|s| s.scale_ratio).unwrap_or(req.scale_ratio).recip();
         let origin = spec.and_then(|s| s.origin_mm.as_ref());
         let cx = origin.map_or(15.0 + cell_w * (col as f64 + 0.5), |p| p.x);
-        let cy = origin.map_or(15.0 + cell_h * (row as f64 + 0.5), |p| p.y);
+        let mut cy = origin.map_or(15.0 + cell_h * (row as f64 + 0.5) - 4.0, |p| p.y);
+        if origin.is_none()
+            && cx + 16.0 > tb_x - 2.0
+            && cx - 16.0 < tb_x + tb_w + 2.0
+            && cy + vh * 0.5 * scale + 9.0 > tb_y - 1.5
+        {
+            let target_cy = tb_y - 10.5 - vh * 0.5 * scale;
+            let min_cy = 15.0 + cell_h * (row as f64) + vh * 0.5 * scale + 2.0;
+            if target_cy >= min_cy {
+                cy = target_cy;
+            } else {
+                cy = cy.min(min_cy);
+            }
+        }
+        // Keep bottom-row auto-placed views (e.g. ISO in left column) clear below top-row view labels.
+        if origin.is_none() && rows == 2 && row == 1 {
+            let x_min = cx - vw * 0.5 * scale;
+            let x_max = cx + vw * 0.5 * scale;
+            let mut min_allowed_cy = cy;
+            for prev in &footprints {
+                let prev_cy = 0.5 * (prev.min[1] + prev.max[1]);
+                let x_overlap = prev.min[0] < x_max && x_min < prev.max[0];
+                if x_overlap && prev_cy < cy {
+                    let cand = prev.max[1] + 12.0 + vh * 0.5 * scale;
+                    if cand > min_allowed_cy {
+                        min_allowed_cy = cand;
+                    }
+                }
+            }
+            if min_allowed_cy > cy {
+                let max_cy = if x_max < tb_x - 2.0 {
+                    h - 22.0 - vh * 0.5 * scale
+                } else {
+                    tb_y - 10.5 - vh * 0.5 * scale
+                };
+                cy = min_allowed_cy.min(max_cy).max(cy);
+            }
+        }
         // Compare actual projected extents in paper space; touching edges are not overlap.
         let bounds = LabelRect {
             min: [cx - vw * scale / 2., cy - vh * scale / 2.],
@@ -615,7 +1155,7 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         footprints.push(bounds);
         let exceeds_cell = if origin.is_some() {
             cx - vw * scale / 2. < 15. || cx + vw * scale / 2. > w - 15.
-                || cy - vh * scale / 2. < 15. || cy + vh * scale / 2. + 8. > h - 33.
+                || cy - vh * scale / 2. < 15. || cy + vh * scale / 2. + 8. > tb_y
         } else {
             vw * scale > cell_w || vh * scale + 8.0 > cell_h
         };
@@ -628,9 +1168,45 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         let mx = 0.5 * (view.bbox_min[0] + view.bbox_max[0]);
         let my = 0.5 * (view.bbox_min[1] + view.bbox_max[1]);
         view_cells.push([cx, cy, mx, my, scale]);
+        placements.push((cx, cy, mx, my, scale, vw, vh, exceeds_cell, origin.is_some()));
+    }
+
+    let rects_overlap = |a: &LabelRect, b: &LabelRect| {
+        a.min[0] < b.max[0] && b.min[0] < a.max[0] && a.min[1] < b.max[1] && b.min[1] < a.max[1]
+    };
+
+    let distinct_sources: BTreeSet<&str> = req
+        .view_specs
+        .iter()
+        .filter_map(|s| s.label.as_deref().or(s.source_feature_id.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let show_source_tags = distinct_sources.len() >= 2;
+
+    for (idx, view) in req.views.iter().enumerate() {
+        let (cx, cy, mx, my, scale, _vw, vh, exceeds_cell, has_origin) = placements[idx];
+        let spec = req.view_specs.get(idx);
         let tx = |p: [f64; 2]| -> [f64; 2] { [cx + (p[0] - mx) * scale, cy - (p[1] - my) * scale] };
+        let tx_ctr = |p: [f64; 2]| -> [f64; 2] {
+            let pt = tx(p);
+            [pt[0].clamp(13.0, w - 13.0), pt[1].clamp(13.0, h - 13.0)]
+        };
 
         let vname = format!("{:?}", view.view).to_ascii_uppercase();
+        let kind_count = req.views.iter().filter(|v| v.view == view.view).count();
+        let vlabel = if kind_count > 1 || show_source_tags {
+            let tag = spec
+                .and_then(|s| s.label.as_deref().or(s.source_feature_id.as_deref()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match tag {
+                Some(t) => format!("{vname} ({t})"),
+                None => vname.clone(),
+            }
+        } else {
+            vname.clone()
+        };
         let warning = if exceeds_cell { r#" data-diagnostic="VIEW_EXCEEDS_CELL""# } else { "" };
         let _ = writeln!(svg, "  <g id=\"view-{idx}-{vname}\" data-view=\"{vname}\"{warning}>");
 
@@ -650,35 +1226,23 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
             }
             let _ = writeln!(svg, "    </g>");
         }
-        if !view.hidden.is_empty() && spec.and_then(|s| s.show_hidden_lines) != Some(false) {
+        let show_hidden = spec
+            .and_then(|s| s.show_hidden_lines)
+            .unwrap_or(!matches!(view.view, ProjectionView::Iso));
+        if !view.hidden.is_empty() && show_hidden {
+            let dedup_hid = dedup_segments(&view.hidden);
             let _ = writeln!(
                 svg,
-                "    <g data-layer=\"HIDDEN\" fill=\"none\" stroke=\"{hid_col}\" stroke-width=\"{hid_sw:.2}\" stroke-dasharray=\"2.4 1.4\"{hid_spot}>"
+                "    <g data-layer=\"HIDDEN\" fill=\"none\" stroke=\"{hid_col}\" stroke-width=\"{hid_sw:.2}\" stroke-dasharray=\"3.2 1.8\"{hid_spot}>"
             );
-            for s in &view.hidden {
-                let a = tx(s.start);
-                let b = tx(s.end);
-                let _ = writeln!(
-                    svg,
-                    "      <line x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\"/>",
-                    a[0], a[1], b[0], b[1]
-                );
-            }
+            format_chained_paths(&mut svg, &dedup_hid, tx);
             let _ = writeln!(svg, "    </g>");
         }
         let _ = writeln!(
             svg,
-            "    <g data-layer=\"VISIBLE\" fill=\"none\" stroke=\"{vis_col}\" stroke-width=\"{vis_sw:.2}\" stroke-linecap=\"round\"{vis_spot}>"
+            "    <g data-layer=\"VISIBLE\" fill=\"none\" stroke=\"{vis_col}\" stroke-width=\"{vis_sw:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{vis_spot}>"
         );
-        for s in &view.visible {
-            let a = tx(s.start);
-            let b = tx(s.end);
-            let _ = writeln!(
-                svg,
-                "      <line x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\"/>",
-                a[0], a[1], b[0], b[1]
-            );
-        }
+        format_chained_paths(&mut svg, &view.visible, tx);
         let _ = writeln!(svg, "    </g>");
 
         if !view.centerlines.is_empty() && spec.and_then(|s| s.show_centerlines) != Some(false) {
@@ -686,27 +1250,70 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
                 svg,
                 "    <g data-layer=\"CENTER\" fill=\"none\" stroke=\"{ctr_col}\" stroke-width=\"{ctr_sw:.2}\" stroke-dasharray=\"5 1.2 0.8 1.2\"{ctr_spot}>"
             );
-            for s in &view.centerlines {
-                let a = tx(s.start);
-                let b = tx(s.end);
-                let _ = writeln!(
-                    svg,
-                    "      <line x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\"/>",
-                    a[0], a[1], b[0], b[1]
-                );
-            }
+            format_chained_paths(&mut svg, &view.centerlines, tx_ctr);
             let _ = writeln!(svg, "    </g>");
         }
 
-        // View title label registered in R-Tree.
-        let ly = cy + vh * 0.5 * scale + 6.0;
-        placed_tree.insert(LabelRect {
-            min: [cx - 16.0, ly - 3.5],
-            max: [cx + 16.0, ly + 1.5],
-        });
+        // View title label: prefer below view; avoid title block, other view footprints, and prior labels.
+        let half_w = (vlabel.chars().count() as f64 * 1.15).max(16.0);
+        let label_rect = |lx: f64, ly: f64| LabelRect {
+            min: [lx - half_w, ly - 3.5],
+            max: [lx + half_w, ly + 1.5],
+        };
+        let is_clear = |r: &LabelRect| {
+            !rects_overlap(r, &tb_rect)
+                && r.min[0] >= 12.5
+                && r.max[0] <= w - 12.5
+                && r.min[1] >= 12.5
+                && r.max[1] <= h - 12.5
+                && placed_tree
+                    .locate_in_envelope_intersecting(AABB::from_corners(r.min, r.max))
+                    .next()
+                    .is_none()
+        };
+        let is_clear_of_views = |r: &LabelRect| {
+            footprints
+                .iter()
+                .enumerate()
+                .all(|(j, fp)| j == idx || !rects_overlap(r, fp))
+        };
+        let mut lx = cx;
+        let mut ly = (cy + vh * 0.5 * scale + 7.5).min(h - 15.0);
+        if !has_origin {
+            let default_r = label_rect(lx, ly);
+            if !is_clear(&default_r) {
+                let left_tb_x = (tb_x - 18.0).min(cx).max(28.5);
+                let left_tb_y = ly.min(h - 16.0);
+                let left_tb_r = label_rect(left_tb_x, left_tb_y);
+                let above_y = (cy - vh * 0.5 * scale - 3.0).max(16.0);
+                let above_r = label_rect(cx, above_y);
+                if rects_overlap(&default_r, &tb_rect) && is_clear(&left_tb_r) && is_clear_of_views(&left_tb_r) {
+                    lx = left_tb_x;
+                    ly = left_tb_y;
+                } else if is_clear(&above_r) && is_clear_of_views(&above_r) {
+                    ly = above_y;
+                } else if is_clear(&left_tb_r) {
+                    lx = left_tb_x;
+                    ly = left_tb_y;
+                } else {
+                    for step in 1..=8 {
+                        let cand_y = (ly - step as f64 * 5.0).max(16.0);
+                        let cand_r = label_rect(lx, cand_y);
+                        if is_clear(&cand_r) && is_clear_of_views(&cand_r) {
+                            ly = cand_y;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let lb = label_rect(lx, ly);
+        view_label_boxes.push([lb.min[0], lb.min[1], lb.max[0], lb.max[1]]);
+        placed_tree.insert(lb);
         let _ = writeln!(
             svg,
-            "    <text x=\"{cx:.2}\" y=\"{ly:.2}\" font-family=\"sans-serif\" font-size=\"3.5\" text-anchor=\"middle\" fill=\"#111317\">{vname}</text>"
+            "    <text x=\"{lx:.2}\" y=\"{ly:.2}\" font-family=\"sans-serif\" font-size=\"3.5\" text-anchor=\"middle\" fill=\"#111317\">{}</text>",
+            xml_esc(&vlabel)
         );
         let _ = writeln!(svg, "  </g>");
     }
@@ -863,21 +1470,73 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         let _ = writeln!(svg, "  </g>");
     }
 
-    // ISO/GB Title block at bottom-right.
-    let tb_w = 110.0_f64.min(w - 24.0);
-    let tb_h = 22.0;
-    let tb_x = w - 10.0 - tb_w;
-    let tb_y = h - 10.0 - tb_h;
-    let scale_label = format!("1:{}", req.scale_ratio);
+    // ISO/GB/ASME 4-row multi-cell Title block anchored flush inside inner border (12 mm margin).
+    let scale_label = format_iso_scale_label(req.scale_ratio);
     let number = req.title_block_fields.get("sheetNumber").map(String::as_str).unwrap_or("");
     let mat_label = req
         .title_block_fields
         .get("material")
         .map(String::as_str)
-        .unwrap_or("6061-T6");
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("UNSPECIFIED");
+    let size_label = req
+        .title_block_fields
+        .get("sheetSize")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let angle_label = if is_third_angle { "3rd Angle" } else { "1st Angle" };
+    let sym_attr = if is_third_angle { "third-angle" } else { "first-angle" };
+    let title_text = if number.is_empty() {
+        req.title.clone()
+    } else {
+        format!("{}  {}", req.title, number)
+    };
+    let size_part = size_label
+        .map(|s| format!("  SIZE: {s}"))
+        .unwrap_or_default();
+    let meta_text = format!(
+        "STD: {} ({})  SCALE: {}{}  MAT: {}  UNIT: mm",
+        req.standard, angle_label, scale_label, size_part, mat_label
+    );
+    let verify_raw = req
+        .title_block_fields
+        .get("verification")
+        .map(String::as_str)
+        .unwrap_or("");
+    let (ver1, ver2) = if !verify_raw.trim().is_empty() {
+        let mut lines = verify_raw.lines().map(str::trim).filter(|l| !l.is_empty());
+        let l1 = lines.next().unwrap_or("").to_string();
+        let l2 = lines
+            .next()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "T1: MIT (T2 OCCT: absent) | DIAG: 0".to_string());
+        (l1, l2)
+    } else {
+        (
+            format!("STD: {}  KERNEL: Tier-1 MIT", req.standard),
+            "T1: MIT (T2 OCCT: absent) | DIAG: 0".to_string(),
+        )
+    };
+    let sym_w = (24.0 * tb_scale).min(tb_w * 0.25);
+    let tx = tb_x + sym_w;
+    let sym_cy = tb_y + tb_h * 0.5;
+    let sym_r_outer = 4.6 * tb_scale;
+    let sym_r_inner = 2.4 * tb_scale;
+    let sym_axis_half = 5.8 * tb_scale;
+    let text_units = |s: &str| -> f64 {
+        s.chars()
+            .map(|c| if c.is_ascii() { 0.62 } else { 1.0 })
+            .sum::<f64>()
+            .max(1.0)
+    };
+    let usable_w = (tb_w - sym_w - 6.0 * tb_scale).max(16.0);
+    let title_fs = (3.8 * tb_scale).min(usable_w / text_units(&title_text)).max(2.6);
+    let meta_fs = (2.7 * tb_scale).min(usable_w / text_units(&meta_text)).max(2.1);
+    let ver1_fs = (2.6 * tb_scale).min(usable_w / text_units(&ver1)).max(2.0);
+    let ver2_fs = (2.5 * tb_scale).min(usable_w / text_units(&ver2)).max(1.9);
     let _ = writeln!(
         svg,
-        "  <g id=\"layer-title\" data-layer=\"TITLE_BLOCK\" fill=\"none\" stroke=\"#111317\" stroke-width=\"0.35\">"
+        "  <g id=\"layer-title\" data-layer=\"TITLE_BLOCK\" fill=\"none\" stroke=\"#0F172A\" stroke-width=\"0.35\">"
     );
     let _ = writeln!(
         svg,
@@ -885,32 +1544,81 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
     );
     let _ = writeln!(
         svg,
-        "    <line x1=\"{tb_x:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"/>",
-        tb_y + 11.0,
-        tb_x + tb_w,
-        tb_y + 11.0
+        "    <line x1=\"{tx:.2}\" y1=\"{tb_y:.2}\" x2=\"{tx:.2}\" y2=\"{:.2}\"/>",
+        tb_y + tb_h
+    );
+    for dy in [tb_h * 0.28, tb_h * 0.515, tb_h * 0.75] {
+        let _ = writeln!(
+            svg,
+            "    <line x1=\"{tx:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"/>",
+            tb_y + dy,
+            tb_x + tb_w,
+            tb_y + dy
+        );
+    }
+    let _ = writeln!(
+        svg,
+        "    <g data-projection-symbol=\"{sym_attr}\" fill=\"none\" stroke=\"#0F172A\" stroke-width=\"0.3\">"
+    );
+    let (ccx, cone_x0, cone_x1) = if is_third_angle {
+        (tb_x + sym_w * 0.27, tb_x + sym_w * 0.56, tb_x + sym_w * 0.88)
+    } else {
+        (tb_x + sym_w * 0.73, tb_x + sym_w * 0.12, tb_x + sym_w * 0.44)
+    };
+    let _ = writeln!(
+        svg,
+        "      <line x1=\"{:.2}\" y1=\"{sym_cy:.2}\" x2=\"{:.2}\" y2=\"{sym_cy:.2}\" stroke=\"#DC2626\" stroke-width=\"0.16\" stroke-dasharray=\"2.4 0.8 0.5 0.8\"/>",
+        tb_x + 1.5 * tb_scale,
+        tx - 1.5 * tb_scale
     );
     let _ = writeln!(
         svg,
-        "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"sans-serif\" font-size=\"4.0\" fill=\"#111317\" stroke=\"none\">{}</text>",
-        tb_x + 4.0,
-        tb_y + 7.2,
-        xml_esc(&format!("{}  {}", req.title, number))
+        "      <line x1=\"{ccx:.2}\" y1=\"{:.2}\" x2=\"{ccx:.2}\" y2=\"{:.2}\" stroke=\"#DC2626\" stroke-width=\"0.16\" stroke-dasharray=\"2.4 0.8 0.5 0.8\"/>",
+        sym_cy - sym_axis_half,
+        sym_cy + sym_axis_half
     );
     let _ = writeln!(
         svg,
-        "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"monospace\" font-size=\"2.8\" fill=\"#374151\" stroke=\"none\">STD: {}  SCALE: {}  MAT: {}  UNIT: mm</text>",
-        tb_x + 4.0,
-        tb_y + 17.5,
-        xml_esc(&req.standard),
-        xml_esc(&scale_label),
-        xml_esc(mat_label)
+        "      <path d=\"M {cone_x0:.2} {:.2} L {cone_x1:.2} {:.2} L {cone_x1:.2} {:.2} L {cone_x0:.2} {:.2} Z\"/>",
+        sym_cy - sym_r_inner,
+        sym_cy - sym_r_outer,
+        sym_cy + sym_r_outer,
+        sym_cy + sym_r_inner
+    );
+    let _ = writeln!(svg, "      <circle cx=\"{ccx:.2}\" cy=\"{sym_cy:.2}\" r=\"{sym_r_outer:.2}\"/>");
+    let _ = writeln!(svg, "      <circle cx=\"{ccx:.2}\" cy=\"{sym_cy:.2}\" r=\"{sym_r_inner:.2}\"/>");
+    let _ = writeln!(svg, "    </g>");
+    let text_x = tx + 3.0 * tb_scale;
+    let _ = writeln!(
+        svg,
+        "    <text x=\"{text_x:.2}\" y=\"{:.2}\" font-family=\"sans-serif\" font-size=\"{title_fs:.2}\" fill=\"#0F172A\" stroke=\"none\">{}</text>",
+        tb_y + tb_h * 0.195,
+        xml_esc(&title_text)
+    );
+    let _ = writeln!(
+        svg,
+        "    <text x=\"{text_x:.2}\" y=\"{:.2}\" font-family=\"monospace\" font-size=\"{meta_fs:.2}\" fill=\"#0F172A\" stroke=\"none\">{}</text>",
+        tb_y + tb_h * 0.435,
+        xml_esc(&meta_text)
+    );
+    let _ = writeln!(
+        svg,
+        "    <text x=\"{text_x:.2}\" y=\"{:.2}\" font-family=\"monospace\" font-size=\"{ver1_fs:.2}\" fill=\"#0F172A\" stroke=\"none\">{}</text>",
+        tb_y + tb_h * 0.67,
+        xml_esc(&ver1)
+    );
+    let _ = writeln!(
+        svg,
+        "    <text x=\"{text_x:.2}\" y=\"{:.2}\" font-family=\"monospace\" font-size=\"{ver2_fs:.2}\" fill=\"#1E293B\" stroke=\"none\">{}</text>",
+        tb_y + tb_h * 0.91,
+        xml_esc(&ver2)
     );
     let _ = writeln!(svg, "  </g>");
     let _ = writeln!(svg, "</svg>");
 
     SheetSvgResult {
         view_cells,
+        view_label_boxes,
         diagnostics,
         svg,
         width_mm: w,

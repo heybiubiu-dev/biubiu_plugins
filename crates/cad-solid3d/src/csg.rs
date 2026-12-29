@@ -12,7 +12,7 @@ use crate::mesh::{SolidMesh, add3, cross3, dot3, len3, norm3, scale3, sub3, weld
 
 const PLANE_EPS: f64 = 1e-5;
 const WELD_EPS: f64 = 1e-5;
-const TJUNC_EPS: f64 = 5e-4;
+const TJUNC_EPS: f64 = 6e-5;
 
 #[derive(Clone, Copy, Debug)]
 struct Plane {
@@ -234,37 +234,6 @@ impl BspNode {
         result
     }
 
-    fn clip_to(&mut self, other: &BspNode) {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            if !node.polygons.is_empty() {
-                let polys = std::mem::take(&mut node.polygons);
-                node.polygons = other.clip_polygons(polys);
-            }
-            if let Some(f) = node.front.as_deref_mut() {
-                stack.push(f);
-            }
-            if let Some(b) = node.back.as_deref_mut() {
-                stack.push(b);
-            }
-        }
-    }
-
-    fn all_polygons(&self) -> Vec<Polygon> {
-        let mut out = Vec::new();
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            out.extend(node.polygons.iter().cloned());
-            if let Some(f) = node.front.as_deref() {
-                stack.push(f);
-            }
-            if let Some(b) = node.back.as_deref() {
-                stack.push(b);
-            }
-        }
-        out
-    }
-
     fn build(&mut self, polygons: Vec<Polygon>) {
         // Pick a balanced splitter from up to 8 candidates to keep depth shallow.
         let mut work: Vec<(*mut BspNode, Vec<Polygon>)> = vec![(self as *mut BspNode, polygons)];
@@ -337,11 +306,11 @@ fn mesh_to_polygons(mesh: &SolidMesh) -> Vec<Polygon> {
 /// Eliminates T-junctions by inserting any existing mesh vertex lying strictly inside an edge
 /// within `TJUNC_EPS`, using a spatial vertex grid so lookup stays fast.
 fn resolve_t_junctions_and_triangulate(polys: &[Polygon]) -> SolidMesh {
-    // 1. Collect quantized unique vertices.
+    // 1. Collect quantized unique vertices with 27-neighbor check to avoid cell-boundary misses.
     let inv_w = 1.0 / WELD_EPS;
-    let mut vmap: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut vmap: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
     let mut verts: Vec<[f64; 3]> = Vec::new();
-    let mut poly_indices: Vec<Vec<usize>> = Vec::with_capacity(polys.len());
+    let mut poly_indices: Vec<(Vec<usize>, Plane)> = Vec::with_capacity(polys.len());
 
     let mut intern = |p: [f64; 3]| -> usize {
         let k = (
@@ -349,14 +318,23 @@ fn resolve_t_junctions_and_triangulate(polys: &[Polygon]) -> SolidMesh {
             (p[1] * inv_w).round() as i64,
             (p[2] * inv_w).round() as i64,
         );
-        if let Some(&id) = vmap.get(&k) {
-            id
-        } else {
-            let id = verts.len();
-            verts.push(p);
-            vmap.insert(k, id);
-            id
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = vmap.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                        for &id in bucket {
+                            if len3(sub3(p, verts[id])) <= WELD_EPS {
+                                return id;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        let id = verts.len();
+        verts.push(p);
+        vmap.entry(k).or_default().push(id);
+        id
     };
 
     for poly in polys {
@@ -371,7 +349,7 @@ fn resolve_t_junctions_and_triangulate(polys: &[Polygon]) -> SolidMesh {
             loop_ids.pop();
         }
         if loop_ids.len() >= 3 {
-            poly_indices.push(loop_ids);
+            poly_indices.push((loop_ids, poly.plane));
         }
     }
 
@@ -399,7 +377,7 @@ fn resolve_t_junctions_and_triangulate(polys: &[Polygon]) -> SolidMesh {
 
     // 3. Split edges containing interior vertices (sorted by t along edge).
     let mut tris: Vec<[[f64; 3]; 3]> = Vec::with_capacity(poly_indices.len() * 2);
-    for loop_ids in &poly_indices {
+    for (loop_ids, plane) in &poly_indices {
         let n = loop_ids.len();
         let mut refined: Vec<usize> = Vec::with_capacity(n + 2);
         for i in 0..n {
@@ -428,27 +406,57 @@ fn resolve_t_junctions_and_triangulate(polys: &[Polygon]) -> SolidMesh {
             );
             let mut splits: Vec<(f64, usize)> = Vec::new();
             let span_cells = (cmax.0 - cmin.0 + 1) * (cmax.1 - cmin.1 + 1) * (cmax.2 - cmin.2 + 1);
-            if span_cells <= 128 {
+            let edge_len = len2.sqrt();
+            let mut test_vert = |w: usize| {
+                if w == u || w == v {
+                    return;
+                }
+                let pw = verts[w];
+                if (dot3(plane.normal, pw) - plane.w).abs() > TJUNC_EPS {
+                    return;
+                }
+                let t = dot3(sub3(pw, pu), d) / len2;
+                let t_dist = t * edge_len;
+                if t_dist > WELD_EPS * 0.5 && t_dist < edge_len - WELD_EPS * 0.5 {
+                    let proj = add3(pu, scale3(d, t));
+                    if len3(sub3(pw, proj)) < TJUNC_EPS {
+                        splits.push((t, w));
+                    }
+                }
+            };
+            if span_cells <= 2048 {
                 for ix in cmin.0..=cmax.0 {
                     for iy in cmin.1..=cmax.1 {
                         for iz in cmin.2..=cmax.2 {
                             if let Some(bucket) = grid.get(&(ix, iy, iz)) {
                                 for &w in bucket {
-                                    if w == u || w == v {
-                                        continue;
-                                    }
-                                    let pw = verts[w];
-                                    let t = dot3(sub3(pw, pu), d) / len2;
-                                    if t > 1e-6 && t < 1.0 - 1e-6 {
-                                        let proj = add3(pu, scale3(d, t));
-                                        if len3(sub3(pw, proj)) < TJUNC_EPS {
-                                            splits.push((t, w));
-                                        }
-                                    }
+                                    test_vert(w);
                                 }
                             }
                         }
                     }
+                }
+            } else {
+                // Rare long 3D diagonal spanning >2048 cells: never skip T-junction splitting;
+                // fall back to an AABB-filtered scan of unique vertices.
+                let emin = [
+                    pu[0].min(pv[0]) - TJUNC_EPS,
+                    pu[1].min(pv[1]) - TJUNC_EPS,
+                    pu[2].min(pv[2]) - TJUNC_EPS,
+                ];
+                let emax = [
+                    pu[0].max(pv[0]) + TJUNC_EPS,
+                    pu[1].max(pv[1]) + TJUNC_EPS,
+                    pu[2].max(pv[2]) + TJUNC_EPS,
+                ];
+                for (w, pw) in verts.iter().enumerate() {
+                    if pw[0] < emin[0] || pw[0] > emax[0]
+                        || pw[1] < emin[1] || pw[1] > emax[1]
+                        || pw[2] < emin[2] || pw[2] > emax[2]
+                    {
+                        continue;
+                    }
+                    test_vert(w);
                 }
             }
             if !splits.is_empty() {
@@ -467,20 +475,197 @@ fn resolve_t_junctions_and_triangulate(polys: &[Polygon]) -> SolidMesh {
         while refined.len() >= 2 && refined.first() == refined.last() {
             refined.pop();
         }
-        if refined.len() == 3 {
-            tris.push([verts[refined[0]], verts[refined[1]], verts[refined[2]]]);
-        } else if refined.len() > 3 {
-            // Use the mean of the original unsplit polygon vertices as a strictly interior apex.
-            let mut center = [0.0_f64; 3];
-            for &id in loop_ids {
-                center = add3(center, verts[id]);
+        let mut stack: Vec<usize> = Vec::with_capacity(refined.len());
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        for &v in &refined {
+            if let Some(pos) = stack.iter().position(|&x| x == v) {
+                let cyc: Vec<usize> = stack.drain(pos..).collect();
+                stack.push(v);
+                if cyc.len() >= 3 {
+                    cycles.push(cyc);
+                }
+            } else {
+                stack.push(v);
             }
-            center = scale3(center, 1.0 / loop_ids.len() as f64);
-            let m = refined.len();
-            for k in 0..m {
-                let a = verts[refined[k]];
-                let b = verts[refined[(k + 1) % m]];
-                tris.push([center, a, b]);
+        }
+        if stack.len() >= 3 {
+            cycles.push(stack);
+        }
+        for refined in cycles {
+            if refined.len() == 3 {
+                tris.push([verts[refined[0]], verts[refined[1]], verts[refined[2]]]);
+            } else if refined.len() > 3 {
+                // Triangulate strictly on the refined boundary loop (ZERO new interior centroid
+                // vertices) so chained booleans do not suffer exponential vertex/triangle growth
+                // while keeping every collinear T-junction vertex shared with neighboring faces.
+                let m = refined.len();
+                let nrm = plane.normal;
+                let ref_axis = if nrm[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                let u = norm3(sub3(ref_axis, scale3(nrm, dot3(ref_axis, nrm))));
+                let v = cross3(nrm, u);
+                let p0 = verts[refined[0]];
+                let pts2: Vec<[f64; 2]> = refined
+                    .iter()
+                    .map(|&id| {
+                        let d = sub3(verts[id], p0);
+                        [dot3(d, u), dot3(d, v)]
+                    })
+                    .collect();
+                let cross2 = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+                };
+                // Reject any candidate ear if another remaining vertex lies inside or on the
+                // closed triangle (prev, curr, next), or sits within EAR_CHORD_EPS of the new
+                // interior chord (next, prev) — preventing needle slivers that flip normals.
+                const EAR_CHORD_EPS: f64 = TJUNC_EPS * 2.0;
+                let blocks_ear = |p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                    let c1 = cross2(a, b, p);
+                    let c2 = cross2(b, c, p);
+                    let c3 = cross2(c, a, p);
+                    c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+                };
+                let chord_blocked = |p: [f64; 2], a: [f64; 2], b: [f64; 2], eps: f64| {
+                    let ab = [b[0] - a[0], b[1] - a[1]];
+                    let ab_len2 = ab[0] * ab[0] + ab[1] * ab[1];
+                    if ab_len2 < 1e-12 {
+                        return false;
+                    }
+                    let ab_len = ab_len2.sqrt();
+                    let t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / ab_len2;
+                    let t_dist = t * ab_len;
+                    if t_dist <= WELD_EPS * 0.5 || t_dist >= ab_len - WELD_EPS * 0.5 {
+                        return false;
+                    }
+                    let dx = p[0] - (a[0] + ab[0] * t);
+                    let dy = p[1] - (a[1] + ab[1] * t);
+                    (dx * dx + dy * dy).sqrt() <= eps
+                };
+                let ear_quality = |area2: f64, a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+                    let d2 = |u: [f64; 2], v: [f64; 2]| {
+                        let dx = v[0] - u[0];
+                        let dy = v[1] - u[1];
+                        dx * dx + dy * dy
+                    };
+                    area2 / (d2(a, b) + d2(b, c) + d2(c, a)).max(1e-24)
+                };
+                let mut rem: Vec<usize> = (0..m).collect();
+                let mut emitted: Vec<[usize; 3]> = Vec::with_capacity(m - 2);
+                while rem.len() > 3 {
+                    let rl = rem.len();
+                    let mut best: Option<(usize, [usize; 3], f64)> = None;
+                    for i in 0..rl {
+                        let prev = rem[(i + rl - 1) % rl];
+                        let curr = rem[i];
+                        let next = rem[(i + 1) % rl];
+                        let (a, b, c) = (pts2[prev], pts2[curr], pts2[next]);
+                        let area2 = cross2(a, b, c);
+                        if area2 <= 1e-10 {
+                            continue;
+                        }
+                        let blocked = rem.iter().any(|&idx| {
+                            idx != prev
+                                && idx != curr
+                                && idx != next
+                                && (blocks_ear(pts2[idx], a, b, c)
+                                    || chord_blocked(pts2[idx], c, a, EAR_CHORD_EPS))
+                        });
+                        let q = ear_quality(area2, a, b, c);
+                        if !blocked && best.is_none_or(|(_, _, best_q)| q > best_q) {
+                            best = Some((i, [prev, curr, next], q));
+                        }
+                    }
+                    if let Some((pos, tri, _)) = best {
+                        emitted.push(tri);
+                        rem.remove(pos);
+                    } else {
+                        break;
+                    }
+                }
+                let ear_ok = rem.len() == 3 && {
+                    let (a, b, c) = (pts2[rem[0]], pts2[rem[1]], pts2[rem[2]]);
+                    if cross2(a, b, c) > 1e-10 {
+                        emitted.push([rem[0], rem[1], rem[2]]);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if ear_ok {
+                    for [i0, i1, i2] in emitted {
+                        tris.push([verts[refined[i0]], verts[refined[i1]], verts[refined[i2]]]);
+                    }
+                } else {
+                    // First prefer a strictly outward-oriented centroid fan (no fold-back triangles).
+                    let mut center = [0.0_f64; 3];
+                    for &id in &refined {
+                        center = add3(center, verts[id]);
+                    }
+                    center = scale3(center, 1.0 / refined.len() as f64);
+                    let fan_ok = (0..m).all(|k| {
+                        let a = verts[refined[k]];
+                        let b = verts[refined[(k + 1) % m]];
+                        let cr = cross3(sub3(a, center), sub3(b, center));
+                        dot3(cr, plane.normal) > 1e-11
+                    });
+                    if fan_ok {
+                        for k in 0..m {
+                            let a = verts[refined[k]];
+                            let b = verts[refined[(k + 1) % m]];
+                            tris.push([center, a, b]);
+                        }
+                    } else {
+                        // Concave/sliver loop: retry ear-clipping down to weld_triangles' exact 1e-12
+                        // floor so no coplanar fold-back triangles are introduced.
+                        let mut rem2: Vec<usize> = (0..m).collect();
+                        let mut emitted2: Vec<[usize; 3]> = Vec::with_capacity(m - 2);
+                        while rem2.len() > 3 {
+                            let rl = rem2.len();
+                            let mut best: Option<(usize, [usize; 3], f64)> = None;
+                            for i in 0..rl {
+                                let prev = rem2[(i + rl - 1) % rl];
+                                let curr = rem2[i];
+                                let next = rem2[(i + 1) % rl];
+                                let (a, b, c) = (pts2[prev], pts2[curr], pts2[next]);
+                                let area2 = cross2(a, b, c);
+                                if area2 <= 1e-12 {
+                                    continue;
+                                }
+                                let blocked = rem2.iter().any(|&idx| {
+                                    idx != prev && idx != curr && idx != next && blocks_ear(pts2[idx], a, b, c)
+                                });
+                                let q = ear_quality(area2, a, b, c);
+                                if !blocked && best.is_none_or(|(_, _, best_q)| q > best_q) {
+                                    best = Some((i, [prev, curr, next], q));
+                                }
+                            }
+                            if let Some((pos, tri, _)) = best {
+                                emitted2.push(tri);
+                                rem2.remove(pos);
+                            } else {
+                                break;
+                            }
+                        }
+                        let ear2_ok = rem2.len() == 3 && {
+                            if cross2(pts2[rem2[0]], pts2[rem2[1]], pts2[rem2[2]]) > 1e-12 {
+                                emitted2.push([rem2[0], rem2[1], rem2[2]]);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if ear2_ok {
+                            for [i0, i1, i2] in emitted2 {
+                                tris.push([verts[refined[i0]], verts[refined[i1]], verts[refined[i2]]]);
+                            }
+                        } else {
+                            for k in 0..m {
+                                let a = verts[refined[k]];
+                                let b = verts[refined[(k + 1) % m]];
+                                tris.push([center, a, b]);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -495,40 +680,221 @@ pub enum CsgOp {
     Intersect,
 }
 
-pub fn csg_boolean(a_mesh: &SolidMesh, b_mesh: &SolidMesh, op: CsgOp) -> SolidMesh {
-    let mut a = BspNode::new(mesh_to_polygons(a_mesh));
-    let mut b = BspNode::new(mesh_to_polygons(b_mesh));
+fn polys_bbox(polys: &[Polygon], pad: f64) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in polys {
+        for v in &p.verts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+    }
+    if !lo[0].is_finite() {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    for k in 0..3 {
+        lo[k] -= pad;
+        hi[k] += pad;
+    }
+    (lo, hi)
+}
 
-    match op {
-        CsgOp::Union => {
-            a.clip_to(&b);
-            b.clip_to(&a);
-            b.invert();
-            b.clip_to(&a);
-            b.invert();
-            a.build(b.all_polygons());
+fn poly_overlaps_bbox(poly: &Polygon, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    let mut plo = [f64::INFINITY; 3];
+    let mut phi = [f64::NEG_INFINITY; 3];
+    for v in &poly.verts {
+        for k in 0..3 {
+            plo[k] = plo[k].min(v[k]);
+            phi[k] = phi[k].max(v[k]);
         }
-        CsgOp::Subtract => {
-            a.invert();
-            a.clip_to(&b);
-            b.clip_to(&a);
-            b.invert();
-            b.clip_to(&a);
-            b.invert();
-            a.build(b.all_polygons());
-            a.invert();
+    }
+    (0..3).all(|k| plo[k] <= hi[k] && phi[k] >= lo[k])
+}
+
+fn flip_polys(mut ps: Vec<Polygon>) -> Vec<Polygon> {
+    for p in &mut ps {
+        p.flip();
+    }
+    ps
+}
+
+fn clip_drop_coplanar(bsp: &BspNode, ps: Vec<Polygon>) -> Vec<Polygon> {
+    if ps.is_empty() {
+        return ps;
+    }
+    let p1 = bsp.clip_polygons(ps);
+    if p1.is_empty() {
+        return p1;
+    }
+    flip_polys(bsp.clip_polygons(flip_polys(p1)))
+}
+
+fn clip_polys_to_aabb(
+    polys: Vec<Polygon>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> (Vec<Polygon>, Vec<Polygon>) {
+    let margin = [
+        ((hi[0] - lo[0]).max(1e-3) * 0.02).clamp(PLANE_EPS * 4.0, 0.25),
+        ((hi[1] - lo[1]).max(1e-3) * 0.02).clamp(PLANE_EPS * 4.0, 0.25),
+        ((hi[2] - lo[2]).max(1e-3) * 0.02).clamp(PLANE_EPS * 4.0, 0.25),
+    ];
+    let min_strip = [
+        ((hi[0] - lo[0]).max(1e-3) * 0.01).clamp(PLANE_EPS * 4.0, 0.02),
+        ((hi[1] - lo[1]).max(1e-3) * 0.01).clamp(PLANE_EPS * 4.0, 0.02),
+        ((hi[2] - lo[2]).max(1e-3) * 0.01).clamp(PLANE_EPS * 4.0, 0.02),
+    ];
+    let planes: [(usize, f64, f64); 6] = [
+        (0, lo[0] - margin[0], -1.0),
+        (0, hi[0] + margin[0], 1.0),
+        (1, lo[1] - margin[1], -1.0),
+        (1, hi[1] + margin[1], 1.0),
+        (2, lo[2] - margin[2], -1.0),
+        (2, hi[2] + margin[2], 1.0),
+    ];
+    let mut inside = Vec::with_capacity(polys.len());
+    let mut outside = Vec::new();
+    for poly in polys {
+        let mut curr_opt = Some(poly);
+        for &(axis, cut, sign) in &planes {
+            let Some(curr) = curr_opt.take() else {
+                break;
+            };
+            let mut min_s = f64::INFINITY;
+            let mut max_s = f64::NEG_INFINITY;
+            for v in &curr.verts {
+                let s = sign * (v[axis] - cut);
+                min_s = min_s.min(s);
+                max_s = max_s.max(s);
+            }
+            if min_s >= -PLANE_EPS {
+                outside.push(curr);
+                break;
+            }
+            if max_s <= PLANE_EPS || max_s < min_strip[axis] || min_s > -min_strip[axis] {
+                curr_opt = Some(curr);
+                continue;
+            }
+            let mut normal = [0.0; 3];
+            normal[axis] = sign;
+            let plane = Plane {
+                normal,
+                w: sign * cut,
+            };
+            let mut cf = Vec::new();
+            let mut cb = Vec::new();
+            let mut front = Vec::new();
+            let mut back = Vec::new();
+            plane.split_polygon(&curr, &mut cf, &mut cb, &mut front, &mut back);
+            outside.extend(front);
+            outside.extend(cf);
+            if back.len() == 1 {
+                curr_opt = back.pop();
+            } else if back.is_empty() {
+                break;
+            } else {
+                curr_opt = back.pop();
+                inside.extend(back);
+            }
         }
-        CsgOp::Intersect => {
-            a.invert();
-            b.clip_to(&a);
-            b.invert();
-            a.clip_to(&b);
-            b.clip_to(&a);
-            a.build(b.all_polygons());
-            a.invert();
+        if let Some(rem) = curr_opt {
+            inside.push(rem);
+        }
+    }
+    (inside, outside)
+}
+
+pub fn csg_boolean(a_mesh: &SolidMesh, b_mesh: &SolidMesh, op: CsgOp) -> SolidMesh {
+    let a_polys = mesh_to_polygons(a_mesh);
+    let b_polys = mesh_to_polygons(b_mesh);
+    let pad = PLANE_EPS * 4.0;
+    let (a_lo, a_hi) = polys_bbox(&a_polys, pad);
+    let (b_lo, b_hi) = polys_bbox(&b_polys, pad);
+
+    let (mut a_ov, mut a_disjoint) = (Vec::new(), Vec::new());
+    for p in &a_polys {
+        if poly_overlaps_bbox(p, b_lo, b_hi) {
+            a_ov.push(p.clone());
+        } else {
+            a_disjoint.push(p.clone());
+        }
+    }
+    let (mut b_ov, mut b_disjoint) = (Vec::new(), Vec::new());
+    for p in &b_polys {
+        if poly_overlaps_bbox(p, a_lo, a_hi) {
+            b_ov.push(p.clone());
+        } else {
+            b_disjoint.push(p.clone());
         }
     }
 
-    let polys = a.all_polygons();
-    resolve_t_junctions_and_triangulate(&polys)
+    let mut out = Vec::with_capacity(a_polys.len() + b_polys.len());
+    match op {
+        CsgOp::Union => {
+            out.append(&mut a_disjoint);
+            out.append(&mut b_disjoint);
+            if !a_ov.is_empty() {
+                let b_bsp = BspNode::new(b_polys.clone());
+                let (a_in, a_out) = clip_polys_to_aabb(a_ov, b_lo, b_hi);
+                out.extend(a_out);
+                if !a_in.is_empty() {
+                    out.extend(b_bsp.clip_polygons(a_in));
+                }
+            }
+            if !b_ov.is_empty() {
+                let a_bsp = BspNode::new(a_polys);
+                let (b_in, b_out) = clip_polys_to_aabb(b_ov, a_lo, a_hi);
+                out.extend(b_out);
+                if !b_in.is_empty() {
+                    out.extend(clip_drop_coplanar(&a_bsp, b_in));
+                }
+            }
+        }
+        CsgOp::Subtract => {
+            out.append(&mut a_disjoint);
+            if !a_ov.is_empty() {
+                let b_bsp = BspNode::new(b_polys);
+                let (a_in, a_out) = clip_polys_to_aabb(a_ov, b_lo, b_hi);
+                out.extend(a_out);
+                if !a_in.is_empty() {
+                    out.extend(flip_polys(b_bsp.clip_polygons(flip_polys(a_in))));
+                }
+            }
+            if !b_ov.is_empty() {
+                let mut a_bsp_inv = BspNode::new(a_polys);
+                a_bsp_inv.invert();
+                let (b_in, _b_out) = clip_polys_to_aabb(b_ov, a_lo, a_hi);
+                if !b_in.is_empty() {
+                    out.extend(flip_polys(clip_drop_coplanar(&a_bsp_inv, b_in)));
+                }
+            }
+        }
+        CsgOp::Intersect => {
+            // When one solid lies strictly inside the other, only the inner solid's faces
+            // overlap the outer solid's bbox, so check `a_ov` and `b_ov` independently.
+            let b_overlaps_a = (0..3).all(|k| a_lo[k] <= b_hi[k] && a_hi[k] >= b_lo[k]);
+            if b_overlaps_a {
+                if !a_ov.is_empty() {
+                    let mut b_bsp_inv = BspNode::new(b_polys);
+                    b_bsp_inv.invert();
+                    let (a_in, _a_out) = clip_polys_to_aabb(a_ov, b_lo, b_hi);
+                    if !a_in.is_empty() {
+                        out.extend(flip_polys(b_bsp_inv.clip_polygons(flip_polys(a_in))));
+                    }
+                }
+                if !b_ov.is_empty() {
+                    let mut a_bsp_inv = BspNode::new(a_polys);
+                    a_bsp_inv.invert();
+                    let (b_in, _b_out) = clip_polys_to_aabb(b_ov, a_lo, a_hi);
+                    if !b_in.is_empty() {
+                        out.extend(clip_drop_coplanar(&a_bsp_inv, b_in));
+                    }
+                }
+            }
+        }
+    }
+
+    resolve_t_junctions_and_triangulate(&out)
 }

@@ -132,6 +132,12 @@ function extractEntities(nodes: readonly CollectedNode[]): CadEntity2D[] {
 // Use the exact geometry key so even a hash collision cannot drop an edited copy.
 function* physicalParts(nodes: readonly CollectedNode[], includeIslands = false) {
   const seen = new Set<string>();
+  const sheetGeomKeys = new Set<string>();
+  for (const n of nodes) {
+    if (!isCadOwnedNode(n) || n.nodeType !== "cad_sheet") continue;
+    const mesh = n.props && resolveNodeMesh(n.props);
+    if (mesh) sheetGeomKeys.add(JSON.stringify([mesh.vertices, mesh.indices]));
+  }
   for (const n of nodes) {
     if (!isCadOwnedNode(n) || (!includeIslands && n.type === "vector_island")) continue;
     const mesh = n.props && resolveNodeMesh(n.props);
@@ -140,6 +146,10 @@ function* physicalParts(nodes: readonly CollectedNode[], includeIslands = false)
         (!Array.isArray(n.props.entities) || !n.props.entities.length)) continue;
     const id = n.props?.partId;
     const partId = typeof id === "string" && id ? id : undefined;
+    const geomKey = mesh ? JSON.stringify([mesh.vertices, mesh.indices]) : undefined;
+    // An unlabelled standalone preview (e.g. cad_solid_view without partId) showing the exact
+    // same geometry as an existing cad_sheet must not double-export into STL/3MF/BOM.
+    if (geomKey && !partId && n.nodeType !== "cad_sheet" && sheetGeomKeys.has(geomKey)) continue;
     const key = mesh && (partId || n.nodeType === "cad_sheet")
       ? JSON.stringify([partId, mesh.vertices, mesh.indices])
       : partId && "part:" + partId;

@@ -123,13 +123,13 @@ canvasBase:
   snapProviderIds: ["cad-osnap-provider"]
   dashboardIntents:
     - id: "cad-mechanical-sheet"
-      matchTerms: ["CAD drawing", "engineering drawing", "technical drawing", "GD&T", "three-view", "3-view", "orthographic", "工程图", "机械图纸", "三视图", "零件图", "製図", "三面図"]
+      matchTerms: ["CAD", "CAD drawing", "engineering drawing", "technical drawing", "GD&T", "three-view", "3-view", "orthographic", "parametric sketch", "2d sketch", "constrained sketch", "section view", "title block", "BOM", "工程图", "工程图纸", "机械图纸", "机械制图", "三视图", "零件图", "参数化草图", "2D草图", "2D 草图", "全约束", "约束草图", "公差", "形位公差", "剖视图", "圆角矩形", "安装板", "製図", "三面図"]
       label: "Mechanical 3-View Sheet"
       icon: "compass"
       pagePresetId: "iso-a3-land"
       prompt: "Create an ISO A3 millimeter mechanical engineering drawing sheet for a machined mounting bracket with constrained base sketch, watertight 3D CSG solid, HLR front/top/right/isometric projections, associative dimensions, GD&T flatness/perpendicularity callouts, and title block"
     - id: "cad-3d-part"
-      matchTerms: ["3D CAD", "CSG solid", "STL", "3MF", "STEP", "parametric part", "bracket", "flange", "三维建模", "参数化零件", "实体模型", "法兰"]
+      matchTerms: ["3D CAD", "CSG solid", "STL", "3MF", "STEP", "parametric part", "bracket", "flange", "revolve", "extrude", "loft", "sweep", "boolean subtract", "mounting plate", "stepped shaft", "motor mount", "cooling plate", "三维建模", "参数化零件", "实体模型", "法兰", "法兰盘", "长方体零件", "通孔", "布尔减法", "布尔运算", "旋转体", "阶梯轴", "冷却板", "电机安装座", "安装座", "支架", "放样", "扫掠", "拉伸", "阵列", "工作平面"]
       label: "Parametric 3D Solid"
       icon: "box"
       pagePresetId: "iso-a3-land"
@@ -579,7 +579,7 @@ ai:
                           scale: { $ref: "#/definitions/scalar" }
                           sectionLabel: { type: string }
                           label: { type: string }
-                          originMm: { type: object, properties: { x: { type: number }, y: { type: number } } }
+                          originMm: { type: object, description: "View center (cx, cy) in sheet mm; omit for automatic 2x2 grid placement.", properties: { x: { type: number }, y: { type: number } } }
                           bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
                           sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
                           showHiddenLines: { type: boolean }
@@ -836,6 +836,7 @@ ai:
               b: { $ref: "#/definitions/buildFeatureNode" }
         properties:
           name: { type: string }
+          nodeId: { type: string }
           features:
             type: array
             minItems: 1
@@ -1155,7 +1156,7 @@ ai:
                           scale: { $ref: "#/definitions/scalar" }
                           sectionLabel: { type: string }
                           label: { type: string }
-                          originMm: { type: object, properties: { x: { type: number }, y: { type: number } } }
+                          originMm: { type: object, description: "View center (cx, cy) in sheet mm; omit for automatic 2x2 grid placement.", properties: { x: { type: number }, y: { type: number } } }
                           bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
                           sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
                           showHiddenLines: { type: boolean }
@@ -1227,7 +1228,7 @@ ai:
       editability: "island-source"
       streaming: "atomic-compile"
       contractVersion: 1
-      whenToUse: "Precision 2D DWG/DXF drawings, constrained sketches, GD&T, and HLR 3-view sheets."
+      whenToUse: "Precision 2D DWG/DXF drawings, constrained sketches, GD&T, and HLR 3-view sheets. Call read_skill('heybiubiu-cad-studio') first for CAD DSL syntax."
     - id: "cad-3d-solid"
       capabilityId: "heybiubiu.cad.mcp.cad_build_solid"
       operation: "execute"

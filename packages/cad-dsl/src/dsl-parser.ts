@@ -244,7 +244,7 @@ function flags(kv: Record<string, string>, ...keys: string[]) {
 }
 
 function parseStandard(raw: string): CadDraftingStandard {
-  const s = raw;
+  const s = raw === "GB/T" ? "GB" : raw;
   if (s !== "ISO" && s !== "GB" && s !== "ASME") throw new SyntaxError("Unsupported drafting standard " + raw);
   return s;
 }
@@ -875,6 +875,9 @@ export function parseCadDsl(source: string, docId?: string): DslParseResult {
           if (!titleBlock || typeof titleBlock !== "object" || Array.isArray(titleBlock) || kv.partNumber !== undefined) {
             throw new SyntaxError("Invalid title block");
           }
+          if ((titleBlock as { standard?: unknown }).standard === "GB/T") {
+            titleBlock = { ...titleBlock, standard: "GB" };
+          }
         } else if (kv.partNumber !== undefined) {
           titleBlock = { partNumber: kv.partNumber } as CadDrawingSheet["titleBlock"];
         }
@@ -1183,7 +1186,7 @@ export function formatCadDsl(doc: CadDocumentAst): string {
     lines.push(parts.join(" "));
   }
 
-  for (const layer of doc.layers) {
+  for (const layer of doc.layers === undefined ? [] : doc.layers) {
     assertOnlyFormattedKeys(layer, new Set(["id", "name", "colorToken", "colorHex", "lineType", "lineWeightMm",
       "spotColor", "visible", "locked", "printable"]), "layer " + layer.id);
     if (layer.colorToken !== undefined && layer.colorHex !== undefined) throw new Error("Cannot format two layer colors");
@@ -1270,7 +1273,7 @@ export function formatCadDsl(doc: CadDocumentAst): string {
       if (ent.construction !== undefined) lines[before] += " construction=" + ent.construction;
       if (ent.layer) lines[before] += " layer=" + formatName(ent.layer);
     }
-    for (const c of sk.constraints) {
+    for (const c of sk.constraints ?? []) {
       assertPlainArray(c.refs, "refs");
       assertOnlyFormattedKeys(c, new Set(["kind", "id", "refs", "value", "valueDeg", "axisRef"]), "constraint " + c.id);
       const args = [`  constrain ${c.kind} (${c.refs.join(", ")})`, "id=" + c.id];

@@ -172,6 +172,88 @@ export function entityPathData(e: CadEntity2D): string {
   return "";
 }
 
+const GDT_VECTOR_SYMBOLS = new Set([
+  "⏥", "⏤", "○", "⌭", "⌒", "⌓", "∥", "⊥", "∠", "⌖", "◎", "⌯", "↗", "⌰",
+]);
+
+function normalizeSvgTextGlyphs(raw: string): string {
+  return raw.replaceAll("\u2300", "\u00D8");
+}
+
+function arrowHeadPath(tipX: number, tipY: number, fromX: number, fromY: number, fill: string, len = 2.2, halfW = 0.45): string {
+  const dx = tipX - fromX;
+  const dy = tipY - fromY;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 4.5) return "";
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const bx = tipX - ux * len;
+  const by = tipY - uy * len;
+  const px = -uy * halfW;
+  const py = ux * halfW;
+  return `<path d="M ${fmtNum(tipX)} ${fmtNum(tipY)} L ${fmtNum(bx + px)} ${fmtNum(by + py)} L ${fmtNum(bx - px)} ${fmtNum(by - py)} Z" fill="${fill}" stroke="none"/>`;
+}
+
+export function formatIsoScale(scaleRatio: number): string {
+  if (!Number.isFinite(scaleRatio) || scaleRatio <= 1e-6) return "1:1";
+  if (scaleRatio >= 1 - 1e-6) return `1:${fmtNum(scaleRatio, 2)}`;
+  return `${fmtNum(1 / scaleRatio, 2)}:1`;
+}
+
+function renderGdtSymbolVector(sym: string, cx: number, cy: number, size: number, stroke = "#0F172A"): string {
+  const r = size * 0.42;
+  const sw = Math.max(0.18, size * 0.085);
+  const f = (v: number) => fmtNum(v, 3);
+  let body = "";
+  switch (sym) {
+    case "⏥": // flatness
+      body = `<path d="M ${f(cx - r * 0.9)} ${f(cy + r * 0.55)} L ${f(cx - r * 0.3)} ${f(cy - r * 0.55)} L ${f(cx + r * 0.9)} ${f(cy - r * 0.55)} L ${f(cx + r * 0.3)} ${f(cy + r * 0.55)} Z"/>`;
+      break;
+    case "⏤": // straightness
+      body = `<line x1="${f(cx - r)}" y1="${f(cy)}" x2="${f(cx + r)}" y2="${f(cy)}"/>`;
+      break;
+    case "○": // circularity
+      body = `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r * 0.85)}"/>`;
+      break;
+    case "⌭": // cylindricity
+      body = `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r * 0.55)}"/><line x1="${f(cx - r * 0.95)}" y1="${f(cy + r * 0.7)}" x2="${f(cx - r * 0.15)}" y2="${f(cy - r * 0.85)}"/><line x1="${f(cx + r * 0.15)}" y1="${f(cy + r * 0.85)}" x2="${f(cx + r * 0.95)}" y2="${f(cy - r * 0.7)}"/>`;
+      break;
+    case "⌒": // profile of a line
+      body = `<path d="M ${f(cx - r * 0.9)} ${f(cy + r * 0.4)} A ${f(r * 0.9)} ${f(r * 0.9)} 0 0 1 ${f(cx + r * 0.9)} ${f(cy + r * 0.4)}"/>`;
+      break;
+    case "⌓": // profile of a surface
+      body = `<path d="M ${f(cx - r * 0.9)} ${f(cy + r * 0.4)} A ${f(r * 0.9)} ${f(r * 0.9)} 0 0 1 ${f(cx + r * 0.9)} ${f(cy + r * 0.4)} Z"/>`;
+      break;
+    case "∥": // parallelism
+      body = `<line x1="${f(cx - r * 0.75)}" y1="${f(cy + r * 0.8)}" x2="${f(cx - r * 0.05)}" y2="${f(cy - r * 0.8)}"/><line x1="${f(cx + r * 0.05)}" y1="${f(cy + r * 0.8)}" x2="${f(cx + r * 0.75)}" y2="${f(cy - r * 0.8)}"/>`;
+      break;
+    case "⊥": // perpendicularity
+      body = `<line x1="${f(cx - r * 0.85)}" y1="${f(cy + r * 0.75)}" x2="${f(cx + r * 0.85)}" y2="${f(cy + r * 0.75)}"/><line x1="${f(cx)}" y1="${f(cy + r * 0.75)}" x2="${f(cx)}" y2="${f(cy - r * 0.85)}"/>`;
+      break;
+    case "∠": // angularity
+      body = `<path d="M ${f(cx + r * 0.85)} ${f(cy + r * 0.7)} L ${f(cx - r * 0.85)} ${f(cy + r * 0.7)} L ${f(cx + r * 0.65)} ${f(cy - r * 0.75)}"/>`;
+      break;
+    case "⌖": // position
+      body = `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r * 0.55)}"/><line x1="${f(cx - r)}" y1="${f(cy)}" x2="${f(cx + r)}" y2="${f(cy)}"/><line x1="${f(cx)}" y1="${f(cy - r)}" x2="${f(cx)}" y2="${f(cy + r)}"/>`;
+      break;
+    case "◎": // concentricity
+      body = `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r * 0.85)}"/><circle cx="${f(cx)}" cy="${f(cy)}" r="${f(r * 0.45)}"/>`;
+      break;
+    case "⌯": // symmetry
+      body = `<line x1="${f(cx - r * 0.9)}" y1="${f(cy)}" x2="${f(cx + r * 0.9)}" y2="${f(cy)}"/><line x1="${f(cx - r * 0.5)}" y1="${f(cy - r * 0.55)}" x2="${f(cx + r * 0.5)}" y2="${f(cy - r * 0.55)}"/><line x1="${f(cx - r * 0.5)}" y1="${f(cy + r * 0.55)}" x2="${f(cx + r * 0.5)}" y2="${f(cy + r * 0.55)}"/>`;
+      break;
+    case "↗": // circular runout
+      body = `<line x1="${f(cx - r * 0.65)}" y1="${f(cy + r * 0.8)}" x2="${f(cx + r * 0.55)}" y2="${f(cy - r * 0.75)}"/><path d="M ${f(cx + r * 0.1)} ${f(cy - r * 0.65)} L ${f(cx + r * 0.55)} ${f(cy - r * 0.75)} L ${f(cx + r * 0.65)} ${f(cy - r * 0.25)}"/>`;
+      break;
+    case "⌰": // total runout
+      body = `<line x1="${f(cx - r * 0.9)}" y1="${f(cy + r * 0.7)}" x2="${f(cx - r * 0.1)}" y2="${f(cy - r * 0.7)}"/><line x1="${f(cx - r * 0.05)}" y1="${f(cy + r * 0.7)}" x2="${f(cx + r * 0.75)}" y2="${f(cy - r * 0.7)}"/><line x1="${f(cx - r * 0.9)}" y1="${f(cy + r * 0.7)}" x2="${f(cx - r * 0.05)}" y2="${f(cy + r * 0.7)}"/><path d="M ${f(cx - r * 0.45)} ${f(cy - r * 0.58)} L ${f(cx - r * 0.1)} ${f(cy - r * 0.7)} L ${f(cx)} ${f(cy - r * 0.35)}"/><path d="M ${f(cx + r * 0.4)} ${f(cy - r * 0.58)} L ${f(cx + r * 0.75)} ${f(cy - r * 0.7)} L ${f(cx + r * 0.85)} ${f(cy - r * 0.35)}"/>`;
+      break;
+    default:
+      return "";
+  }
+  return `<g data-gdt-symbol="${escXml(sym)}" fill="none" stroke="${stroke}" stroke-width="${f(sw)}" stroke-linecap="round" stroke-linejoin="round"><title>${escXml(sym)}</title>${body}</g>`;
+}
+
 export function renderEntityPrimitives(input: {
   entities: ReadonlyArray<CadEntity2D>;
   showCenterlines?: boolean;
@@ -186,7 +268,7 @@ export function renderEntityPrimitives(input: {
     const isDim = layer.includes("DIM");
     if (!entityIsVisible(e,input)) continue;
     parts.push(`<g data-layer="${escXml(entityLayer(e))}">`);
-    const stroke = construction ? "#64748B" : isCenter ? "#0284C7" : isDim ? "#059669" : isHidden ? "#475569" : "#0F172A";
+    const stroke = construction ? "#64748B" : isCenter ? "#0284C7" : isDim ? "#047857" : isHidden ? "#475569" : "#0F172A";
     const dash = construction ? ` stroke-dasharray="3 1.5"` : isCenter ? ` stroke-dasharray="8 2 2 2"` : isHidden ? ` stroke-dasharray="4 2"` : "";
     const sw = construction ? 0.18 : isCenter || isDim ? 0.25 : isHidden ? 0.3 : 0.5;
     if (e.kind === "point" && e.x1 !== undefined && e.y1 !== undefined) {
@@ -205,35 +287,101 @@ export function renderEntityPrimitives(input: {
       if (e.dimKind === "linear" && e.textAt) {
         const angle = (e.dimRotationDeg ?? 0)*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
         const {x,y} = e.textAt;
-        const project = (px:number,py:number) => {
+        const projPt = (px:number,py:number) => {
           const along = (px-x)*c + (py-y)*s;
-          return fmtNum(x+along*c)+" "+fmtNum(y+along*s);
+          return [x+along*c, y+along*s] as const;
         };
-        const path = ["M",fmtNum(e.x1),fmtNum(e.y1),"L",project(e.x1,e.y1),project(e.x2,e.y2),fmtNum(e.x2),fmtNum(e.y2)];
+        const [d1x, d1y] = projPt(e.x1, e.y1);
+        const [d2x, d2y] = projPt(e.x2, e.y2);
+        const path = ["M",fmtNum(e.x1),fmtNum(e.y1),"L",fmtNum(d1x)+" "+fmtNum(d1y),fmtNum(d2x)+" "+fmtNum(d2y),fmtNum(e.x2),fmtNum(e.y2)];
         parts.push(`<path d="${path.join(" ")}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
-      } else if (e.dimKind !== "angular" || !e.p15) parts.push(`<line x1="${fmtNum(e.x1)}" y1="${fmtNum(e.y1)}" x2="${fmtNum(e.x2)}" y2="${fmtNum(e.y2)}" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
+        if (e.kind === "dimension") {
+          parts.push(arrowHeadPath(d1x, d1y, d2x, d2y, stroke));
+          parts.push(arrowHeadPath(d2x, d2y, d1x, d1y, stroke));
+        }
+      } else if (e.dimKind !== "angular" || !e.p15) {
+        parts.push(`<line x1="${fmtNum(e.x1)}" y1="${fmtNum(e.y1)}" x2="${fmtNum(e.x2)}" y2="${fmtNum(e.y2)}" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
+        if (e.kind === "dimension" && e.dimKind === "diameter") {
+          parts.push(arrowHeadPath(e.x1, e.y1, e.x2, e.y2, stroke));
+          parts.push(arrowHeadPath(e.x2, e.y2, e.x1, e.y1, stroke));
+        } else if (e.kind === "dimension" && e.dimKind === "radius") {
+          parts.push(arrowHeadPath(e.x2, e.y2, e.x1, e.y1, stroke));
+        } else if (e.kind === "line" && e.id?.endsWith(".leader0")) {
+          parts.push(arrowHeadPath(e.x1, e.y1, e.x2, e.y2, stroke, 2.4, 0.55));
+        }
+      }
       if (e.kind === "dimension") {
         const x = e.textAt?.x ?? (e.x1+e.x2)/2, y = e.textAt?.y ?? (e.y1+e.y2)/2;
-        const value = fmtNum(dimensionMeasurement(e));
+        const fontSize = e.heightMm ?? 3.5;
+        const value = fmtNum(dimensionMeasurement(e), 2);
+        if ((e.dimKind === "radius" || e.dimKind === "diameter") && e.textAt) {
+          let ax = e.x2;
+          let ay = e.y2;
+          if (e.dimKind === "diameter") {
+            const d1 = Math.hypot(e.textAt.x - e.x1, e.textAt.y - e.y1);
+            const d2 = Math.hypot(e.textAt.x - e.x2, e.textAt.y - e.y2);
+            if (d1 < d2) {
+              ax = e.x1;
+              ay = e.y1;
+            }
+          }
+          const dx = e.textAt.x - ax, dy = e.textAt.y - ay;
+          const dist = Math.hypot(dx, dy);
+          if (dist > fontSize * 0.8) {
+            const stop = Math.max(0, dist - fontSize * 0.7);
+            const lx = ax + (dx / dist) * stop;
+            const ly = ay + (dy / dist) * stop;
+            parts.push(`<line x1="${fmtNum(ax)}" y1="${fmtNum(ay)}" x2="${fmtNum(lx)}" y2="${fmtNum(ly)}" stroke="${stroke}" stroke-width="${sw}"/>`);
+          }
+        }
         if (e.dimKind === "angular" && e.p15) {
           const vertex = e.p15, end = e.p16 && e.definition ? e.definition : { x:e.x2, y:e.y2 };
           const start = e.p16 ? { x:e.x2, y:e.y2 } : vertex;
           parts.push(`<path d="M ${fmtNum(e.x1)} ${fmtNum(e.y1)} L ${fmtNum(start.x)} ${fmtNum(start.y)} M ${fmtNum(vertex.x)} ${fmtNum(vertex.y)} L ${fmtNum(end.x)} ${fmtNum(end.y)}" stroke="${stroke}" stroke-width="${sw}" fill="none"/>`);
         }
         const formatted = e.dimKind === "angular" ? value+"°" : e.dimKind === "radius" ? "R"+value
-          : e.dimKind === "diameter" ? "⌀"+value : value;
-        const label = (e.text ?? "<>").replaceAll("<>", formatted);
-        parts.push(`<text x="${fmtNum(x)}" y="${fmtNum(y)}" text-anchor="middle" fill="${stroke}" font-size="${fmtNum(e.heightMm ?? 3.5)}">${escXml(label)}</text>`);
+          : e.dimKind === "diameter" ? "Ø"+value : value;
+        const label = normalizeSvgTextGlyphs((e.text ?? "<>").replaceAll("<>", formatted));
+        // Compute opaque white halo rect + alphabetic baseline shift so Skia's SVG display-list
+        // recorder (which rejects `dominant-baseline` and stroked `<text>`) renders crisp text.
+        let estTextW = 0;
+        for (const ch of label) {
+          estTextW += ch.charCodeAt(0) > 0x7f ? fontSize * 0.92 : fontSize * 0.62;
+        }
+        const haloW = Math.max(fontSize * 1.4, estTextW + fontSize * 0.5);
+        const haloH = fontSize * 1.32;
+        const textY = y + fontSize * 0.35;
+        parts.push(`<rect x="${fmtNum(x - haloW * 0.5)}" y="${fmtNum(y - haloH * 0.5)}" width="${fmtNum(haloW)}" height="${fmtNum(haloH)}" fill="#FFFFFF" stroke="none"/>`);
+        parts.push(`<text x="${fmtNum(x)}" y="${fmtNum(textY)}" text-anchor="middle" fill="${stroke}" stroke="none" font-size="${fmtNum(fontSize)}">${escXml(label)}</text>`);
       }
     } else if (e.kind === "circle" && typeof e.cx === "number" && typeof e.cy === "number" && typeof e.r === "number") {
       parts.push(`<circle cx="${fmtNum(e.cx)}" cy="${fmtNum(e.cy)}" r="${fmtNum(e.r)}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
     } else if (e.kind === "arc" || e.kind === "polyline") {
       const path = entityPathData(e);
-      if (path) parts.push(`<path d="${path}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
+      if (path) {
+        if (e.id?.endsWith(".datumTri") || e.id?.endsWith(".datumFrameTri")) {
+          parts.push(`<path d="${path}" fill="#0F172A" stroke="none"/>`);
+        } else if (e.id?.endsWith(".datumBox")) {
+          parts.push(`<path d="${path}" fill="#FFFFFF" stroke="#0F172A" stroke-width="0.35"/>`);
+        } else {
+          parts.push(`<path d="${path}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
+        }
+      }
     } else if (e.kind === "text" && typeof e.x1 === "number" && typeof e.y1 === "number" && e.text) {
+      const trimmed = e.text.trim();
+      const fontSize = e.heightMm ?? 3.5;
+      if (layer === "GDT" && GDT_VECTOR_SYMBOLS.has(trimmed)) {
+        const vec = renderGdtSymbolVector(trimmed, e.x1 + fontSize * 0.31, e.y1 - fontSize * 0.35, fontSize * 1.15);
+        if (vec) {
+          parts.push(vec);
+          parts.push("</g>");
+          continue;
+        }
+      }
+      const anchor = e.id?.endsWith(".datumText") ? ' text-anchor="middle"' : "";
       const flags = e.flags ?? 0, origin = fmtNum(e.x1)+" "+fmtNum(e.y1);
       const flip = flags & 6 ? ` translate(${origin}) scale(${flags & 2 ? -1 : 1} ${flags & 4 ? -1 : 1}) translate(${fmtNum(-e.x1)} ${fmtNum(-e.y1)})` : "";
-      parts.push(`<text x="${fmtNum(e.x1)}" y="${fmtNum(e.y1)}" fill="#0F172A" font-family="sans-serif" font-size="${fmtNum(e.heightMm ?? 3.5)}" transform="rotate(${fmtNum(e.rotationDeg ?? 0)} ${fmtNum(e.x1)} ${fmtNum(e.y1)})${flip}">${escXml(e.text)}</text>`);
+      parts.push(`<text x="${fmtNum(e.x1)}" y="${fmtNum(e.y1)}"${anchor} fill="#0F172A" stroke="none" font-family="sans-serif" font-size="${fmtNum(fontSize)}" transform="rotate(${fmtNum(e.rotationDeg ?? 0)} ${fmtNum(e.x1)} ${fmtNum(e.y1)})${flip}">${escXml(normalizeSvgTextGlyphs(e.text))}</text>`);
     }
     parts.push("</g>");
   }
@@ -247,6 +395,8 @@ export function renderEntitiesToMmSvg(input: {
   scaleRatio: number;
   title: string;
   sheetNumber: string;
+  material?: string;
+  verificationSummary?: string;
   entities: ReadonlyArray<CadEntity2D>;
   showCenterlines?: boolean;
   showHiddenLines?: boolean;
@@ -264,24 +414,48 @@ export function renderEntitiesToMmSvg(input: {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
+  let gMinX = Infinity;
+  let gMinY = Infinity;
+  let gMaxX = -Infinity;
+  let gMaxY = -Infinity;
+  const circles: Array<{ cx: number; cy: number; r: number }> = [];
+  const centerLines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  const expandGeom = (px: number, py: number) => {
+    gMinX = Math.min(gMinX, px);
+    gMinY = Math.min(gMinY, py);
+    gMaxX = Math.max(gMaxX, px);
+    gMaxY = Math.max(gMaxY, py);
+  };
   for (const e of input.entities) {
+    const isGeom = e.kind !== "dimension" && e.kind !== "text" && !e.construction;
+    const isCtr = entityLayer(e).toUpperCase().includes("CENTER");
+    if (isCtr && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+      centerLines.push({ x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2 });
+    }
     if (typeof e.x1 === "number" && typeof e.y1 === "number") {
       minX = Math.min(minX, e.x1);
       minY = Math.min(minY, e.y1);
       maxX = Math.max(maxX, e.x1);
       maxY = Math.max(maxY, e.y1);
+      if (isGeom) expandGeom(e.x1, e.y1);
     }
     if (typeof e.x2 === "number" && typeof e.y2 === "number") {
       minX = Math.min(minX, e.x2);
       minY = Math.min(minY, e.y2);
       maxX = Math.max(maxX, e.x2);
       maxY = Math.max(maxY, e.y2);
+      if (isGeom) expandGeom(e.x2, e.y2);
     }
     if (typeof e.cx === "number" && typeof e.cy === "number" && typeof e.r === "number") {
       minX = Math.min(minX, e.cx - e.r);
       minY = Math.min(minY, e.cy - e.r);
       maxX = Math.max(maxX, e.cx + e.r);
       maxY = Math.max(maxY, e.cy + e.r);
+      if (isGeom) {
+        expandGeom(e.cx - e.r, e.cy - e.r);
+        expandGeom(e.cx + e.r, e.cy + e.r);
+        circles.push({ cx: e.cx, cy: e.cy, r: e.r });
+      }
     }
     for (const points of [e.points, e.textAt ? [e.textAt] : undefined, ...(e.loops ?? [])]) {
       for (const p of points ?? []) {
@@ -289,12 +463,16 @@ export function renderEntitiesToMmSvg(input: {
         minY = Math.min(minY, p.y);
         maxX = Math.max(maxX, p.x);
         maxY = Math.max(maxY, p.y);
+        if (isGeom && points !== (e.textAt ? [e.textAt] : undefined)) expandGeom(p.x, p.y);
       }
     }
   }
 
+  const tbScale = Math.min(1.45, Math.max(1.0, Math.sqrt(sheetW / 297)));
+  const tbW = Math.min(Math.round(156 * tbScale), sheetW - 28);
+  const tbH = Math.round(34 * tbScale);
   const drawW = sheetW - 44;
-  const drawH = sheetH - 72;
+  const drawH = sheetH - 36 - tbH;
   const hasBounds = Number.isFinite(minX) && Number.isFinite(maxX) && maxX >= minX;
   const spanW = hasBounds ? maxX - minX : 1;
   const spanH = hasBounds ? maxY - minY : 1;
@@ -303,21 +481,100 @@ export function renderEntitiesToMmSvg(input: {
     parts.push('<metadata data-diagnostic="VIEW_EXCEEDS_CELL"/>');
   }
   const tx = hasBounds ? 22 + (drawW - spanW * paperScale) * 0.5 - minX * paperScale : 22;
-  const ty = hasBounds ? 22 + (drawH - spanH * paperScale) * 0.5 - minY * paperScale : 22;
+  const ty = hasBounds ? 20 + (drawH - spanH * paperScale) * 0.5 - minY * paperScale : 20;
 
   parts.push(`<g transform="translate(${fmtNum(tx)} ${fmtNum(ty)}) scale(${paperScale})">`);
+  if (input.showCenterlines !== false) {
+    const autoCtr: string[] = [];
+    const hasLineNear = (px: number, py: number) =>
+      centerLines.some((l) => {
+        const dx = l.x2 - l.x1;
+        const dy = l.y2 - l.y1;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 1e-6) return false;
+        const t = Math.max(0, Math.min(1, ((px - l.x1) * dx + (py - l.y1) * dy) / len2));
+        return Math.hypot(px - (l.x1 + dx * t), py - (l.y1 + dy * t)) <= 1.0;
+      });
+    for (const c of circles) {
+      if (!hasLineNear(c.cx, c.cy)) {
+        const ext = c.r + 3;
+        autoCtr.push(
+          `<line x1="${fmtNum(c.cx - ext)}" y1="${fmtNum(c.cy)}" x2="${fmtNum(c.cx + ext)}" y2="${fmtNum(c.cy)}"/>`,
+          `<line x1="${fmtNum(c.cx)}" y1="${fmtNum(c.cy - ext)}" x2="${fmtNum(c.cx)}" y2="${fmtNum(c.cy + ext)}"/>`,
+        );
+      }
+    }
+    if (centerLines.length === 0 && Number.isFinite(gMinX) && Number.isFinite(gMaxX)) {
+      const gw = gMaxX - gMinX;
+      const gh = gMaxY - gMinY;
+      if (gw >= 10 && gh >= 10) {
+        const cx = (gMinX + gMaxX) * 0.5;
+        const cy = (gMinY + gMaxY) * 0.5;
+        if (!hasLineNear(cx, cy)) {
+          autoCtr.push(
+            `<line x1="${fmtNum(gMinX - 3)}" y1="${fmtNum(cy)}" x2="${fmtNum(gMaxX + 3)}" y2="${fmtNum(cy)}"/>`,
+            `<line x1="${fmtNum(cx)}" y1="${fmtNum(gMinY - 3)}" x2="${fmtNum(cx)}" y2="${fmtNum(gMaxY + 3)}"/>`,
+          );
+        }
+      }
+    }
+    if (autoCtr.length > 0) {
+      parts.push(`<g data-layer="CENTER" fill="none" stroke="#DC2626" stroke-width="0.16" stroke-dasharray="5 1.2 0.8 1.2">${autoCtr.join("")}</g>`);
+    }
+  }
   parts.push(renderEntityPrimitives(input));
   parts.push(`</g>`);
 
-  // Title block
-  const tbW = Math.min(180, sheetW * 0.45);
-  const tbH = 34;
+  // ISO/GB/ASME 4-row multi-cell Title block anchored flush inside inner border (12 mm margin),
+  // scaled proportionally with sheet width (A4 156x34, A3 186x40, A2 221x48).
+  const isThirdAngle = String(input.standard).toUpperCase() === "ASME";
+  const angleLabel = isThirdAngle ? "3rd Angle" : "1st Angle";
+  const symAttr = isThirdAngle ? "third-angle" : "first-angle";
   const tbX = sheetW - 12 - tbW;
   const tbY = sheetH - 12 - tbH;
-  parts.push(`<rect x="${fmtNum(tbX, 1)}" y="${fmtNum(tbY, 1)}" width="${fmtNum(tbW, 1)}" height="${tbH}" fill="#F8FAFC" stroke="#0F172A" stroke-width="0.5"/>`);
-  parts.push(`<line x1="${fmtNum(tbX, 1)}" y1="${fmtNum(tbY + 18, 1)}" x2="${fmtNum(tbX + tbW, 1)}" y2="${fmtNum(tbY + 18, 1)}" stroke="#475569" stroke-width="0.25"/>`);
-  parts.push(`<text x="${fmtNum(tbX + 4, 1)}" y="${fmtNum(tbY + 12, 1)}" fill="#0F172A" font-family="sans-serif" font-size="5">${escXml(input.title)}</text>`);
-  parts.push(`<text x="${fmtNum(tbX + 4, 1)}" y="${fmtNum(tbY + 28, 1)}" fill="#475569" font-family="monospace" font-size="3.5">${escXml(input.sheetNumber)} | ${input.standard} | 1:${fmtNum(input.scaleRatio, 2)} | mm</text>`);
+  const symW = Math.min(24 * tbScale, tbW * 0.25);
+  const ttx = tbX + symW;
+  const symCy = tbY + tbH * 0.5;
+  const symROuter = 4.6 * tbScale;
+  const symRInner = 2.4 * tbScale;
+  const symAxisHalf = 5.8 * tbScale;
+  const ccx = isThirdAngle ? tbX + symW * 0.27 : tbX + symW * 0.73;
+  const coneX0 = isThirdAngle ? tbX + symW * 0.56 : tbX + symW * 0.12;
+  const coneX1 = isThirdAngle ? tbX + symW * 0.88 : tbX + symW * 0.44;
+  const scaleLabel = formatIsoScale(input.scaleRatio);
+  const matStr = input.material?.trim() || "UNSPECIFIED";
+  const titleText = input.sheetNumber ? `${input.title}  ${input.sheetNumber}` : input.title;
+  const metaText = `STD: ${input.standard} (${angleLabel})  SCALE: ${scaleLabel}  SIZE: ${input.sheetSize}  MAT: ${matStr}  UNIT: mm`;
+  const rawVerify = input.verificationSummary?.trim() ?? "";
+  const verifyLines = rawVerify ? rawVerify.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
+  const ver1 = verifyLines[0] ?? `STD: ${input.standard}  KERNEL: Tier-1 MIT`;
+  const ver2 = verifyLines[1] ?? "T1: MIT (T2 OCCT: absent) | DIAG: 0";
+  const textUnits = (s: string) => Math.max(1, [...s].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x7f ? 1.0 : 0.62), 0));
+  const usableW = Math.max(16, tbW - symW - 6 * tbScale);
+  const titleFs = Math.max(2.6, Math.min(3.8 * tbScale, usableW / textUnits(titleText)));
+  const metaFs = Math.max(2.1, Math.min(2.7 * tbScale, usableW / textUnits(metaText)));
+  const ver1Fs = Math.max(2.0, Math.min(2.6 * tbScale, usableW / textUnits(ver1)));
+  const ver2Fs = Math.max(1.9, Math.min(2.5 * tbScale, usableW / textUnits(ver2)));
+  const textX = ttx + 3 * tbScale;
+
+  parts.push(`<g id="layer-title" data-layer="TITLE_BLOCK" fill="none" stroke="#0F172A" stroke-width="0.35">`);
+  parts.push(`<rect x="${fmtNum(tbX, 2)}" y="${fmtNum(tbY, 2)}" width="${fmtNum(tbW, 2)}" height="${fmtNum(tbH, 2)}" fill="#FFFFFF"/>`);
+  parts.push(`<line x1="${fmtNum(ttx, 2)}" y1="${fmtNum(tbY, 2)}" x2="${fmtNum(ttx, 2)}" y2="${fmtNum(tbY + tbH, 2)}"/>`);
+  for (const dy of [tbH * 0.28, tbH * 0.515, tbH * 0.75]) {
+    parts.push(`<line x1="${fmtNum(ttx, 2)}" y1="${fmtNum(tbY + dy, 2)}" x2="${fmtNum(tbX + tbW, 2)}" y2="${fmtNum(tbY + dy, 2)}"/>`);
+  }
+  parts.push(`<g data-projection-symbol="${symAttr}" fill="none" stroke="#0F172A" stroke-width="0.3">`);
+  parts.push(`<line x1="${fmtNum(tbX + 1.5 * tbScale, 2)}" y1="${fmtNum(symCy, 2)}" x2="${fmtNum(ttx - 1.5 * tbScale, 2)}" y2="${fmtNum(symCy, 2)}" stroke="#DC2626" stroke-width="0.16" stroke-dasharray="2.4 0.8 0.5 0.8"/>`);
+  parts.push(`<line x1="${fmtNum(ccx, 2)}" y1="${fmtNum(symCy - symAxisHalf, 2)}" x2="${fmtNum(ccx, 2)}" y2="${fmtNum(symCy + symAxisHalf, 2)}" stroke="#DC2626" stroke-width="0.16" stroke-dasharray="2.4 0.8 0.5 0.8"/>`);
+  parts.push(`<path d="M ${fmtNum(coneX0, 2)} ${fmtNum(symCy - symRInner, 2)} L ${fmtNum(coneX1, 2)} ${fmtNum(symCy - symROuter, 2)} L ${fmtNum(coneX1, 2)} ${fmtNum(symCy + symROuter, 2)} L ${fmtNum(coneX0, 2)} ${fmtNum(symCy + symRInner, 2)} Z"/>`);
+  parts.push(`<circle cx="${fmtNum(ccx, 2)}" cy="${fmtNum(symCy, 2)}" r="${fmtNum(symROuter, 2)}"/>`);
+  parts.push(`<circle cx="${fmtNum(ccx, 2)}" cy="${fmtNum(symCy, 2)}" r="${fmtNum(symRInner, 2)}"/>`);
+  parts.push(`</g>`);
+  parts.push(`<text x="${fmtNum(textX, 2)}" y="${fmtNum(tbY + tbH * 0.195, 2)}" fill="#0F172A" stroke="none" font-family="sans-serif" font-size="${fmtNum(titleFs, 2)}">${escXml(titleText)}</text>`);
+  parts.push(`<text x="${fmtNum(textX, 2)}" y="${fmtNum(tbY + tbH * 0.435, 2)}" fill="#0F172A" stroke="none" font-family="monospace" font-size="${fmtNum(metaFs, 2)}">${escXml(metaText)}</text>`);
+  parts.push(`<text x="${fmtNum(textX, 2)}" y="${fmtNum(tbY + tbH * 0.67, 2)}" fill="#0F172A" stroke="none" font-family="monospace" font-size="${fmtNum(ver1Fs, 2)}">${escXml(ver1)}</text>`);
+  parts.push(`<text x="${fmtNum(textX, 2)}" y="${fmtNum(tbY + tbH * 0.91, 2)}" fill="#1E293B" stroke="none" font-family="monospace" font-size="${fmtNum(ver2Fs, 2)}">${escXml(ver2)}</text>`);
+  parts.push(`</g>`);
   parts.push(`</svg>`);
   return parts.join("");
 }

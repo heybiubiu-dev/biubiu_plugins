@@ -10,6 +10,7 @@ import {
   type CadMesh3D,
   type CadSheetProps,
   type CadSketchProps,
+  type CadSketchSolveSummary,
   type CadSolidViewProps,
   type CadStandard,
   type CadUnit,
@@ -99,6 +100,10 @@ export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
         ctbProfile: typeof obj.ctbProfile === "string" ? obj.ctbProfile : "monochrome-cmyk",
         showHiddenLines: obj.showHiddenLines !== false,
         showCenterlines: (obj.showCenterlines ?? obj.showCenterLines) !== false,
+        ...(typeof obj.material === "string" && obj.material.trim() ? { material: obj.material.trim() } : {}),
+        ...(typeof obj.verificationSummary === "string" && obj.verificationSummary.trim()
+          ? { verificationSummary: obj.verificationSummary.trim() }
+          : {}),
         ...(typeof obj.sourceCode === "string" ? { sourceCode: obj.sourceCode } : {}),
         ...(obj.variables && typeof obj.variables === "object" ? { variables: obj.variables as Record<string, number> } : {}),
         ...(obj.colorMappings && typeof obj.colorMappings === "object"
@@ -110,18 +115,136 @@ export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
         ...(obj.features === undefined && !stored && obj.metrics && typeof obj.metrics === "object" ? { metrics: obj.metrics } : {}),
         ...(Array.isArray(obj.features) ? { features: obj.features as Array<Record<string, unknown>> } : {}),
         ...(Array.isArray(obj.diagnostics) ? { diagnostics: obj.diagnostics as CadSheetProps["diagnostics"] } : {}),
+        ...(Array.isArray(obj.sketchSolves) ? { sketchSolves: obj.sketchSolves as CadSketchSolveSummary[] } : {}),
       },
     };
   },
   async compileGeometry({ props, sourceCode }): Promise<ParametricNodeCompileResult> {
-    const [sheetW, sheetH] = sheetDimensions(props.sheetSize, props.orientation);
-    const views: CadViewKind[] = Array.isArray(props.views) && props.views.length > 0
-      ? [...props.views]
-      : ["front", "top", "right", "iso"];
-    // Reproject from validated inputs; a persisted display list cannot track inspector edits.
-    let svgPayload: string | undefined;
-    let colorMappings = mergeColorMappings(props.colorMappings);
+    return compileSheetToResult(props, sourceCode);
+  },
+  foldToJsx: foldCadNodeToJsx,
+};
 
+function scopeCompiledFallbackIds(
+  nodes: ReadonlyArray<Record<string, unknown>>,
+  parentId: string,
+): Array<Record<string, unknown>> {
+  const safeParent = parentId.trim() || "plugin";
+  const prefix = `${safeParent}-`;
+  const used = new Set<string>([safeParent]);
+
+  const walkList = (list: ReadonlyArray<unknown>): Array<Record<string, unknown>> =>
+    list.map((rawItem, idx) => {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+        return rawItem as Record<string, unknown>;
+      }
+      const item = rawItem as Record<string, unknown>;
+      const rawId =
+        typeof item.id === "string" && item.id.trim().length > 0 ? item.id.trim() : `layer-${idx}`;
+      const base = rawId.startsWith(prefix) ? rawId : `${prefix}${rawId}`;
+      let id = base;
+      let suffix = 2;
+      while (used.has(id)) {
+        id = `${base}-${suffix}`;
+        suffix += 1;
+      }
+      used.add(id);
+      const children = Array.isArray(item.children) ? walkList(item.children) : undefined;
+      const fallback = Array.isArray(item.fallback) ? walkList(item.fallback) : undefined;
+      return {
+        ...item,
+        id,
+        ...(children !== undefined ? { children } : {}),
+        ...(fallback !== undefined ? { fallback } : {}),
+      };
+    });
+
+  return walkList(nodes);
+}
+
+export function wrapCompiledFallback(
+  nodeId: string,
+  name: string,
+  pluginId: string,
+  compiled: ParametricNodeCompileResult,
+  fallbackSize?: { width: number; height: number },
+): Array<Record<string, unknown>> {
+  const scopedNodes = scopeCompiledFallbackIds(
+    Array.isArray(compiled.nodes) ? (compiled.nodes as Array<Record<string, unknown>>) : [],
+    nodeId,
+  );
+  if (!compiled.island) return scopedNodes;
+  const width = compiled.computedBounds?.width ?? fallbackSize?.width ?? 100;
+  const height = compiled.computedBounds?.height ?? fallbackSize?.height ?? 100;
+  if (compiled.island.kind === "vector_island") {
+    return [
+      {
+        id: `${nodeId}__island`,
+        type: "vector_island",
+        name,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        engine: compiled.island.engine,
+        pluginId,
+        sourceCode: compiled.island.sourceCode,
+        vectorPayload: compiled.island.vectorPayload,
+        ...(compiled.island.pageIndex !== undefined ? { pageIndex: compiled.island.pageIndex } : {}),
+        ...(compiled.island.colorMappings ? { colorMappings: compiled.island.colorMappings } : {}),
+        ...(scopedNodes.length > 0 ? { fallback: scopedNodes } : {}),
+      },
+    ];
+  }
+  return [
+    {
+      id: `${nodeId}__island`,
+      type: "raster_island",
+      name,
+      x: 0,
+      y: 0,
+      width,
+      height,
+      engine: compiled.island.engine,
+      pluginId,
+      sourceIR: compiled.island.sourceIR,
+      paramHash: compiled.island.paramHash,
+      ...(compiled.island.bakedDataUrl ? { bakedDataUrl: compiled.island.bakedDataUrl } : {}),
+      ...(compiled.island.bakeScale !== undefined ? { bakeScale: compiled.island.bakeScale } : {}),
+      ...(scopedNodes.length > 0 ? { fallback: scopedNodes } : {}),
+    },
+  ];
+}
+
+export function compileSheetToResult(
+  props: CadSheetProps,
+  sourceCode?: string,
+  precomputedProjection?: {
+    svg: string;
+    colorMappings?: Record<string, Record<string, unknown>>;
+  } | null,
+): ParametricNodeCompileResult {
+  const [sheetW, sheetH] = sheetDimensions(props.sheetSize, props.orientation);
+  const views: CadViewKind[] = Array.isArray(props.views) && props.views.length > 0
+    ? [...props.views]
+    : ["front", "top", "right", "iso"];
+  let svgPayload: string | undefined;
+  let colorMappings = mergeColorMappings(props.colorMappings);
+
+  if (precomputedProjection?.svg) {
+    const overlay = renderEntityPrimitives({
+      entities: props.entities ?? [],
+      showHiddenLines: props.showHiddenLines,
+      showCenterlines: props.showCenterlines,
+    });
+    svgPayload = precomputedProjection.svg.replace(/<\/svg>\s*$/, () => overlay + "</svg>");
+    if (precomputedProjection.colorMappings) {
+      colorMappings = mergeColorMappings({
+        ...(precomputedProjection.colorMappings as Record<string, IslandColorMappingSpec>),
+        ...props.colorMappings,
+      });
+    }
+  } else {
     const solid = resolveNodeMesh(props);
     if (solid && hasCadWasm()) {
       const projected = projectViewsViaWasm({
@@ -133,59 +256,62 @@ export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
         scaleRatio: props.scaleRatio,
         title: props.title,
         sheetNumber: props.sheetNumber,
+        ...(props.material ? { material: props.material } : {}),
+        ...(props.verificationSummary ? { verificationSummary: props.verificationSummary } : {}),
         showHiddenLines: props.showHiddenLines,
         showCenterlines: props.showCenterlines,
       });
-      const overlay = renderEntityPrimitives({ entities:props.entities ?? [],
-        showHiddenLines:props.showHiddenLines, showCenterlines:props.showCenterlines });
+      const overlay = renderEntityPrimitives({ entities: props.entities ?? [],
+        showHiddenLines: props.showHiddenLines, showCenterlines: props.showCenterlines });
       svgPayload = projected.svg.replace(/<\/svg>\s*$/, () => overlay + "</svg>");
       if (projected.colorMappings) {
         colorMappings = mergeColorMappings({ ...projected.colorMappings, ...props.colorMappings });
       }
     }
+  }
 
-    if (!svgPayload) {
-      svgPayload = renderEntitiesToMmSvg({
-        sheetSize: props.sheetSize, orientation: props.orientation,
+  if (!svgPayload) {
+    svgPayload = renderEntitiesToMmSvg({
+      sheetSize: props.sheetSize, orientation: props.orientation,
+      standard: props.standard,
+      scaleRatio: props.scaleRatio,
+      title: props.title,
+      sheetNumber: props.sheetNumber,
+      ...(props.material ? { material: props.material } : {}),
+      ...(props.verificationSummary ? { verificationSummary: props.verificationSummary } : {}),
+      entities: props.entities ?? [],
+      showHiddenLines: props.showHiddenLines,
+      showCenterlines: props.showCenterlines,
+    });
+  }
+
+  const fallbackNodes = buildPortableFallbackNodes({
+    idPrefix: "cad_sheet",
+    title: props.title,
+    subtitle: `${props.sheetNumber} · ${props.standard} · 1:${fmtNum(props.scaleRatio, 2)} · ${props.units}`,
+    width: sheetW,
+    height: sheetH,
+    entities: props.entities,
+  });
+
+  return {
+    nodes: fallbackNodes,
+    computedBounds: { width: sheetW, height: sheetH },
+    island: {
+      kind: "vector_island",
+      engine: "heybiubiu.cad:sheet",
+      sourceCode: sourceCode ?? props.sourceCode ?? JSON.stringify({
+        title: props.title,
+        sheetSize: props.sheetSize,
         standard: props.standard,
         scaleRatio: props.scaleRatio,
-        title: props.title,
-        sheetNumber: props.sheetNumber,
-        entities: props.entities ?? [],
-        showHiddenLines: props.showHiddenLines,
-        showCenterlines: props.showCenterlines,
-      });
-    }
-
-    const fallbackNodes = buildPortableFallbackNodes({
-      idPrefix: "cad_sheet",
-      title: props.title,
-      subtitle: `${props.sheetNumber} · ${props.standard} · 1:${fmtNum(props.scaleRatio, 2)} · ${props.units}`,
-      width: sheetW,
-      height: sheetH,
-      entities: props.entities,
-    });
-
-    return {
-      nodes: fallbackNodes,
-      computedBounds: { width: sheetW, height: sheetH },
-      island: {
-        kind: "vector_island",
-        engine: "heybiubiu.cad:sheet",
-        sourceCode: sourceCode ?? props.sourceCode ?? JSON.stringify({
-          title: props.title,
-          sheetSize: props.sheetSize,
-          standard: props.standard,
-          scaleRatio: props.scaleRatio,
-          entities: props.entities?.length ?? 0,
-        }),
-        vectorPayload: svgPayload,
-        colorMappings,
-      },
-    };
-  },
-  foldToJsx: foldCadNodeToJsx,
-};
+        entities: props.entities?.length ?? 0,
+      }),
+      vectorPayload: svgPayload,
+      colorMappings,
+    },
+  };
+}
 
 export function resolveSketchEntitiesForSolver(
   entities: ReadonlyArray<CadEntity2D>,
@@ -238,6 +364,10 @@ export function resolveSketchEntitiesForSolver(
 export function resolveSketchGeometry(props: CadSketchProps) {
   let solvedStatus = props.dofStatus;
   let remainingDof = props.remainingDof;
+  let maxResidual: number | undefined;
+  let converged: boolean | undefined;
+  let conflictingConstraintIds: string[] | undefined;
+  let redundantConstraintIds: string[] | undefined;
   let points = props.points ?? [];
   let entities = props.entities ?? [];
   let refs: Array<Record<string, unknown>> = [];
@@ -253,6 +383,10 @@ export function resolveSketchGeometry(props: CadSketchProps) {
       result: {
         status: "fully_constrained" | "under_constrained" | "over_constrained";
         dof: number;
+        maxResidual?: number;
+        converged?: boolean;
+        conflictingConstraintIds?: string[];
+        redundantConstraintIds?: string[];
         points: Record<string, [number, number]>;
         circles: Array<{ id: string; radius: number }>;
       };
@@ -265,6 +399,10 @@ export function resolveSketchGeometry(props: CadSketchProps) {
     circles = solvedResp.result.circles;
     solvedStatus = solvedResp.result.status;
     remainingDof = solvedResp.result.dof;
+    maxResidual = solvedResp.result.maxResidual;
+    converged = solvedResp.result.converged;
+    conflictingConstraintIds = solvedResp.result.conflictingConstraintIds;
+    redundantConstraintIds = solvedResp.result.redundantConstraintIds;
     points = points.map((p, i) => {
       const pid = p.id ?? `p${i}`;
       const coords = solvedResp.result.points[pid];
@@ -291,7 +429,16 @@ export function resolveSketchGeometry(props: CadSketchProps) {
     }
     return e;
   });
-  return { solvedStatus, remainingDof, points, entities };
+  return {
+    solvedStatus,
+    remainingDof,
+    maxResidual,
+    converged,
+    conflictingConstraintIds,
+    redundantConstraintIds,
+    points,
+    entities,
+  };
 }
 
 export const cadSketchCompiler: ParametricNodeCompiler<CadSketchProps> = {
