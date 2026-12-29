@@ -5,7 +5,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
+const HOST_ROOT = resolveBiubiuHostRoot(root);
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const read = (file) => fs.readFileSync(path.join(root, file));
 export async function engineeringCases(invoke, dir) {
@@ -110,7 +112,7 @@ export async function engineeringCases(invoke, dir) {
   assert.match(clash.result.error, /OVERLAPPING/);
   report.assembly = { bbox: a.result.bbox, clash: clash.result.error };
   const load = async (name) =>
-    import(pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages", name, "dist/index.js")));
+    import(pathToFileURL(path.join(HOST_ROOT, "packages", name, "dist/index.js")));
   const { applyPluginDocumentOps } = await load("canvas-mcp");
   const { packBiuArchive, unpackBiuArchive } = await load("biu-archive");
   const { diffDocumentsToTransaction, applyTransaction, PerActorUndoManager } = await load("doc-ops");

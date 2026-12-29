@@ -3,9 +3,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-export const sdk = process.env.BIUBIU_HOST_ROOT ?? path.resolve(root, "../../biubiu");
+export const sdk = resolveBiubiuHostRoot(root);
 const pkg = path.join(root, "heybiubiu-cad-0.1.0.biupkg");
 const tmp = path.join(root, ".temp", "cad");
 

@@ -23,6 +23,7 @@ const FORBIDDEN_CUSTOM_SECTIONS = new Set([
   "external_debug_info",
 ]);
 const FORBIDDEN_ASCII_NEEDLES = [
+  "biubiu_plugins",
   "biubiu_cad_plugin",
   "crates/cad-wasm",
   "crates\\cad-wasm",

@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import fs from "node:fs";
-import { pathToFileURL } from "node:url";
-const load = (p) => import(pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages", p, "dist/index.js")));
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
+const HOST_ROOT = resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.url)));
+const load = (p) => import(pathToFileURL(path.join(HOST_ROOT, "packages", p, "dist/index.js")));
 const { PluginHost } = await load("plugin-host");
 const { applyPluginDocumentOps } = await load("canvas-mcp");
 const { packBiuArchive, unpackBiuArchive } = await load("biu-archive");

@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -22,9 +23,7 @@ function getFlagValue(flag) {
 }
 const hasFlag = (flag) => args.includes(flag);
 
-const hostRoot = path.resolve(
-  getFlagValue("--host-root") ?? process.env.BIUBIU_HOST_ROOT ?? path.resolve(repoRoot, "../../biubiu"),
-);
+const hostRoot = resolveBiubiuHostRoot(repoRoot, getFlagValue("--host-root"));
 const customOut = getFlagValue("--out");
 const stageAll = hasFlag("--all");
 const stageDesktop = stageAll || hasFlag("--desktop");

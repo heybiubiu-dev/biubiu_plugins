@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { engineeringCases } from "./cad-engineering-cases.mjs";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
+const HOST_ROOT = resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.url)));
 const { PluginHost } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/plugin-host/dist/index.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/plugin-host/dist/index.js"))
 );
 const stateDir = fs.mkdtempSync(path.resolve(".temp/cad/installed-"));
 const host = new PluginHost({ stateDir });

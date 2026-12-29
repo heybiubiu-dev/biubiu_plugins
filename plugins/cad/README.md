@@ -1,6 +1,6 @@
 # `biubiu-cad-plugin` (`heybiubiu.cad`)
 
-> **Repository**: `https://github.com/heybiubiu-dev/biubiu-cad-plugin`
+> **Repository**: `https://github.com/heybiubiu-dev/biubiu_plugins/tree/main/plugins/cad`
 > **Main License**: **`MIT`** (Tier-1 core & `heybiubiu-cad-0.1.0.biupkg`: 100% MIT-Permissive; optional isolated Tier-2 `@heybiubiu/cad-brep-occt`: `LGPL-2.1-only WITH OCCT-exception-1.0` — see [`packages/cad-brep-occt/LICENSE.OCCT.md`](packages/cad-brep-occt/LICENSE.OCCT.md))
 > **Plugin Format**: `manifestVersion: "1.0"`, `kind: "worker-plugin"`, `id: "heybiubiu.cad"`, 4-runtime isomorphic (**Desktop / Web / Headless CLI / MCP**)
 

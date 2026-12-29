@@ -6,7 +6,8 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/heybiubiu-dev/biubiu-cad-plugin.git"
+    "url": "https://github.com/heybiubiu-dev/biubiu_plugins.git",
+    "directory": "plugins/cad"
   },
   "engines": {
     "node": ">=20"

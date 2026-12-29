@@ -7,6 +7,7 @@ import path from "node:path";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const textContent = await readFile(process.argv[2], "utf8");
 const sourceCode =
@@ -49,7 +50,7 @@ async function verifyDisk(source) {
   const { unpackBiuArchive } = await import(
     pathToFileURL(
       path.join(
-        process.env.BIUBIU_HOST_ROOT ?? fileURLToPath(new URL("../../biubiu", new URL("../", import.meta.url))),
+        resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.url))),
         "packages/biu-archive/dist/index.js",
       ),
     )

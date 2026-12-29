@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { createOcctCompanions } from "../packages/cad-brep-occt/dist/companion.js";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
+const HOST_ROOT = resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.url)));
 const { PluginHost } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/plugin-host/dist/index.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/plugin-host/dist/index.js"))
 );
 const options = { builtinPluginDirs: [path.resolve("packages/plugin-cad")] };
 const companions = createOcctCompanions();

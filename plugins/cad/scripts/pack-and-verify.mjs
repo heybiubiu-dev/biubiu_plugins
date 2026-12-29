@@ -5,12 +5,11 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR = path.join(REPO_ROOT, "packages/plugin-cad");
-const BIUBIU_ROOT = process.env.BIUBIU_HOST_ROOT
-  ? path.resolve(process.env.BIUBIU_HOST_ROOT)
-  : path.resolve(REPO_ROOT, "../../biubiu");
+const BIUBIU_ROOT = resolveBiubiuHostRoot(REPO_ROOT);
 const OUT_BIUPKG = path.join(REPO_ROOT, "heybiubiu-cad-0.1.0.biupkg");
 
 const importHost = (rel) => import(pathToFileURL(path.join(BIUBIU_ROOT, rel)).href);

@@ -5,16 +5,18 @@ import fs from "node:fs";
 import { rect } from "./cad-dense-input.mjs";
 import * as c from "../packages/plugin-cad/dist/index.js";
 c.setCadWasmModule(new WebAssembly.Module(fs.readFileSync("packages/plugin-cad/dist/cad_core_wasm.wasm")));
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
+const HOST_ROOT = resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.url)));
 const { PluginHost } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/plugin-host/dist/index.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/plugin-host/dist/index.js"))
 );
 const { createNodeWorkerTransportFactory } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/plugin-host/dist/node-worker-transport.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/plugin-host/dist/node-worker-transport.js"))
 );
 const { vectorReply } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/plugin-host/dist/vector-reply.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/plugin-host/dist/vector-reply.js"))
 );
 const transport = createNodeWorkerTransportFactory();
 const replies = [];
@@ -88,10 +90,10 @@ const plate = (n) => ({
 });
 import { strict as assert } from "node:assert";
 const archive = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/biu-archive/dist/index.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/biu-archive/dist/index.js"))
 );
 const { applyPluginDocumentOps } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/canvas-mcp/dist/index.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/canvas-mcp/dist/index.js"))
 );
 const count = 9400;
 const request = { ...rect(count), verificationDetail: "summary" };
@@ -150,7 +152,7 @@ try {
   // Exercise the same document diff, transaction and actor history as the host.
   // Measure the serialized document transaction, not just the compressed source.
   const { diffDocumentsToTransaction, applyTransaction, PerActorUndoManager } = await import(
-    pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/doc-ops/dist/index.js"))
+    pathToFileURL(path.join(HOST_ROOT, "packages/doc-ops/dist/index.js"))
   );
   const actor = { actorId: "cad-user", clientId: "cad-local", kind: "human" };
   const history = new PerActorUndoManager({ actorId: actor.actorId });

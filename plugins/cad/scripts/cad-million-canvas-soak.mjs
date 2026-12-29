@@ -19,6 +19,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 // Environment hygiene before any Electron/probe imports
 delete process.env.ELECTRON_RUN_AS_NODE;
@@ -30,7 +31,7 @@ if (process.env.PATH) {
 }
 
 const CAD_ROOT = fileURLToPath(new URL("../", import.meta.url));
-const HOST_ROOT = path.resolve(process.env.BIUBIU_HOST_ROOT ?? path.resolve(CAD_ROOT, "../../biubiu"));
+const HOST_ROOT = resolveBiubiuHostRoot(CAD_ROOT);
 process.env.BIUBIU_HOST_ROOT = HOST_ROOT;
 
 const argv = process.argv.slice(2);

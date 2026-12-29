@@ -13,10 +13,11 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, "..");
-const BIUBIU_ROOT = path.resolve("E:\\workspace\\biubiu");
+const BIUBIU_ROOT = resolveBiubiuHostRoot(PLUGIN_ROOT);
 const BIUPKG_PATH = path.join(PLUGIN_ROOT, "heybiubiu-cad-0.1.0.biupkg");
 const SHA_PATH = `${BIUPKG_PATH}.sha256`;
 const SCREENSHOT_PATH = path.join(PLUGIN_ROOT, ".temp", "desktop-cad-e2e.png");

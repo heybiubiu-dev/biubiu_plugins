@@ -4,9 +4,11 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { cpus } from "node:os";
+import { fileURLToPath } from "node:url";
 import * as cad from "../packages/plugin-cad/dist/index.js";
+import { tryResolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const dir = process.argv[2];
 if (!dir) throw Error("usage: node scripts/cad-baseline.mjs <directory of DXF/DWG copies>");
@@ -24,9 +26,10 @@ function revision(root) {
   const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
   return { head: git("rev-parse", "HEAD"), changes: git("status", "--short", "-uall").split("\n") };
 }
+const hostRoot = tryResolveBiubiuHostRoot(dirname(fileURLToPath(import.meta.url)));
 const report = {
   plugin: revision("."),
-  host: revision(process.env.BIUBIU_HOST_ROOT),
+  host: revision(hostRoot),
   cpu: cpus()[0]?.model,
   node: process.version,
   wasm: sha(wasm),

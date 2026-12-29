@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setCadWasmInstance, invokeCadWasmJson } from "../packages/plugin-cad/dist/index.js";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
+const HOST_ROOT = resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.url)));
 const { unpackBiupkgFromBytes } = await import(
-  pathToFileURL(path.join(process.env.BIUBIU_HOST_ROOT, "packages/plugin-sdk/dist/biupkg-core.js"))
+  pathToFileURL(path.join(HOST_ROOT, "packages/plugin-sdk/dist/biupkg-core.js"))
 );
 const pkg = "heybiubiu-cad-0.1.0.biupkg";
 const expectedSha256 = fs

@@ -3,12 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
+import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR = path.join(REPO_ROOT, "packages/plugin-cad");
-const BIUBIU_ROOT = process.env.BIUBIU_HOST_ROOT
-  ? path.resolve(process.env.BIUBIU_HOST_ROOT)
-  : path.resolve(REPO_ROOT, "../../biubiu");
+const BIUBIU_ROOT = resolveBiubiuHostRoot(REPO_ROOT);
 const BIUPKG_PATH = path.join(REPO_ROOT, "heybiubiu-cad-0.1.0.biupkg");
 const OUT_JSON = path.join(REPO_ROOT, ".temp/bench-spi-report.json");
 

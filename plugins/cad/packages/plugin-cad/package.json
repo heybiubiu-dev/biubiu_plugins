@@ -6,7 +6,8 @@
   "description": "4-runtime dual-tier WASM CAD worker plugin for Biubiu (MIT Tier-1 DWG/DXF/SHX/Solver/CSG/HLR + optional lazy Tier-2 OCCT B-Rep/STEP).",
   "repository": {
     "type": "git",
-    "url": "https://github.com/heybiubiu-dev/biubiu-cad-plugin.git"
+    "url": "https://github.com/heybiubiu-dev/biubiu_plugins.git",
+    "directory": "plugins/cad/packages/plugin-cad"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
