@@ -1,3 +1,4 @@
+import { drawingEntities } from "./sheet-source.js";
 import { resolveNodeMesh } from "./wasm-bridge.js";
 import { tCad } from "./i18n.js";
 import type { PluginJsxProjection } from "@biubiu/plugin-sdk";
@@ -31,7 +32,7 @@ export function foldCadNodeToJsx(ctx: {
         standard: String(props.standard ?? "ISO"),
         scaleRatio: Number(props.scaleRatio ?? 1),
         units: String(props.units ?? "mm"),
-        entityCount: Array.isArray(props.entities) ? props.entities.length : 0,
+        entityCount: drawingEntities(props,sourceCode)?.length ?? 0,
         ...volume,
         viewCount: Array.isArray(props.views) ? props.views.length : 0,
         diagnosticCount: Array.isArray(props.diagnostics) ? props.diagnostics.length : 0,

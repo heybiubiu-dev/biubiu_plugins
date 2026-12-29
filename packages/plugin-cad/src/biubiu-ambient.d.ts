@@ -90,6 +90,7 @@ declare module "@biubiu/plugin-sdk" {
   }
 
   export interface BiubiuHostApi {
+    invokeCompanion?(input: {request:string}): Promise<string>;
     measureText?(text: string, font?: Record<string, unknown>): Promise<{ width: number; height: number }>;
     normalizeSvgToNodes?(svg: string): Promise<{
       nodes: Array<Record<string, unknown>>;
@@ -377,6 +378,7 @@ declare module "@heybiubiu/cad-dsl" {
   export const assertConstraintValues: typeof import("../../cad-dsl/dist/dsl-validation.js").assertConstraintValues;
   export const isValidDslIdent: typeof import("../../cad-dsl/dist/dsl-validation.js").isValidDslIdent;
   export const isValidVariableName: typeof import("../../cad-dsl/dist/dsl-validation.js").isValidVariableName;
+  export const validDrawingSectionPlane: typeof import("../../cad-dsl/dist/ast.js").validDrawingSectionPlane;
   export const isValidViewIdent: typeof import("../../cad-dsl/dist/dsl-validation.js").isValidViewIdent;
   export const sameJsonValue: typeof import("../../cad-dsl/dist/dsl-validation.js").sameJsonValue;
   export const validFeatureIdentifiers: typeof import("../../cad-dsl/dist/dsl-validation.js").validFeatureIdentifiers;

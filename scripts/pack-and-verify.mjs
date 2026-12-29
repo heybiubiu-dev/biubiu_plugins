@@ -399,7 +399,16 @@ try {
   assert.ok(wasmBytesForWeb && wasmBytesForWeb.byteLength > 0, "Missing dist/cad_core_wasm.wasm in unpacked .biupkg");
   const wasmB64ForTransfer = Buffer.from(wasmBytesForWeb).toString("base64");
 
+  const engineering = process.argv.includes("--engineering");
+  const companionFiles = engineering ? await (await import("./web-occt-assets.mjs")).webOcctAssets(BIUBIU_ROOT) : new Map();
+  if (engineering) for(const file of ["host-call-policy","vector-reply"]) {
+    companionFiles.set("/host/"+file+".js",readFileSync(path.join(BIUBIU_ROOT,"packages/plugin-host/dist",file+".js")));
+  }
   const webServer = http.createServer((_req, res) => {
+    if(companionFiles.has(_req.url)){
+      res.writeHead(200,{"content-type":_req.url.endsWith(".wasm")?"application/wasm":"text/javascript"});
+      res.end(companionFiles.get(_req.url));return;
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end("<!doctype html><html><body></body></html>");
   });
@@ -539,6 +548,69 @@ try {
     console.log(
       `[pack-and-verify] Real Chromium module Web Worker PASS (deferBinaryFiles WASM, solver res=${workerRes[2].result.result.maxResidual}, solid V=${workerRes[3].result.result.solid.volumeMm3} mm³)`,
     );
+    if (process.argv.includes("--engineering")) {
+      const { engineeringCases } = await import("./cad-engineering-cases.mjs");
+      const results = path.join(REPO_ROOT, ".temp", "cad", "web-" + Date.now());
+      console.log("[pack-and-verify] Engineering results:", results);
+      // A single isolated module Worker processes the entire edit/replay sequence.
+      const client = await page.evaluateHandle(async ({src,binary,manifest}) => {
+        const {createWebOcctCompanions}=await import("/occt/web-companion.js");
+        const {callCompanion,authorizeAndValidateHostCall}=await import("/host/host-call-policy.js");
+        const {vectorReply}=await import("/host/vector-reply.js");
+        const providers=createWebOcctCompanions();
+        const url = URL.createObjectURL(new Blob([src],{type:"text/javascript"}));
+        const worker = new Worker(url,{type:"module"});
+        const wasm = Uint8Array.from(atob(binary), c=>c.charCodeAt(0)).buffer;
+        worker.postMessage({kind:"__biubiu_binary_files",entries:[["dist/cad_core_wasm.wasm",wasm]]},[wasm]);
+        let seq=0;
+        return {
+          close(){worker.terminate();URL.revokeObjectURL(url)},
+          run(params,method="invokeMcpTool") {
+            const base=method==="invokeMcpTool"?vectorReply.capture(params,manifest.id):undefined;
+            return new Promise((resolve,reject)=>{
+              const id="eng-"+(++seq);
+              const timer=setTimeout(()=>reject(Error("engineering RPC timeout")),20000);
+              worker.onerror=e=>{clearTimeout(timer);reject(Error(e.message))};
+              worker.onmessage=async ({data})=>{
+                if(data.kind==="host-call"){
+                  const response={kind:"host-response",id:data.id};
+                  try{
+                    const auth=authorizeAndValidateHostCall(manifest,data.method,data.params);
+                    if(!auth.allowed||data.method!=="invokeCompanion")throw Error(auth.reason||"Host call denied");
+                    const result=await callCompanion(providers,manifest.id,data.params.request);
+                    worker.postMessage({...response,ok:true,result});
+                  }catch(e){worker.postMessage({...response,ok:false,error:String(e)})}
+                  return;
+                }
+                if(data.kind!=="rpc-response"||data.id!==id)return;
+                clearTimeout(timer);
+                if(data.ok){try{resolve(vectorReply.decode(base,data.result,data.vectorSplice))}catch(e){reject(e)}}
+                else reject(Error(String(data.error)));
+              };
+              worker.postMessage({kind:"rpc-request",method,id,params,acceptVectorSplice:!!base});
+            });
+          }
+        };
+      },{src:bootstrapSrc,binary:wasmB64ForTransfer,manifest});
+      try{
+        await engineeringCases((toolName,input,document={children:[]})=>
+          client.evaluate((api,p)=>api.run(p),{toolName,input,document,resolvedVariables:{},unitConfig:{unit:"mm",scaleRatio:1}}),results);
+        const exact=await client.evaluate(async api=>{
+          const ctx={document:{children:[]},resolvedVariables:{},unitConfig:{unit:"mm",scaleRatio:1}};
+          const sourceCode=["box stock width=60 depth=30 height=40 center=[0,0,0]","fillet round target=stock radius=5 edges=vertical","sheet sh views=[front,top]"].join("\n");
+          const build=await api.run({...ctx,toolName:"cad_eval",input:{sourceCode}});
+          if(!build.result.ok)throw Error(JSON.stringify(build.result).slice(0,300));
+          const out=await api.run({...ctx,document:{children:[build.ops[0].node]},exporterId:"cad-step"},"exportDocument");
+          const {result}=await api.run({...ctx,toolName:"cad_import_drawing",input:{format:"step",textContent:out.content}});
+          return {schema:out.content.includes("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"),bytes:out.content.length,tier:result.tier,volume:result.solid?.volumeMm3};
+        });
+        console.log("Web OCCT",JSON.stringify(exact));
+        assert.ok(exact.schema && exact.tier==="tier2-occt" && Math.abs(exact.volume-(72000-(4-Math.PI)*1000)) < 1e-5);
+      }finally{
+        await client.evaluate(api=>api.close());
+        await client.dispose();
+      }
+    }
   } finally {
     if (webBrowser) await webBrowser.close().catch(() => {});
     webServer.close();

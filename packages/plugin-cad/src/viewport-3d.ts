@@ -1,13 +1,14 @@
+import { drawingEntities } from "./sheet-source.js";
 import type {
   DomainViewportContribution,
   PluginViewportFrameDto,
   PluginViewportHitResult,
   ViewportCameraDto,
 } from "@biubiu/plugin-sdk";
-import type { CadEntity2D, CadMesh3D, CadSketchProps } from "./types.js";
+import type { CadSheetProps, CadMesh3D, CadSketchProps } from "./types.js";
 import { tCad } from "./i18n.js";
-import { solidPreset, escXml, renderEntityPrimitives, renderMeshOrbitToSvg, utf8ByteLength, type OrbitCamera } from "./svg-render.js";
-import { resolveSketchGeometry } from "./compilers.js";
+import { sheetLayout, fmtNum, orbitBodyContains, solidPreset, escXml, renderEntityPrimitives, renderMeshOrbitToSvg, utf8ByteLength, type OrbitCamera } from "./svg-render.js";
+import { resolveSketchGeometry } from "./sketch-geometry.js";
 import { resolveNodeMesh } from "./wasm-bridge.js";
 
 interface AttachedCadView {
@@ -53,10 +54,14 @@ export const cadViewport3d: DomainViewportContribution = {
     const mesh = resolveNodeMesh(props) ?? null;
     const entities = view.source?.nodeType === "cad_sketch"
       ? resolveSketchGeometry(props as CadSketchProps).entities
-      : (props.entities as CadEntity2D[] | undefined) ?? [];
-    const primitives = renderEntityPrimitives({
+      : drawingEntities(props) ?? [];
+    let primitives = renderEntityPrimitives({
       entities, showCenterlines: props.showCenterlines !== false, showHiddenLines: props.showHiddenLines !== false,
     });
+    if (props.sourceSheet !== undefined && primitives) {
+      const frame = sheetLayout({ ...(props as CadSheetProps),entities });
+      primitives = '<g transform="translate(' + fmtNum(frame.tx) + ' ' + fmtNum(frame.ty) + ') scale(' + frame.paperScale + ')">' + primitives + '</g>';
+    }
     const preset = solidPreset(props,mesh);
     views.set(viewKey(view.instanceId, view.viewId), {
       instanceId: view.instanceId,
@@ -84,6 +89,13 @@ export const cadViewport3d: DomainViewportContribution = {
       req.localPoint.y >= 0 &&
       req.localPoint.x <= entry.bounds.width &&
       req.localPoint.y <= entry.bounds.height;
+    if (inBounds && entry.mesh) {
+      const width=Math.max(16,Math.min(2048,Math.round(entry.bounds.width)));
+      const height=Math.max(16,Math.min(2048,Math.round(entry.bounds.height)));
+      const camera=resolveOrbitCamera(req.camera, entry.mesh, entry.preset.camera);
+      if (!orbitBodyContains({mesh:entry.mesh,width,height,camera,sectionPlane:entry.preset.sectionPlane},
+          req.localPoint.x*width/entry.bounds.width,req.localPoint.y*height/entry.bounds.height)) return {hit:false};
+    }
     return inBounds
       ? {
           hit: true,

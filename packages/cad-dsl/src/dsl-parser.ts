@@ -846,7 +846,7 @@ export function parseCadDsl(source: string, docId?: string): DslParseResult {
           ...(kv.layer && { layer: kv.layer }), ...(kv.sheet && { sheetId: kv.sheet }),
         });
       } else if (head === "sheet") {
-        const { positional, kv } = parseKvArgs(rest, [...VIEW_FLAGS, "size", "orientation", "scale", "views", "origin", "origins", "name", "standard", "projection", "titleBlock", "partNumber", "viewIds", "viewScales", "viewHidden", "viewCenter", "viewCenterLines", "viewLabels", "viewNames", "viewSources"], 1);
+        const { positional, kv } = parseKvArgs(rest, [...VIEW_FLAGS, "size", "orientation", "scale", "views", "origin", "origins", "name", "standard", "projection", "titleBlock", "partNumber", "viewIds", "viewScales", "viewHidden", "viewCenter", "viewCenterLines", "viewLabels", "viewNames", "viewSources", "sectionPlanes"], 1);
         const id = positional[0];
         if (!id) throw new SyntaxError("sheet requires an id");
         const sizeRaw = kv["size"] ?? "A3";
@@ -892,6 +892,14 @@ export function parseCadDsl(source: string, docId?: string): DslParseResult {
           return values.map(value => value === "auto" ? undefined : unquote(value));
         }
         const ids = viewList("viewIds"), scales = viewList("viewScales"), labels = viewList("viewLabels");
+        const planes = viewList("sectionPlanes").map(raw => {
+          if (raw === undefined) return undefined;
+          const a = JSON.parse(raw);
+          if (!Array.isArray(a) || a.length !== 6 || !a.every(Number.isFinite) || Math.hypot(...a.slice(3)) <= 1e-12) {
+            throw new SyntaxError("Expected [x,y,z,nx,ny,nz] per section");
+          }
+          return { point:[a[0],a[1],a[2]], normal:[a[3],a[4],a[5]] } as const;
+        });
         const names = viewList("viewNames"), sources = viewList("viewSources");
         const hidden = viewList("viewHidden"), center = viewList("viewCenter"), centerLines = viewList("viewCenterLines");
         const views: DrawingView[] = viewTokens.map((v, i) => {
@@ -899,6 +907,7 @@ export function parseCadDsl(source: string, docId?: string): DslParseResult {
           exclusiveAttr({ viewCenter: center[i], viewCenterLines: centerLines[i] }, "viewCenter", "viewCenterLines", "view " + i);
           if (!VIEW_KINDS.has(v)) throw new SyntaxError("Unsupported view: " + v);
           const kind = v as DrawingViewKind;
+          if (planes[i] && kind !== "section") throw new SyntaxError("Section plane requires a section view");
           const origin = origins && origins[i] !== "auto" ? parsePointTuple(origins[i]!) : undefined;
           if (origin && (typeof origin.x !== "number" || typeof origin.y !== "number")) {
             throw new SyntaxError("Sheet origin must be numeric");
@@ -913,6 +922,7 @@ export function parseCadDsl(source: string, docId?: string): DslParseResult {
             ...(names[i] !== undefined && { label: names[i] }),
             ...(sources[i] !== undefined && { sourceFeatureId: sources[i] }),
             kind,
+            ...(planes[i] && { sectionPlane:planes[i] }),
             ...(origin && { originMm: { x: origin.x as number, y: origin.y as number } }),
           };
         });
@@ -1398,7 +1408,7 @@ export function formatCadDsl(doc: CadDocumentAst): string {
     assertOnlyFormattedKeys(s, new Set(["id", "name", "size", "orientation", "scale", "views", "standard",
       "projection", "titleBlock", ...VIEW_FLAGS]), "sheet " + s.id);
     for (const v of s.views) {
-      assertOnlyFormattedKeys(v, new Set(["id", "kind", "originMm", "scale", "sectionLabel", "label",
+      assertOnlyFormattedKeys(v, new Set(["id", "kind", "originMm", "sectionPlane", "scale", "sectionLabel", "label",
         "sourceFeatureId", ...VIEW_FLAGS]), "view " + v.id);
     }
     const size = s.size;
@@ -1444,6 +1454,7 @@ export function formatCadDsl(doc: CadDocumentAst): string {
     viewList("viewLabels", v => literal(v.sectionLabel));
     viewList("viewNames", v => literal(v.label));
     viewList("viewSources", v => literal(v.sourceFeatureId));
+    viewList("sectionPlanes", v => v.sectionPlane && JSON.stringify([...v.sectionPlane.point, ...v.sectionPlane.normal]));
     lines.push(parts.join(" "));
   }
 

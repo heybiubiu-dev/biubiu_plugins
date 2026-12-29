@@ -1,4 +1,4 @@
-import { type CadDocumentAst, DRAWING_VIEW_KINDS, PAPER_SIZES_MM, SOLID_FEATURE_KINDS } from "./ast.js";
+import { validDrawingSectionPlane, type CadDocumentAst, DRAWING_VIEW_KINDS, PAPER_SIZES_MM, SOLID_FEATURE_KINDS } from "./ast.js";
 
 export function sameJsonValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -282,6 +282,9 @@ export function assertDocumentValues(doc: CadDocumentAst): void {
       drawingOptions(v);
       choice(v.kind, DRAWING_VIEW_KINDS, "view kind");
       fields(v, "string", "sectionLabel", "label");
+      if (v.sectionPlane !== undefined && (v.kind !== "section" || !validDrawingSectionPlane(v.sectionPlane))) {
+        throw new TypeError("Invalid drawing sectionPlane");
+      }
       if (v.originMm !== undefined) fields(v.originMm, "number", "x", "y");
       if (v.bboxMm !== undefined) fields(v.bboxMm, "number", "minX", "minY", "maxX", "maxY");
     }

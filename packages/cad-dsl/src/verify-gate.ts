@@ -497,6 +497,29 @@ function convertDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
       return { ...input, x: scaleCoordinates(input.x), y: scaleCoordinates(input.y),
         ...("z" in input && { z: scaleCoordinates(input.z) }) };
     }
+    if (
+      input &&
+      typeof input === "object" &&
+      "start" in input &&
+      "segments" in input &&
+      Array.isArray((input as { segments: unknown }).segments)
+    ) {
+      const loop = input as { start: unknown; segments: unknown[] };
+      return {
+        ...loop,
+        start: scaleCoordinates(loop.start),
+        segments: loop.segments.map((rawSeg) => {
+          if (!rawSeg || typeof rawSeg !== "object") throw new RangeError("Invalid length or coordinate in solid feature");
+          const seg = rawSeg as Record<string, unknown>;
+          return {
+            ...seg,
+            ...(seg.to !== undefined && { to: scaleCoordinates(seg.to) }),
+            ...(seg.via !== undefined && { via: scaleCoordinates(seg.via) }),
+            ...(typeof seg.bulge === "string" && { bulge: scalar(seg.bulge) }),
+          };
+        }),
+      };
+    }
     throw new RangeError("Invalid length or coordinate in solid feature");
   }
   function scaleDirection(value: unknown): unknown {
@@ -522,7 +545,9 @@ function convertDocumentToMm(doc: CadDocumentAst): CadDocumentAst {
       }
       if (key === "profile") {
         if (Array.isArray(value)) out[key] = scaleCoordinates(value);
-        else if (value && typeof value === "object" && "kind" in value && value.kind === "rect") {
+        else if (value && typeof value === "object" && "start" in value && "segments" in value) {
+          out[key] = scaleCoordinates(value);
+        } else if (value && typeof value === "object" && "kind" in value && value.kind === "rect") {
           const rect: Record<string, unknown> = { ...value };
           for (const field of ["width", "height", "cornerRadius", "origin"]) {
             if (rect[field] !== undefined) rect[field] = scaleCoordinates(rect[field]);

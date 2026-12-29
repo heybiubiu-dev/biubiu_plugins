@@ -146,3 +146,4 @@ export {
   type StaggerResult,
   type VerificationIssue,
 } from "./verify-gate.js";
+export { validDrawingSectionPlane, type DrawingSectionPlane } from "./ast.js";

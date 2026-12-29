@@ -11,3 +11,6 @@ export * from "./tools-and-snaps.js";
 export * from "./mcp-tools.js";
 export * from "./exporters.js";
 export * from "./lint.js";
+export * from "./dxf-source.js";
+export { unpackSource } from "./source-code.js";
+export * from "./dwg-source.js";

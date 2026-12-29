@@ -4,6 +4,9 @@
 //! structured import diagnostics, and pure-Rust ISO 10303-21 STEP AST parser.
 
 pub mod convert;
+pub mod dwg_edit;
+pub mod dwg_line;
+mod dwg_pages;
 pub mod shx;
 pub mod step_ast;
 pub mod tch;

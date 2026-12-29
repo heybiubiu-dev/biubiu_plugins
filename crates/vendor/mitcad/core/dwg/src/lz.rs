@@ -93,9 +93,32 @@ pub fn decompress_partial(data: &[u8], size: usize) -> (Vec<u8>, bool) {
 }
 
 fn decompress_into(data: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), DwgError> {
+    decode_with_literals(data, size, out, |_, _, _| {})
+}
+
+/// Biubiu: retain the source encoding and copy opcodes. Fail if changing
+/// a literal also changes any unrequested byte through a back-reference.
+pub fn replace_literals(data: &[u8], page: &[u8]) -> Result<Vec<u8>, DwgError> {
+    let mut result = data.to_vec();
+    let mut decoded = Vec::new();
+    decode_with_literals(data, page.len(), &mut decoded, |src, dest, len| {
+        result[src..src + len].copy_from_slice(&page[dest..dest + len]);
+    })?;
+    if decompress(&result, page.len())? != page {
+        return Err(corrupt("edit affects an LZ back-reference"));
+    }
+    Ok(result)
+}
+
+fn decode_with_literals(
+    data: &[u8],
+    size: usize,
+    out: &mut Vec<u8>,
+    mut literal: impl FnMut(usize, usize, usize),
+) -> Result<(), DwgError> {
     let mut input = Input { data, pos: 0 };
     let mut pending = None;
-    let copy_literals = |out: &mut Vec<u8>, input: &mut Input, n: usize| -> Result<(), DwgError> {
+    let mut copy_literals = |out: &mut Vec<u8>, input: &mut Input, n: usize| -> Result<(), DwgError> {
         let end = input.pos + n;
         let bytes = input
             .data
@@ -104,6 +127,7 @@ fn decompress_into(data: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), Dw
         if out.len() + n > size {
             return Err(corrupt("more output than the page holds"));
         }
+        literal(input.pos, out.len(), n);
         out.extend_from_slice(bytes);
         input.pos = end;
         Ok(())

@@ -145,6 +145,7 @@ export interface BrepSketchLoop {
 export type BrepSolidOp =
   | { kind: "box"; widthMm: number; depthMm: number; heightMm: number; centered?: boolean }
   | { kind: "cylinder"; radiusMm: number; heightMm: number; locationMm?: Vec3; direction?: Vec3 }
+  | { kind: "cone"; rBottomMm: number; rTopMm: number; heightMm: number; centerMm?: Vec3 }
   | { kind: "sphere"; radiusMm: number; centerMm?: Vec3 }
   | {
       kind: "extrude";
@@ -166,10 +167,41 @@ export type BrepSolidOp =
   | { kind: "intersect"; left: BrepSolidOp; right: BrepSolidOp }
   | { kind: "translate"; shape: BrepSolidOp; offsetMm: Vec3 }
   | { kind: "rotate"; shape: BrepSolidOp; angleDeg: number; axisOriginMm?: Vec3; axisDirection?: Vec3 }
+  | { kind: "transform"; shape: BrepSolidOp; matrix: readonly number[] }
   | { kind: "mirror"; shape: BrepSolidOp; plane: "XY" | "XZ" | "YZ"; offsetMm?: number }
   | { kind: "fillet"; shape: BrepSolidOp; radiusMm: number; edges?: BrepEdgeSelector }
   | { kind: "chamfer"; shape: BrepSolidOp; distanceMm: number; edges?: BrepEdgeSelector }
   | { kind: "shell"; shape: BrepSolidOp; thicknessMm: number; openFaces?: BrepFaceSelector; outward?: boolean };
+
+export interface BrepAssemblyOccurrenceSpec {
+  path: string;
+  ref: string;
+  /** Row-major 3x4 (12 elements) or 4x4 (16 elements) orthonormal SE(3) rigid transform matrix. */
+  matrix: readonly number[];
+}
+
+export interface BrepAssemblyInterferenceInput {
+  definitions: Record<string, BrepSolidOp>;
+  occurrences: readonly BrepAssemblyOccurrenceSpec[];
+  pairs: readonly (readonly [number, number])[];
+  /** Penetration volume threshold in mm^3 (default 1e-6). */
+  thresholdMm3?: number;
+}
+
+export interface BrepAssemblyClash {
+  pathA: string;
+  pathB: string;
+  volumeMm3: number;
+}
+
+export interface BrepAssemblyInterferenceResult {
+  ok: true;
+  clashes: BrepAssemblyClash[];
+  pairCount: number;
+  testedPairCount: number;
+  diagnostics: BrepDiagnostic[];
+  engine: BrepEngineMeta;
+}
 
 export interface BrepHlrProjectionResult {
   view: HlrViewName;

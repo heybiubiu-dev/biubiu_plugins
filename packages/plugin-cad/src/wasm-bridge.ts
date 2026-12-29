@@ -1,5 +1,7 @@
+import {exactRecipe} from "./exact-recipe.js";
+import {assemble, toPartPose, type Pose} from "./assembly.js";
 import {
-  type CadDocumentAst, assertConstraintValues, assertFeatureFlags, isValidViewIdent, resolveNumericParam,
+  validDrawingSectionPlane, type CadDocumentAst, assertConstraintValues, assertFeatureFlags, isValidViewIdent, resolveNumericParam,
   sortFeatureTimeline, isValidDslIdent, validFeatureIdentifiers, sameJsonValue,
 } from "@heybiubiu/cad-dsl";
 import type {
@@ -26,6 +28,7 @@ export interface CadWasmExports extends WebAssembly.Exports {
   cad_result_len?: () => number;
   cad_result_clear?: () => void;
   cad_invoke_json?: (opPtr: number, opLen: number, reqPtr: number, reqLen: number) => number;
+  cad_move_line_bin?: (ptr: number,len: number,high: number,low: number,dx: number,dy: number) => number;
   cad_import_dwg_bin?: (dwgPtr: number, dwgLen: number) => number;
   cad_export_dwg_bin?: (reqPtr: number, reqLen: number, verCode: number) => number;
   cad_export_stl_bin?: (reqPtr: number, reqLen: number, ascii: number) => number;
@@ -245,6 +248,26 @@ export function importDwgViaWasm(dwgBytes: Uint8Array): RustCadDrawing {
   }
 }
 
+export function moveDwgLine(bytes: Uint8Array, handle: string, dx: number, dy: number): Uint8Array {
+  if (!/^[0-9a-fA-F]{1,16}$/.test(handle) || bytes.length > 1048576 || !bytes.length ||
+      !Number.isFinite(dx) || !Number.isFinite(dy) || (!dx && !dy)) throw Error("DWG_EDIT_INPUT");
+  const ex = getExports();
+  if (!ex.cad_alloc || !ex.cad_dealloc || !ex.cad_move_line_bin) throw Error("DWG_EDIT_UNAVAILABLE");
+  const id = handle.padStart(16,"0");
+  const ptr = allocate(ex.cad_alloc, bytes.length);
+  try {
+    new Uint8Array(ex.memory.buffer).set(bytes, ptr);
+    const rc = ex.cad_move_line_bin(ptr, bytes.length, parseInt(id.slice(0,8),16), parseInt(id.slice(8),16), dx, dy);
+    if (rc < 0) throwFromResultError(ex,"cad_move_line_bin",rc);
+    const result = readResultBuffer(ex);
+    if (rc !== bytes.length || result.length !== bytes.length) throw Error("DWG_EDIT_SIZE");
+    return result;
+  } finally {
+    ex.cad_dealloc(ptr, bytes.length);
+    ex.cad_result_clear?.();
+  }
+}
+
 export function exportDwgViaWasm(drawing: RustCadDrawing, verCode = 2018): Uint8Array {
   const exports = getExports();
   if (typeof exports.cad_alloc !== "function" || typeof exports.cad_dealloc !== "function" || typeof exports.cad_export_dwg_bin !== "function") {
@@ -281,7 +304,93 @@ export function exportStlViaWasm(payload: { parts?: RustSolidMesh[]; mesh?: Rust
   }
 }
 
-export function export3mfViaWasm(payload: { parts?: RustSolidMesh[]; mesh?: RustSolidMesh; feature?: Record<string, unknown>; name?: string }): Uint8Array {
+export type DwgEditOp =
+  | { kind: "translate"; handle: string; dx: number; dy: number; dz?: number }
+  | { kind: "rotate"; handle: string; cx: number; cy: number; angleDeg: number }
+  | { kind: "scale"; handle: string; cx: number; cy: number; factor: number; factorY?: number }
+  | { kind: "set_radius"; handle: string; radius: number }
+  | { kind: "set_endpoints"; handle: string; start: [number, number, number]; end: [number, number, number] }
+  | {
+      kind: "set_vertices";
+      handle: string;
+      vertices: Array<{ x: number; y: number; bulge?: number; startWidth?: number; endWidth?: number }>;
+      closed?: boolean;
+    }
+  | { kind: "set_text"; handle: string; text: string }
+  | { kind: "set_insert_pose"; handle: string; point?: [number, number, number]; scale?: [number, number, number]; rotationDeg?: number };
+
+export interface DwgUndoDelta {
+  beforeSha256: string;
+  afterSha256: string;
+  originalBytes: number;
+  runs: Array<{ offset: number; afterLen: number; beforeBase64: string }>;
+}
+
+export interface DwgPatchReport {
+  version: string;
+  beforeBytes: number;
+  afterBytes: number;
+  beforeSha256: string;
+  afterSha256: string;
+  untouchedObjects: number;
+  shiftedHandleCount: number;
+  objectsSectionDeltaBytes: number;
+  handlesSectionDeltaBytes: number;
+  editedEntities: Array<{
+    handle: string;
+    entityType: string;
+    space: string;
+    layer: string;
+    oldObjectOffset: number;
+    newObjectOffset: number;
+    oldObjectBytes: number;
+    newObjectBytes: number;
+    opsApplied: number;
+  }>;
+  warnings: string[];
+}
+
+export interface DwgPatchResult {
+  ok: true;
+  dwgBase64: string;
+  report: DwgPatchReport;
+  undoDelta: DwgUndoDelta;
+}
+
+export function patchDwgEntitiesViaWasm(
+  dwgBase64: string,
+  ops: ReadonlyArray<DwgEditOp>,
+  units: "drawing" | "mm" = "drawing",
+): DwgPatchResult {
+  return invokeCadWasmJson<DwgPatchResult>("dwg.patch_entities", { dwgBase64, ops, units });
+}
+
+export function applyDwgUndoViaWasm(
+  dwgBase64: string,
+  undoDelta: DwgUndoDelta,
+): { ok: true; dwgBase64: string; sha256: string } {
+  return invokeCadWasmJson<{ ok: true; dwgBase64: string; sha256: string }>("dwg.apply_undo", {
+    dwgBase64,
+    undoDelta,
+  });
+}
+
+export function interferenceVolumeViaWasm(
+  a: { mesh: RustSolidMesh } | { feature: Record<string, unknown> },
+  b: { mesh: RustSolidMesh } | { feature: Record<string, unknown> },
+): { ok: true; overlaps: boolean; volumeMm3: number; isWatertight: boolean; triangleCount: number } {
+  return invokeCadWasmJson("solid.interference_volume", { a, b });
+}
+
+export type RustPartPose =
+  | { at: [number, number, number]; rz: number }
+  | { at: [number, number, number]; linear: [[number, number, number], [number, number, number], [number, number, number]] };
+
+export function poseToRustPartPose(pose: Pose): RustPartPose {
+  return toPartPose(pose) as RustPartPose;
+}
+
+export function export3mfViaWasm(payload: { placements?: RustPartPose[][]; parts?: RustSolidMesh[]; mesh?: RustSolidMesh; feature?: Record<string, unknown>; name?: string }): Uint8Array {
   const exports = getExports();
   if (typeof exports.cad_alloc !== "function" || typeof exports.cad_dealloc !== "function" || typeof exports.cad_export_3mf_bin !== "function") {
     throw new Error("cad_core_wasm.wasm missing cad_export_3mf_bin export");
@@ -1031,8 +1140,28 @@ export function validateStoredMeshes(props: Readonly<Record<string, unknown>>): 
 
 // Features are authoritative for parametric Tier-1 nodes. Never replay a Tier-2
 // refinement with the approximate kernel, or silently repair a corrupt cache.
+function tier1InterferenceVolume(meshA: CadMesh3D, meshB: CadMesh3D): number {
+  if (!hasCadWasm()) return 0;
+  return interferenceVolumeViaWasm({ mesh: cadMeshToRustMesh(meshA) }, { mesh: cadMeshToRustMesh(meshB) }).volumeMm3;
+}
+
+export function resolveAssembly(props:Readonly<Record<string,unknown>>) {
+  if (["features","mesh","solid","metrics","variables"].some(k=>props[k]!==undefined))
+    throw Error("ASSEMBLY_AMBIGUOUS_SOURCE");
+  return assemble(
+    props.assembly,
+    ({features}) => {
+      const feature = normalizeSolidFeature(features);
+      return {feature, mesh:buildKernelSolid(feature), features: features as Record<string, unknown>[]};
+    },
+    { interferenceVolume: tier1InterferenceVolume },
+  );
+}
+
 export function resolveNodeMesh(props: Readonly<Record<string, unknown>>): CadMesh3D | undefined {
+  if(props.assembly!==undefined)return resolveAssembly(props).preview;
   const stored = validateStoredMeshes(props);
+  if(stored?.exactRecipe!==undefined && JSON.stringify(exactRecipe(props.features,props.variables))!==stored.exactRecipe) throw Error("BREP_STALE_PREVIEW");
   if (props.features === undefined) return stored;
   if (!Array.isArray(props.features)) throw new Error("Invalid features");
   if (!props.features.length) return undefined;
@@ -1116,8 +1245,11 @@ export function projectViewsViaWasm(req: {
   }
   const projectedViews: RustProjectedView[] = req.views.map((view, index) => {
     const spec = req.viewSpecs?.[index];
+    const plane = spec?.sectionPlane;
+    if (plane !== undefined && (view !== "section" || !validDrawingSectionPlane(plane))) throw Error("INVALID_SECTION_PLANE");
     const pRes = invokeCadWasmJson<{ ok: true; projection: RustProjectedView }>("hlr.project", {
       mesh: viewMesh(spec?.sourceFeatureId),
+      ...(plane && { sectionPoint:plane.point, sectionNormal:plane.normal.map(x=>x/Math.hypot(...plane.normal)) }),
       view,
     });
     return {

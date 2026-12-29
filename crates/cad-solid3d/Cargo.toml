@@ -7,6 +7,7 @@ license = "MIT"
 rust-version = "1.89"
 
 [dependencies]
+mitcad-geom2d.workspace = true
 cad-geom2d.workspace = true
 mitcad-3mf.workspace = true
 mitcad-vec3.workspace = true

@@ -22,6 +22,8 @@ import {
   createNodeBrepLoader,
   installWasmToNodeCache,
 } from "../node-cache.js";
+import { computeBrep } from "../companion-job.js";
+import { Worker } from "node:worker_threads";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // dist/test/brep-occt.test.js -> repo root is 4 levels up
@@ -428,4 +430,203 @@ test("OCCT instantiates the verified snapshot, not the caller-owned loader buffe
   } finally {
     engine.dispose();
   }
+});
+
+test("four vertical fillets R3 to R5 preserve exact analytic volumes through AP242", async () => {
+  const engine = createNodeBrepEngine({ignoreEnv:true});
+  try {
+    for (const radiusMm of [3,5]) {
+      const body = await engine.buildSolid({
+        kind:"fillet", radiusMm, edges:{kind:"vertical"},
+        shape:{kind:"box", widthMm:60, depthMm:30, heightMm:40},
+      }, { exportStep:"AP242" });
+      assert.equal(body.ok,true);
+      assert.equal(body.stepSchema,"AP242");
+      assert.ok(body.stepData);
+      const reopened = await engine.importStep(body.stepData);
+      assert.equal(reopened.ok,true);
+      const analytic = 60*30*40 - (4-Math.PI)*radiusMm**2*40;
+      for (const result of [body,reopened]) {
+        assert.equal(result.engine.wasmVerified,true);
+        assert.equal(result.metrics.isValid,true);
+        assert.equal(result.metrics.solidCount,1);
+        assert.ok(Math.abs(result.metrics.volumeMm3 - analytic) < analytic * 1e-6);
+      }
+    }
+  } finally { engine.dispose(); }
+});
+
+test("curved extrude (line/arc/arcBulge + hole), revolve, and cone hit exact analytical volumes (< 1e-6 rel err)", async () => {
+  const engine = createNodeBrepEngine({ ignoreEnv: true });
+  try {
+    // 1. Extrude rectangle with semicircular top arc (arcBulge) and circular inner hole (two 3-point arcs)
+    // Rect 20x10 (area 200) + top semicircle r=10 (area 50*pi) - hole r=3 (area 9*pi), height 5
+    const stadiumHalfVol = (20 * 10 + 0.5 * Math.PI * 100 - Math.PI * 9) * 5;
+    const extRes = await engine.buildSolid({
+      kind: "extrude",
+      heightMm: 5,
+      profile: {
+        start: [-10, 0],
+        segments: [
+          { kind: "line", to: [10, 0] },
+          { kind: "line", to: [10, 10] },
+          { kind: "arc", to: [-10, 10], via: [0, 20] },
+          { kind: "line", to: [-10, 0] },
+        ],
+      },
+      holes: [
+        {
+          start: [3, 5],
+          segments: [
+            { kind: "arcBulge", to: [-3, 5], bulge: 1 },
+            { kind: "arcBulge", to: [3, 5], bulge: 1 },
+          ],
+        },
+      ],
+    });
+    assert.equal(extRes.ok, true, JSON.stringify(extRes));
+    assert.equal(extRes.metrics.isValid, true);
+    assert.equal(extRes.metrics.isWatertight, true);
+    const extErr = Math.abs(extRes.metrics.volumeMm3 - stadiumHalfVol) / stadiumHalfVol;
+    assert.ok(extErr < 1e-6, `extrude rel error too high: ${extErr} (${extRes.metrics.volumeMm3} vs ${stadiumHalfVol})`);
+
+    // 2. Revolve hollow bushing 360 deg and 180 deg
+    const revProfile = {
+      start: [2, 0] as [number, number],
+      segments: [
+        { kind: "line" as const, to: [5, 0] as [number, number] },
+        { kind: "line" as const, to: [5, 10] as [number, number] },
+        { kind: "line" as const, to: [2, 10] as [number, number] },
+        { kind: "line" as const, to: [2, 0] as [number, number] },
+      ],
+    };
+    const bushingVol = Math.PI * (25 - 4) * 10;
+    for (const angleDeg of [360, 180]) {
+      const revRes = await engine.buildSolid({ kind: "revolve", profile: revProfile, angleDeg });
+      assert.equal(revRes.ok, true, JSON.stringify(revRes));
+      const expected = bushingVol * (angleDeg / 360);
+      const err = Math.abs(revRes.metrics.volumeMm3 - expected) / expected;
+      assert.ok(err < 1e-6, `revolve ${angleDeg} rel error too high: ${err}`);
+    }
+
+    // 3. Cone frustum, upright cone, and inverted cone
+    for (const [rb, rt, h] of [[6, 2, 10], [5, 0, 9], [0, 4, 8]] as const) {
+      const coneRes = await engine.buildSolid({ kind: "cone", rBottomMm: rb, rTopMm: rt, heightMm: h });
+      assert.equal(coneRes.ok, true, JSON.stringify(coneRes));
+      const expected = (Math.PI * h * (rb * rb + rb * rt + rt * rt)) / 3;
+      const err = Math.abs(coneRes.metrics.volumeMm3 - expected) / expected;
+      assert.ok(err < 1e-6, `cone (${rb},${rt},${h}) rel error too high: ${err}`);
+    }
+  } finally {
+    engine.dispose();
+  }
+});
+
+test("computeBrep assembly_interference verifies flush contact, coaxial clearance, penetration volume, and SE(3) tilt", async () => {
+  const plateRecipe = {
+    v: 2,
+    op: {
+      kind: "subtract",
+      left: { kind: "box", widthMm: 20, depthMm: 20, heightMm: 12, centered: true },
+      right: { kind: "cylinder", radiusMm: 4.0, heightMm: 20, locationMm: [0, 0, -10], direction: [0, 0, 1] },
+    },
+  };
+  const pinRecipe = (r: number) => ({
+    v: 2,
+    op: { kind: "cylinder", radiusMm: r, heightMm: 12, locationMm: [0, 0, -6], direction: [0, 0, 1] },
+  });
+  const tilt45X = [
+    1, 0, 0, 0,
+    0, Math.SQRT1_2, -Math.SQRT1_2, 0,
+    0, Math.SQRT1_2, Math.SQRT1_2, 0,
+  ];
+  const ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+
+  // Coaxial clearance (3.95) & exact fit (4.0) -> 0 clashes, even under 45-degree 3D tilt!
+  for (const rPin of [3.95, 4.0]) {
+    const raw = await computeBrep(
+      JSON.stringify({
+        op: "assembly_interference",
+        definitions: { plate: plateRecipe, pin: pinRecipe(rPin) },
+        occurrences: [
+          { path: "plate", ref: "plate", matrix: tilt45X },
+          { path: "pin", ref: "pin", matrix: tilt45X },
+        ],
+        pairs: [[0, 1]],
+      }),
+      createNodeBrepEngine({ ignoreEnv: true }),
+    );
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.meta.wasmVerified, true);
+    assert.equal(parsed.clashes.length, 0, `expected 0 clashes for rPin=${rPin}, got ${JSON.stringify(parsed.clashes)}`);
+  }
+
+  // Coaxial interference (r_hole=4.0, r_pin=4.2, h=12) -> pi*(4.2^2 - 4.0^2)*12 = 61.82654342264715 mm^3
+  const expectedVol = Math.PI * (4.2 * 4.2 - 4.0 * 4.0) * 12;
+  const clashRaw = await computeBrep(
+    JSON.stringify({
+      op: "assembly_interference",
+      definitions: { plate: plateRecipe, pin: pinRecipe(4.2) },
+      occurrences: [
+        { path: "plate", ref: "plate", matrix: tilt45X },
+        { path: "pin", ref: "pin", matrix: tilt45X },
+      ],
+      pairs: [[0, 1]],
+    }),
+    createNodeBrepEngine({ ignoreEnv: true }),
+  );
+  const clashParsed = JSON.parse(clashRaw);
+  assert.equal(clashParsed.clashes.length, 1);
+  assert.equal(clashParsed.clashes[0].pathA, "plate");
+  assert.equal(clashParsed.clashes[0].pathB, "pin");
+  assert.ok(
+    Math.abs(clashParsed.clashes[0].volumeMm3 - expectedVol) / expectedVol < 1e-6,
+    `unexpected penetration volume: ${clashParsed.clashes[0].volumeMm3} vs ${expectedVol}`,
+  );
+
+  // Flush planar, cylinder-cylinder, and sphere-sphere tangency -> 0 clashes
+  const tanRaw = await computeBrep(
+    JSON.stringify({
+      op: "assembly_interference",
+      definitions: {
+        box: { v: 2, op: { kind: "box", widthMm: 10, depthMm: 10, heightMm: 10, centered: true } },
+        cyl: { v: 2, op: { kind: "cylinder", radiusMm: 3, heightMm: 10, locationMm: [0, 0, -5] } },
+        sph: { v: 2, op: { kind: "sphere", radiusMm: 3 } },
+      },
+      occurrences: [
+        { path: "b1", ref: "box", at: [0, 0, 0], matrix: ident },
+        { path: "b2", ref: "box", at: [10, 0, 0] },
+        { path: "c1", ref: "cyl", at: [8, 0, 0] },
+        { path: "c2", ref: "cyl", at: [14, 0, 0] },
+        { path: "s1", ref: "sph", at: [0, 20, 0] },
+        { path: "s2", ref: "sph", at: [6, 20, 0] },
+      ],
+      pairs: [[0, 1], [0, 2], [2, 3], [4, 5]],
+    }),
+    createNodeBrepEngine({ ignoreEnv: true }),
+  );
+  assert.equal(JSON.parse(tanRaw).clashes.length, 0);
+});
+
+test("companion worker supports both biubiu-companion-compute and legacy cad-occt-compute envelopes", async () => {
+  const workerUrl = new URL("../companion.js", import.meta.url);
+  const req = JSON.stringify({ op: "build", recipe: { size: [2, 3, 4], center: [0, 0, 0], finishes: [] } });
+
+  const runWorker = (kind: string) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const w = new Worker(workerUrl, { workerData: { kind, raw: req }, execArgv: [] });
+      w.once("error", reject);
+      w.once("message", (msg) => {
+        w.terminate().finally(() => resolve(msg as Record<string, unknown>));
+      });
+    });
+
+  const hostMsg = await runWorker("biubiu-companion-compute");
+  assert.equal(hostMsg.ok, true);
+  assert.equal(typeof hostMsg.result, "string");
+  assert.ok(Math.abs(JSON.parse(hostMsg.result as string).metrics.volumeMm3 - 24) < 1e-6);
+
+  const legacyMsg = await runWorker("cad-occt-compute");
+  assert.equal(typeof legacyMsg.value, "string");
+  assert.ok(Math.abs(JSON.parse(legacyMsg.value as string).metrics.volumeMm3 - 24) < 1e-6);
 });

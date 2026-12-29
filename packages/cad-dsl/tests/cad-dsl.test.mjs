@@ -765,3 +765,17 @@ test("Shift-Left: JSON AST sketch omitting constraints normalizes and validates 
   const report = verifyCadDocument(ast, { autoHeal: true });
   assert.equal(report.passed, true, JSON.stringify(report));
 });
+
+test("section planes round-trip by view, preserving model millimetres and the normal", () => {
+  const source = "sheet page size=A3 views=[front,section] sectionPlanes=[auto,[0,0,25,0,0,1]]";
+  const parsed = parseCadDsl(source);
+  assert.equal(parsed.ok,true);
+  const again = parseCadDsl(formatCadDsl(parsed.document));
+  assert.equal(again.ok,true);
+  assert.equal(again.document.sheets[0].views[0].sectionPlane,undefined);
+  assert.deepEqual(again.document.sheets[0].views[1].sectionPlane,{point:[0,0,25],normal:[0,0,1]});
+  for (const invalid of [source.replace("front,section","front,top"),
+    source.replace("25,0,0,1","25,0,0,0"),source.replace("auto,","")]) {
+    assert.equal(parseCadDsl(invalid).ok,false);
+  }
+});

@@ -82,6 +82,7 @@ permissions:
   - "project:read-tokens"
   - "export:write-file"
   - "host:measure-text"
+  - "host:companion"
 canvasBase:
   units:
     supported: ["mm", "cm", "m", "in"]
@@ -121,6 +122,7 @@ canvasBase:
   toolsEntry: "tools"
   toolIds: ["cad-line", "cad-polyline", "cad-arc", "cad-circle", "cad-dim", "cad-constrain", "cad-orbit-3d"]
   snapProviderIds: ["cad-osnap-provider"]
+  snapSearchRadius: 14
   dashboardIntents:
     - id: "cad-mechanical-sheet"
       matchTerms: ["CAD", "CAD drawing", "engineering drawing", "technical drawing", "GD&T", "three-view", "3-view", "orthographic", "parametric sketch", "2d sketch", "constrained sketch", "section view", "title block", "BOM", "工程图", "工程图纸", "机械图纸", "机械制图", "三视图", "零件图", "参数化草图", "2D草图", "2D 草图", "全约束", "约束草图", "公差", "形位公差", "剖视图", "圆角矩形", "安装板", "製図", "三面図"]
@@ -452,10 +454,11 @@ ai:
               controlPoints: { type: array, items: { $ref: "#/definitions/point" } }
               construction: { type: boolean }
               closed: { type: boolean }
-        not: { required: ["ast", "sourceCode"] }
+        not: { anyOf: [{ required: ["ast", "sourceCode"] }, { required: ["ast", "patch"] }, { required: ["sourceCode", "patch"] }] }
         anyOf:
           - required: ["ast"]
           - required: ["sourceCode"]
+          - required: ["patch", "nodeId"]
         properties:
           ast:
             type: object
@@ -579,6 +582,12 @@ ai:
                           scale: { $ref: "#/definitions/scalar" }
                           sectionLabel: { type: string }
                           label: { type: string }
+                          sectionPlane:
+                            type: object
+                            required: [point, normal]
+                            properties:
+                              point: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                              normal: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
                           originMm: { type: object, description: "View center (cx, cy) in sheet mm; omit for automatic 2x2 grid placement.", properties: { x: { type: number }, y: { type: number } } }
                           bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
                           sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
@@ -642,9 +651,93 @@ ai:
                     targetRef: { $ref: "#/definitions/dslId" }
                     datums: { type: array, items: { $ref: "#/definitions/dslId" } }
                     diameterZone: { type: boolean }
+          patch:
+            type: object
+            required: ["sketchId"]
+            properties:
+              sketchId: { type: string, minLength: 1 }
+              updates:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "patch"]
+                  properties:
+                    id: { type: string, minLength: 1 }
+                    patch: { type: object }
+              inserts:
+                type: array
+                items:
+                  type: object
+                  required: ["entity"]
+                  properties:
+                    index: { type: integer, minimum: 0 }
+                    entity: { type: object }
+              deletes:
+                type: array
+                items: { type: string, minLength: 1 }
           sourceCode: { type: string, pattern: '\S' }
+          verificationDetail: { enum: [full, summary], description: "Use summary for large edits. Runs all verification layers but omits the healedDocument echo on success." }
           nodeId: { type: string }
           locale: { type: string }
+    - name: "cad_edit_part"
+      description: "Edit one literal mm dimension in a multi-sheet cad_eval AST. Use the first sheet nodeId and featureId. Rebuild all linked sheets or refuse if stale, split or locked."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        additionalProperties: false
+        required: [nodeId, featureId, field, expectedMm, valueMm]
+        properties:
+          nodeId: { type: string, minLength: 1 }
+          featureId: { type: string, minLength: 1 }
+          field: { enum: [width, height, depth, radius] }
+          expectedMm: { type: number }
+          valueMm: { type: number, exclusiveMinimum: 0 }
+    - name: "cad_patch_dxf"
+      description: "List editable model LINE handles (64 per page), or move one by a millimetre delta. Returns new DXF text, not canvas operations. Retain original text encoding."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["textContent"]
+        properties:
+          textContent: { type: string, minLength: 1, maxLength: 16777216 }
+          offset: { type: integer, minimum: 0 }
+          move:
+            type: object
+            required: ["handle", "dxMm", "dyMm"]
+            properties:
+              handle: { type: string, pattern: '^[0-9a-fA-F]{1,16}$' }
+              dxMm: { type: number }
+              dyMm: { type: number }
+    - name: "cad_patch_dwg"
+      description: "Surgical DWG patching (up to 32 MiB): supports batch variable-length ops (translate/rotate/scale/set_radius/set_endpoints/set_vertices/set_text/set_insert_pose) with exact byte-delta undoDelta, undo restoration, or legacy fixed-length single-line move. Returns candidate dataBase64, never overwrites source files."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        additionalProperties: false
+        required: [dataBase64]
+        anyOf:
+          - required: [move]
+          - required: [ops]
+          - required: [undoDelta]
+        properties:
+          dataBase64: { type: string, minLength: 4, maxLength: 44739244 }
+          units: { enum: ["drawing", "mm"] }
+          ops:
+            type: array
+            minItems: 1
+            items: { type: object }
+          undoDelta: { type: object }
+          move:
+            type: object
+            additionalProperties: false
+            required: [handle, dxMm, dyMm]
+            properties:
+              handle: { type: string, pattern: '^[0-9a-fA-F]{1,16}$' }
+              dxMm: { type: number }
+              dyMm: { type: number }
     - name: "cad_import_drawing"
       description: "Import real DWG (R13-R2018), DXF, or STEP AST payloads into normalized CAD geometry with clean-room SHX decoding and structured CadImportDiagnostic[] reporting."
       readOnlyHint: false
@@ -658,6 +751,14 @@ ai:
           - required: ["textContent"]
             properties: { format: { enum: ["dxf", "step"] } }
         properties:
+          page:
+            type: object
+            description: "Inspect DXF/DWG without insertion. Large drawings automatically return the first page. Use nextOffset with the original input."
+            properties:
+              collection: { type: string, enum: ["entities","layers","blocks","diagnostics"] }
+              offset: { type: integer, minimum: 0 }
+              limit: { type: integer, minimum: 1, maximum: 256 }
+              blockIndex: { type: integer, minimum: 0 }
           format: { type: string, enum: ["dwg", "dxf", "step"] }
           dataBase64: { type: string, pattern: '\S' }
           textContent: { type: string, pattern: '\S' }
@@ -741,6 +842,91 @@ ai:
                     value: { type: number }
                     valueDeg: { type: number }
           toleranceMm: { type: number, minimum: 0.0000001, maximum: 0.1 }
+    - name: "cad_build_tiled_canvas"
+      description: "Partition up to 1,000,000+ distinct heterogeneous 2D entities (line, circle, arc, polyline) into deterministic spatial tile plugin_nodes with compact <path> SVG and <48 KiB cad:z1: props."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          cols: { type: integer, minimum: 1, maximum: 64 }
+          rows: { type: integer, minimum: 1, maximum: 64 }
+          rowStart: { type: integer, minimum: 0, maximum: 63 }
+          rowCount: { type: integer, minimum: 1, maximum: 64 }
+          colStart: { type: integer, minimum: 0, maximum: 63 }
+          colCount: { type: integer, minimum: 1, maximum: 64 }
+          tileWidthMm: { type: number, exclusiveMinimum: 0 }
+          tileHeightMm: { type: number, exclusiveMinimum: 0 }
+          entitiesPerTile: { type: integer, minimum: 1, maximum: 20000 }
+          seed: { type: number }
+          nodeIdPrefix: { type: string, minLength: 1 }
+          layer: { type: string, minLength: 1 }
+          title: { type: string }
+          mix:
+            type: array
+            items: { enum: ["line", "circle", "arc", "polyline"] }
+          entities:
+            type: array
+            items: { type: object }
+          compileTiles: { type: boolean }
+          locale: { type: string }
+    - name: "cad_patch_tile_entity"
+      description: "Update, insert, or remove a single 2D entity inside one spatial tile plugin_node, emitting exactly 1 update_node op without touching other tiles."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        anyOf:
+          - required: ["nodeId"]
+          - required: ["tileId"]
+        properties:
+          nodeId: { type: string, minLength: 1 }
+          tileId: { type: string, minLength: 1 }
+          entityId: { type: string, minLength: 1 }
+          entityIndex: { type: integer, minimum: 0 }
+          update: { type: object }
+          insert: { type: object }
+          remove: { type: boolean }
+    - name: "cad_warm_tile_snaps"
+      description: "Pre-build bounded WASM R-Tree OSNAP indices for spatial tile nodes (up to 128 tiles per call) so interactive 50 ms computeSnaps queries remain warm."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          nodeIds: { type: array, items: { type: string } }
+          tiles: { type: array, maxItems: 128, items: { type: object } }
+    - name: "cad_build_assembly"
+      description: "Build a disjoint mm assembly with shared definitions, nested instances, and full SE(3) rigid transforms (rz:0/90/180/270, rot:[rx,ry,rz] deg, or axisAngle:{axis,deg}). Supports planar/face, point, coaxial, tangent (cyl-plane/cyl-cyl/sphere-plane/sphere-cyl/sphere-sphere), and spherical mates. Runs exact Tier-2 OCCT B-Rep common interference when companion is available, else Tier-1 CSG/analytic narrow-phase."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: [assembly]
+        properties:
+          name: { type: string }
+          nodeId: { type: string }
+          assembly:
+            type: object
+            required: [definitions, instances]
+            additionalProperties: false
+            properties:
+              definitions:
+                type: array
+                minItems: 1
+                maxItems: 128
+                items:
+                  type: object
+                  required: [id]
+                  properties:
+                    id: { type: string }
+                    features: { type: array, minItems: 1, items: { type: object } }
+                    instances: { type: array, minItems: 1, items: { type: object } }
+              instances:
+                type: array
+                minItems: 1
+                maxItems: 1024
+                items: { type: object }
     - name: "cad_build_solid"
       description: "Build a parametric watertight 3D CSG solid (Tier-1 MIT) and route fillet/chamfer/shell/STEP operations to optional lazy Tier-2 OCCT B-Rep when available."
       readOnlyHint: false
@@ -887,6 +1073,12 @@ ai:
                 kind: { type: string, enum: ["front", "top", "right", "left", "back", "bottom", "iso", "section"] }
                 sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
                 scaleRatio: { type: number, exclusiveMinimum: 0 }
+                sectionPlane:
+                  type: object
+                  required: [point, normal]
+                  properties:
+                    point: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                    normal: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
                 originMm:
                   type: object
                   required: [x, y]
@@ -1156,6 +1348,12 @@ ai:
                           scale: { $ref: "#/definitions/scalar" }
                           sectionLabel: { type: string }
                           label: { type: string }
+                          sectionPlane:
+                            type: object
+                            required: [point, normal]
+                            properties:
+                              point: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                              normal: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
                           originMm: { type: object, description: "View center (cx, cy) in sheet mm; omit for automatic 2x2 grid placement.", properties: { x: { type: number }, y: { type: number } } }
                           bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
                           sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
@@ -1246,6 +1444,9 @@ exporters:
     ext: "dxf"
   - id: "cad-stl"
     label: "Binary STL (.stl)"
+    ext: "stl"
+  - id: "cad-stl-ascii"
+    label: "ASCII STL (.stl)"
     ext: "stl"
   - id: "cad-3mf"
     label: "3MF Mesh (.3mf)"

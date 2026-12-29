@@ -246,7 +246,7 @@ fn file_header(segidx_at: usize, segments: u32, schidx: u32, datidx: u32, search
         &[
             SIGNATURE,
             FILE_HEADER as u32,
-            2,
+            8,
             2,
             0,
             1,
@@ -464,27 +464,47 @@ fn search(index: u32, records: &[(u64, Vec<u8>)]) -> Vec<u8> {
     s
 }
 
-/// A section without records: the segment index, the data index and a data
-/// segment, all empty.
+/// A section without records: the full 7-segment layout (null slot 0,
+/// segment index, empty data index, empty data segment, schema index,
+/// schemas, and empty search data) matching real R2013/R2018 files so
+/// strict ODA Readers accept the section.
 fn without_records() -> Vec<u8> {
-    // Segment 1: the data index; 2: the data; 0: the segment index.
-    let mut data = segment_header("_data_", 2, 2);
+    const SEGIDX: u32 = 1;
+    const DATIDX: u32 = 2;
+    const DATA: u32 = 3;
+    const SCHIDX: u32 = 4;
+    const SCHDAT: u32 = 5;
+    const SEARCH: u32 = 6;
+    let mut data = segment_header("_data_", DATA, 2);
     aligned(&mut data, 0x62, 36);
-    let data = pad(data);
-    let mut datidx = segment_header("datidx", 1, 2);
+    let mut datidx = segment_header("datidx", DATIDX, 2);
     put32(&mut datidx, &[0, 0]);
-    let datidx = pad(datidx);
-    let mut segidx = segment_header("segidx", 0, 2);
-    let mut at = FILE_HEADER;
-    for size in [0x80, datidx.len(), data.len()] {
-        put64(&mut segidx, &[at as u64]);
-        put32(&mut segidx, &[size as u32]);
-        at += size;
+    let segments = [
+        pad(datidx),
+        pad(data),
+        pad(schema_index(SCHIDX, SCHDAT)),
+        pad(schemas(SCHDAT)),
+        pad(search(SEARCH, &[])),
+    ];
+    let segidx_at = FILE_HEADER;
+    let segidx_size = (SEGMENT_HEADER + 12 * 7).div_ceil(0x80) * 0x80;
+    let mut segidx = segment_header("segidx", SEGIDX, 2);
+    let entry = |s: &mut Vec<u8>, at: usize, size: usize| {
+        put64(s, &[at as u64]);
+        put32(s, &[size as u32]);
+    };
+    entry(&mut segidx, 0, 0);
+    entry(&mut segidx, segidx_at, segidx_size);
+    let mut at = segidx_at + segidx_size;
+    for s in &segments {
+        entry(&mut segidx, at, s.len());
+        at += s.len();
     }
-    let mut out = file_header(FILE_HEADER, 3, 0, 1, 0);
+    let mut out = file_header(segidx_at, 7, SCHIDX, DATIDX, SEARCH);
     out.extend(pad(segidx));
-    out.extend(datidx);
-    out.extend(data);
+    for s in segments {
+        out.extend(s);
+    }
     sized(out)
 }
 

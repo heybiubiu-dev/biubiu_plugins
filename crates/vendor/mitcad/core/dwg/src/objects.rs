@@ -556,6 +556,17 @@ pub fn read(
     v: Version,
     classes: &[Class],
 ) -> Result<Object, DwgError> {
+    read_located(objects, offset, v, classes).map(|(obj, _)| obj)
+}
+
+/// Biubiu: retain the type-specific entity data offset, in bits, so a
+/// fixed-width editor never has to scan for a matching coordinate pattern.
+pub fn read_located(
+    objects: &[u8],
+    offset: usize,
+    v: Version,
+    classes: &[Class],
+) -> Result<(Object, Option<usize>), DwgError> {
     let mut p = offset;
     let size = modular_short(objects, &mut p)? as usize;
     let handle_bits = if v >= Version::R2010 {
@@ -623,8 +634,10 @@ pub fn read(
         strings,
         handles,
     };
+    let mut data_at = None;
     let (kind, has_ds_data) = if entity {
         let (common, ds) = entity_common(&mut r)?;
+        data_at = Some(r.data.position());
         let parsed = entity_data(&mut r, type_code, &type_name);
         let data = match parsed {
             Ok(d) => d,
@@ -656,13 +669,13 @@ pub fn read(
         };
         (kind, ds)
     };
-    Ok(Object {
+    Ok((Object {
         handle,
         type_code,
         type_name,
         has_ds_data,
         kind,
-    })
+    }, data_at))
 }
 
 /// The common data of an entity and its handles before the entity's own;

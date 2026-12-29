@@ -8,6 +8,9 @@ import { verifyWasmIntegrity } from "./integrity.js";
 import { computeTriangleMeshMetrics, toManifoldMesh } from "./mesh-utils.js";
 import {
   TIER2_OCCT_PROVENANCE,
+  type BrepAssemblyClash,
+  type BrepAssemblyInterferenceInput,
+  type BrepAssemblyInterferenceResult,
   type BrepBuildOptions,
   type BrepCurveType,
   type BrepEdgeCurve,
@@ -271,6 +274,79 @@ function evaluateSolidOp(replicad: ReplicadModule, op: BrepSolidOp): ReplicadSha
   }
 }
 
+function validateRigidMatrix(matrix: readonly number[]): readonly [
+  number, number, number, number,
+  number, number, number, number,
+  number, number, number, number,
+] {
+  if (!Array.isArray(matrix) || (matrix.length !== 12 && matrix.length !== 16)) {
+    throw new BrepOperationError(
+      createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Transform matrix must have 12 (3x4) or 16 (4x4) elements."),
+    );
+  }
+  if (!matrix.every((n) => typeof n === "number" && Number.isFinite(n))) {
+    throw new BrepOperationError(
+      createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Transform matrix entries must be finite numbers."),
+    );
+  }
+  if (matrix.length === 16) {
+    if (
+      Math.abs(matrix[12]!) > 1e-6 ||
+      Math.abs(matrix[13]!) > 1e-6 ||
+      Math.abs(matrix[14]!) > 1e-6 ||
+      Math.abs(matrix[15]! - 1) > 1e-6
+    ) {
+      throw new BrepOperationError(
+        createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Transform 4x4 matrix bottom row must be [0, 0, 0, 1]."),
+      );
+    }
+  }
+  const r00 = matrix[0]!, r01 = matrix[1]!, r02 = matrix[2]!, tx = matrix[3]!;
+  const r10 = matrix[4]!, r11 = matrix[5]!, r12 = matrix[6]!, ty = matrix[7]!;
+  const r20 = matrix[8]!, r21 = matrix[9]!, r22 = matrix[10]!, tz = matrix[11]!;
+  // Check R^T * R = I and det(R) = +1 (proper rigid SE(3) transform).
+  const c00 = r00 * r00 + r10 * r10 + r20 * r20;
+  const c11 = r01 * r01 + r11 * r11 + r21 * r21;
+  const c22 = r02 * r02 + r12 * r12 + r22 * r22;
+  const c01 = r00 * r01 + r10 * r11 + r20 * r21;
+  const c02 = r00 * r02 + r10 * r12 + r20 * r22;
+  const c12 = r01 * r02 + r11 * r12 + r21 * r22;
+  const det =
+    r00 * (r11 * r22 - r12 * r21) -
+    r01 * (r10 * r22 - r12 * r20) +
+    r02 * (r10 * r21 - r11 * r20);
+  if (
+    Math.abs(c00 - 1) > 1e-5 || Math.abs(c11 - 1) > 1e-5 || Math.abs(c22 - 1) > 1e-5 ||
+    Math.abs(c01) > 1e-5 || Math.abs(c02) > 1e-5 || Math.abs(c12) > 1e-5 ||
+    Math.abs(det - 1) > 1e-5
+  ) {
+    throw new BrepOperationError(
+      createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Transform matrix rotation block must be orthonormal with det=+1."),
+    );
+  }
+  return [r00, r01, r02, tx, r10, r11, r12, ty, r20, r21, r22, tz];
+}
+
+function applyRigidTransform(
+  oc: OcctInstance,
+  replicad: ReplicadModule,
+  shape: ReplicadShape3D,
+  matrix: readonly number[],
+): ReplicadShape3D {
+  const m = validateRigidMatrix(matrix);
+  const trsf = new oc.gp_Trsf();
+  let builder: InstanceType<OcctInstance["BRepBuilderAPI_Transform"]> | undefined;
+  try {
+    trsf.SetValues(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+    builder = new oc.BRepBuilderAPI_Transform(shape.wrapped as never, trsf, true);
+    const out = replicad.castAndDelete(builder.Shape() as never);
+    return safeSolidShape(out, "transform");
+  } finally {
+    builder?.delete();
+    trsf.delete();
+  }
+}
+
 function evaluateNode(replicad: ReplicadModule, op: BrepSolidOp, child: (op: BrepSolidOp) => ReplicadShape3D): ReplicadShape3D {
   switch (op.kind) {
     case "box": {
@@ -292,6 +368,30 @@ function evaluateNode(replicad: ReplicadModule, op: BrepSolidOp, child: (op: Bre
         op.locationMm ?? [0, 0, 0],
         op.direction ?? [0, 0, 1],
       );
+    }
+    case "cone": {
+      assertPositiveFinite(op.heightMm, "cone.heightMm");
+      const rb = op.rBottomMm;
+      const rt = op.rTopMm;
+      if (!Number.isFinite(rb) || !Number.isFinite(rt) || rb < 0 || rt < 0 || !(rb > 0 || rt > 0)) {
+        throw new BrepOperationError(
+          createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "cone radii must be non-negative with at least one positive radius."),
+        );
+      }
+      const hz = op.heightMm * 0.5;
+      let pen = replicad.draw([0, -hz]);
+      if (rb > 0) pen = pen.lineTo([rb, -hz]);
+      if (rt > 0) pen = pen.lineTo([rt, hz]);
+      pen = pen.lineTo([0, hz]);
+      const drawing = pen.close();
+      const revolved = drawing.sketchOnPlane("XZ", 0).revolve([0, 0, 1], { origin: [0, 0, 0], angle: 360 });
+      const solid = safeSolidShape(revolved, "cone");
+      if (op.centerMm && op.centerMm.some((v) => v !== 0)) {
+        const moved = solid.translate(op.centerMm[0], op.centerMm[1], op.centerMm[2]);
+        solid.delete();
+        return moved;
+      }
+      return solid;
     }
     case "sphere": {
       assertPositiveFinite(op.radiusMm, "sphere.radiusMm");
@@ -317,10 +417,12 @@ function evaluateNode(replicad: ReplicadModule, op: BrepSolidOp, child: (op: Bre
     }
     case "revolve": {
       const sketched = buildSketchOnPlane(replicad, op.profile, "XZ", 0);
-      const revolved = sketched.revolve(
-        op.axisDirection ?? [0, 0, 1],
-        { origin: op.axisOriginMm ?? [0, 0, 0] },
-      );
+      const revConfig: { origin: Vec3; angle?: number } = { origin: op.axisOriginMm ?? [0, 0, 0] };
+      if (op.angleDeg !== undefined) {
+        assertPositiveFinite(op.angleDeg, "revolve.angleDeg");
+        revConfig.angle = op.angleDeg;
+      }
+      const revolved = sketched.revolve(op.axisDirection ?? [0, 0, 1], revConfig);
       return safeSolidShape(revolved, "revolve");
     }
     case "union": {
@@ -366,6 +468,10 @@ function evaluateNode(replicad: ReplicadModule, op: BrepSolidOp, child: (op: Bre
     case "rotate": {
       const shape = child(op.shape);
       return shape.rotate(op.angleDeg, op.axisOriginMm ?? [0, 0, 0], op.axisDirection ?? [0, 0, 1]);
+    }
+    case "transform": {
+      const shape = child(op.shape);
+      return applyRigidTransform(replicad.getOC(), replicad, shape, op.matrix);
     }
     case "mirror": {
       const shape = child(op.shape);
@@ -1473,6 +1579,146 @@ export class CadBrepEngine {
       return this.toFailure(err);
     } finally {
       owned?.delete();
+    }
+  }
+
+  /**
+   * Computes exact OpenCASCADE B-Rep boolean common interference volumes across assembly occurrences.
+   * Each unique definition is built once, placed with an exact orthonormal SE(3) `gp_Trsf`,
+   * broad-phase filtered by exact OCCT bounding boxes, and intersected via `shapeA.intersect(shapeB)`.
+   */
+  async evaluateAssemblyInterference(
+    input: BrepAssemblyInterferenceInput,
+  ): Promise<BrepAssemblyInterferenceResult | BrepFailureResult> {
+    const defShapes = new Map<string, ReplicadShape3D>();
+    const placedShapes = new Map<number, { shape: ReplicadShape3D; min: Vec3; max: Vec3 }>();
+    try {
+      const rt = await this.ensureReplicad();
+      rt.replicad.setOC(rt.oc);
+      const threshold = input.thresholdMm3 ?? 1e-6;
+      if (!Number.isFinite(threshold) || threshold < 0) {
+        throw new BrepOperationError(
+          createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Interference volume threshold must be finite and >= 0."),
+        );
+      }
+      if (!input.definitions || typeof input.definitions !== "object" || Array.isArray(input.definitions)) {
+        throw new BrepOperationError(
+          createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Assembly definitions map is required."),
+        );
+      }
+      if (!Array.isArray(input.occurrences) || !Array.isArray(input.pairs)) {
+        throw new BrepOperationError(
+          createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Assembly occurrences and pairs arrays are required."),
+        );
+      }
+      if (input.occurrences.length > 1024 || input.pairs.length > 10000) {
+        throw new BrepOperationError(
+          createBrepDiagnostic("BREP_MEMORY_GUARD", "error", "Assembly interference input exceeds size limits."),
+        );
+      }
+      for (const occ of input.occurrences) {
+        if (!Object.hasOwn(input.definitions, occ.ref)) {
+          throw new BrepOperationError(
+            createBrepDiagnostic("BREP_INVALID_PARAMS", "error", `Unknown assembly definition ref: ${occ.ref}`),
+          );
+        }
+      }
+      for (const pair of input.pairs) {
+        if (
+          !Array.isArray(pair) ||
+          pair.length !== 2 ||
+          !Number.isInteger(pair[0]) ||
+          !Number.isInteger(pair[1]) ||
+          pair[0] < 0 ||
+          pair[1] < 0 ||
+          pair[0] >= input.occurrences.length ||
+          pair[1] >= input.occurrences.length ||
+          pair[0] === pair[1]
+        ) {
+          throw new BrepOperationError(
+            createBrepDiagnostic("BREP_INVALID_PARAMS", "error", "Invalid assembly interference pair indices."),
+          );
+        }
+      }
+
+      const getPlaced = (idx: number) => {
+        const cached = placedShapes.get(idx);
+        if (cached) return cached;
+        const occ = input.occurrences[idx]!;
+        let defShape = defShapes.get(occ.ref);
+        if (!defShape) {
+          defShape = evaluateSolidOp(rt.replicad, input.definitions[occ.ref]!);
+          defShapes.set(occ.ref, defShape);
+        }
+        const shape = applyRigidTransform(rt.oc, rt.replicad, defShape, occ.matrix);
+        const bb = shape.boundingBox;
+        const [min, max] = (() => {
+          try {
+            return bb.bounds;
+          } finally {
+            bb.delete();
+          }
+        })();
+        const entry = {
+          shape,
+          min: [min[0], min[1], min[2]] as Vec3,
+          max: [max[0], max[1], max[2]] as Vec3,
+        };
+        placedShapes.set(idx, entry);
+        return entry;
+      };
+
+      const clashes: BrepAssemblyClash[] = [];
+      let testedPairCount = 0;
+      for (const [idxA, idxB] of input.pairs) {
+        const a = getPlaced(idxA);
+        const b = getPlaced(idxB);
+        // Broad-phase exact OCCT AABB pruning; retain epsilon margin so sub-nm rounding never skips overlaps.
+        if (
+          a.max[0] <= b.min[0] - 1e-9 || b.max[0] <= a.min[0] - 1e-9 ||
+          a.max[1] <= b.min[1] - 1e-9 || b.max[1] <= a.min[1] - 1e-9 ||
+          a.max[2] <= b.min[2] - 1e-9 || b.max[2] <= a.min[2] - 1e-9
+        ) {
+          continue;
+        }
+        testedPairCount += 1;
+        let common: ReplicadShape3D | undefined;
+        try {
+          common = a.shape.intersect(b.shape);
+          const solidCount = countShapeSubEntities(rt.oc, common.wrapped, rt.oc.TopAbs_ShapeEnum.TopAbs_SOLID);
+          if (solidCount > 0) {
+            const volumeMm3 = rt.replicad.measureVolume(common);
+            if (Number.isFinite(volumeMm3) && volumeMm3 > threshold) {
+              clashes.push({
+                pathA: input.occurrences[idxA]!.path,
+                pathB: input.occurrences[idxB]!.path,
+                volumeMm3,
+              });
+            }
+          }
+        } catch (err) {
+          throw new BrepOperationError(
+            createBrepDiagnostic("BREP_BOOLEAN_FAILED", "error", `Assembly interference boolean failed: ${String(err)}`),
+            { cause: err },
+          );
+        } finally {
+          common?.delete();
+        }
+      }
+
+      return {
+        ok: true,
+        clashes,
+        pairCount: input.pairs.length,
+        testedPairCount,
+        diagnostics: [...rt.diagnostics],
+        engine: rt.meta,
+      };
+    } catch (err) {
+      return this.toFailure(err);
+    } finally {
+      for (const entry of placedShapes.values()) entry.shape.delete();
+      for (const shape of defShapes.values()) shape.delete();
     }
   }
 

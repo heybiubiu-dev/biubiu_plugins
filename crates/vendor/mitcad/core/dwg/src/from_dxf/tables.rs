@@ -140,7 +140,9 @@ fn writes(table: &str) -> bool {
 /// referenced).
 pub(super) fn head(w: &mut ObjectWriter, name: &str, flags: i64) {
     tv(w, name);
-    w.data.bit(flags & 64 != 0);
+    // From R2007 on, real AutoCAD sets the 64-flag (xref_resolved / is_xref_ref) bit to 1;
+    // when 0, LibreDWG and ODA read an extra field and misalign every following field.
+    w.data.bit(flags & 64 != 0 || w.v >= Version::R2007);
     if w.v < Version::R2007 {
         w.data.bs(0);
     }
@@ -216,6 +218,10 @@ fn entry(
                 h => h,
             };
             w.h(5, lt);
+            if v >= Version::R2013 {
+                // R2013+ LAYER carries an extra trailing soft-pointer handle (0).
+                w.h(5, 0);
+            }
         }
         "STYLE" => {
             let g = all.sub("AcDbTextStyleTableRecord");

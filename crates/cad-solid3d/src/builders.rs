@@ -215,6 +215,9 @@ pub fn extrude_2d(
     if !height.is_finite() || height < 1e-6 {
         return Err("extrude height must be positive and at least 1e-6".to_string());
     }
+    if let Some(mesh) = crate::perforated::extrude(outer, holes, height, z0) {
+        return Ok(mesh);
+    }
     let mut solid = extrude_simple_loop(outer, height, z0);
     for hole in holes {
         if hole.len() < 3 {
@@ -882,10 +885,13 @@ fn pattern_count(count: usize) -> Result<usize, String> {
     }
 }
 
-const MIN_PRIMITIVE_DIM_MM: f64 = 1e-4;
+pub(crate) const MIN_PRIMITIVE_DIM_MM: f64 = 1e-4;
 pub(crate) const MAX_CELLS: usize = 250_000;
 
 pub fn evaluate_feature(feat: &SolidFeature) -> Result<SolidMesh, String> {
+    if let Some(mesh) = crate::perforated::plate(feat) {
+        return Ok(mesh);
+    }
     let dimensions: &[f64] = match feat {
         SolidFeature::Box { width, depth, height, .. } => &[*width, *depth, *height],
         SolidFeature::Cylinder { radius, height, .. } => &[*radius, *height],

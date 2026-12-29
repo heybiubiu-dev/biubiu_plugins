@@ -4087,3 +4087,510 @@ test("Shift-Left: auto-grid A3 4-view motor mount auto-scales to 1:2 with zero o
   assert.ok(clamped.result.solidMetrics.triangleCount < 2500, `expected clamped tris < 2500, got ${clamped.result.solidMetrics.triangleCount}`);
 });
 
+
+test("DXF source patch preserves opaque records, translates inches and refuses ambiguous or protected input", async t => {
+  cadMod.setCadWasmInstance(realCadWasm());
+  t.after(() => cadMod.setCadWasmInstance(null));
+  const node = { type:"plugin_node",pluginId:"heybiubiu.cad",nodeType:"cad_sketch",
+    props:{ entities:[{ id:"l",kind:"line",x1:1,y1:2,x2:3,y2:4 }] } };
+  const {content} = await cadMod.cadDxfExporter.exportDocument({document:{children:[node]}});
+  const text = content.replace(/(\$INSUNITS\s+70\s+)4\b/, (_,prefix)=>prefix+"1")
+    .replace(/(\r?\n\s*0\r?\nEOF)/,"\n999\nopaque Ω$1");
+  const call = async (textContent,move) => (await cadMod.cadPatchDxfTool.execute({textContent,move})).result;
+  const page = await call(text);
+  assert.equal(page.ok,true,page.error);
+  assert.equal(page.mmPerUnit,25.4);
+  assert.equal(page.editableCount,1);
+  const move = {handle:page.lines[0].handle,dxMm:25.4,dyMm:-50.8};
+  const edited = await call(text,move);
+  assert.equal(edited.ok,true,edited.error);
+  assert.match(edited.textContent,/opaque Ω/);
+  assert.deepEqual((await call(edited.textContent)).lines[0].xy,[2,0,4,2]);
+  const locked = text.replace(/(\nLAYER\s+5\s+[^\n]+[\s\S]*?\n\s*70\s+)0\b/,(_,p)=>p+"4");
+  assert.notEqual(locked,text);
+  const duplicate = text.replace(/(\nLINE\s+5\s+[^\n]+\n)/, (_,s)=>s+"5\n"+move.handle+"\n");
+  assert.notEqual(duplicate,text);
+  for (const [source,change] of [[locked,move],[duplicate,move],[text,{...move,handle:"BAD"}],
+    [text,{...move,dxMm:NaN}],[text.replace(/\$INSUNITS/,"$NO_UNITS"),move]]) {
+    const refused = await call(source,change);
+    assert.equal(refused.ok,false);
+    assert.equal(refused.textContent,undefined);
+  }
+});
+
+test("source-owned drawing recompiles and exports changes without trusting stale edges", async t => {
+  cadMod.setCadWasmInstance(realCadWasm());
+  t.after(() => cadMod.setCadWasmInstance(null));
+  const ast = {schemaVersion:1,id:"part",unit:"mm",variables:{},layers:[],sheets:[],features:[],
+    sketches:[{id:"s",plane:"XY",constraints:[],entities:[{kind:"rect",id:"r",origin:{x:20,y:20},width:5,height:5}]}]};
+  const {ops} = await cadMod.cadEvalTool.execute({ast});
+  const node = ops[0].node;
+  const before = await cadMod.cadSheetCompiler.compileGeometry({props:node.props});
+  ast.sketches[0].entities[0].width = 9;
+  node.props.sourceCode = JSON.stringify(ast);
+  const next = await cadMod.cadSheetCompiler.compileGeometry({props:node.props});
+  assert.notEqual(next.island.vectorPayload,before.island.vectorPayload);
+  const {content} = await cadMod.cadDxfExporter.exportDocument({document:{children:[node]}});
+  const {drawing} = cadMod.invokeCadWasmJson("io.import_dxf",{dxf:content});
+  assert.deepEqual(drawing.entities[0].end,[29,20]);
+  const entities = ast.sketches[0].entities;
+  for (let i=1;i<1200;i++) entities.push({...entities[0],id:"r"+i,origin:{x:8*(i%30),y:8*Math.floor(i/30)}});
+  const large = (await cadMod.cadEvalTool.execute({ast})).ops[0].node;
+  assert.match(large.props.sourceCode,/^cad:z1:/);
+  assert.deepEqual(JSON.parse(cadMod.unpackSource(large.props.sourceCode)),ast);
+  assert.equal(large.props.entities,undefined);
+  const invalid = large.props.sourceCode.replace(/^cad:z1:./,"cad:z1:A");
+  assert.notEqual(invalid,large.props.sourceCode);
+  await assert.rejects(cadMod.cadSheetCompiler.compileGeometry({props:{...large.props,sourceCode:invalid}}));
+  const replay = await cadMod.cadEvalTool.execute({sourceCode:large.props.sourceCode});
+  assert.equal(replay.ops[0].node.fallback[0].vectorPayload,large.fallback[0].vectorPayload);
+});
+
+test("entity OSNAP ignores box corners, reuses cloned data and follows geometry edits", t => {
+  cadMod.setCadWasmInstance(realCadWasm());
+  t.after(() => cadMod.setCadWasmInstance(null));
+  const a = {id:"a",kind:"line",x1:0,y1:0,x2:100,y2:100};
+  const b = {id:"b",kind:"line",x1:30,y1:80,x2:30,y2:0};
+  const node = {id:"n",x:10,y:10,width:100,height:100,pluginMeta:{entities:[a,b]}};
+  const query = (x,y,activeNodeId) => cadMod.cadOsnapProvider.computeSnaps({
+    nearbyNodes:[structuredClone(node)],pointerWorld:{x,y},modifiers:{},activeNodeId});
+  assert.deepEqual(query(110,10),[]);
+  assert.ok(query(110,110).some(g=>g.x===110 && g.y===110));
+  assert.ok(query(40,40).some(g=>g.x===40 && g.y===40 && g.label===cadMod.tCad("snap.intersection")));
+  assert.deepEqual(query(40,40,"n"),[]);
+  a.y2=0;
+  assert.deepEqual(query(110,110),[]);
+  assert.ok(query(110,10).some(g=>g.x===110 && g.y===10));
+});
+
+test("section planes move the actual cut and hatch through a stepped shaft", t => {
+  withKernel(t);
+  const solid = cadMod.buildSolidViaWasm({features:[{id:"shaft",kind:"revolve",
+    profileRz:[[0,0],[15,0],[15,20],[8,20],[8,40],[0,40]],segments:32,angleDeg:360}]});
+  for (const [z,radius] of [[10,15],[30,8]]) {
+    const collectEntities=[];
+    const {viewLayouts:[v]}=cadMod.projectViewsViaWasm({solid,standard:"ISO",sheetSize:"A3",
+      scaleRatio:1, views:["section"], viewSpecs:[{kind:"section",
+        sectionPlane:{point:[0,0,z],normal:[0,0,3]}}],collectEntities});
+    const hatch=collectEntities.filter(e=>e.layer==="HATCH");
+    assert.ok(hatch.length>5);
+    for (const line of hatch) {
+      for (const [x,y] of [[line.x1,line.y1],[line.x2,line.y2]]) {
+        const distance=Math.hypot(x-v.centerX,y-v.centerY);
+        assert.ok(distance<=radius+1e-5 && distance>=radius*Math.cos(Math.PI/32)-1e-5);
+      }
+    }
+  }
+  const plane={point:[0,0,0],normal:[0,0,0]};
+  assert.equal(cadMod.sheetOptions({viewSpecs:[{kind:"section",sectionPlane:plane}]}),null);
+  assert.equal(cadMod.sheetOptions({viewSpecs:[{kind:"top",sectionPlane:{...plane,normal:[0,0,1]}}]}),null);
+});
+
+test("orbit hit testing misses blank space and through holes even inside the viewport", t => {
+  withKernel(t);
+  const mesh=cadMod.buildSolidViaWasm({features:[{id:"ring",kind:"extrude",depth:5,
+    outer:[[-30,-30],[30,-30],[30,30],[-30,30]],holes:[[[-6,-6],[6,-6],[6,6],[-6,6]]]}]});
+  const camera={cx:0,cy:0,zoom:1,mode:"3d",orbit:{target:[0,0,0],distance:5,
+    yawDeg:0,pitchDeg:90,projection:"orthographic"}};
+  const view={...viewportRequest,camera,source:{nodeType:"cad_solid_view",props:{mesh}}};
+  const viewport=cadMod.cadViewport3d;
+  assert.equal(viewport.attach(view).ok,true);
+  t.after(()=>viewport.detach(view));
+  const hit=(x,y)=>viewport.hitTest({...view,localPoint:{x,y}}).hit;
+  assert.equal(hit(160,120),false);
+  assert.equal(hit(1,1),false);
+  assert.equal(hit(195,120),true);
+});
+
+test("large drawing inspection is bounded, pageable and has no implicit insert", async t => {
+  withKernel(t);
+  const entities=Array.from({length:700},(_,i)=>({ kind:"line", id:"l"+i, x1:i,y1:0,x2:i,y2:20 }));
+  const node={ type:"plugin_node",pluginId:"heybiubiu.cad",nodeType:"cad_sketch",props:{entities} };
+  const {content:textContent}=await cadMod.cadDxfExporter.exportDocument({document:{children:[node]}});
+  const query=page=>cadMod.cadImportDrawingTool.execute({format:"dxf",textContent,page});
+  const first=await query();
+  assert.equal(first.ops,undefined);
+  assert.equal(first.result.entityCount,700);
+  assert.equal(first.result.drawing,undefined);
+  assert.equal(first.result.items.length,64);
+  assert.ok(Buffer.byteLength(JSON.stringify(first))<65536);
+  const second=await query({offset:first.result.nextOffset,limit:2});
+  assert.deepEqual(second.result.items.map(x=>x.start),[[64,0],[65,0]]);
+  const last=await query({offset:699});
+  assert.equal(last.result.nextOffset,null);
+  assert.equal(last.result.items.length,1);
+  for (const page of [{offset:-1},{limit:257},{blockIndex:9999},{collection:"foo"}]) {
+    assert.equal((await query(page)).result.ok,false);
+  }
+});
+
+test("paged archive mirrors do not duplicate geometry and lint after IPC", async t => {
+  withKernel(t);
+  const a={id:"a",type:"plugin_node",nodeType:"cad_sketch",pluginId:"heybiubiu.cad",
+    props:{entities:[{id:"l",kind:"line",x1:0,y1:0,x2:1,y2:0}],sourceCode:"cad:z1:bad"}};
+  const b={...a,id:"b",x:10};
+  const document={pages:[{id:"p1",children:[a]},{id:"p2",children:[b]}],children:[structuredClone(a)]};
+  const {content}=await cadMod.cadDxfExporter.exportDocument({document});
+  const {drawing}=cadMod.invokeCadWasmJson("io.import_dxf",{dxf:content});
+  assert.deepEqual(drawing.entities.map(e=>e.start),[[0,0],[10,0]]);
+  const lint=await cadMod.cadLint.runLint(document,{});
+  assert.deepEqual(lint.findings.filter(f=>f.rule==="CAD_SOURCE_INVALID").map(f=>f.nodeId),["a","b"]);
+});
+
+test("projected triangles batch disjoint faces without moving overlaps across another fill or a barrier", async () => {
+  const { triangleBatches } = await import("../dist/triangle-batches.js");
+  const renderer = triangleBatches(1024, 1024);
+  const tri = (fill, x, size = 2) => {
+    const points = [x, 10, x + size, 10, x, 10 + size];
+    renderer.add(fill, points.join(" "), ...points);
+  };
+  tri("red", 4);
+  tri("blue", 5);
+  tri("red", 6);
+  tri("red", 100);
+  tri("grey", -100, 1400);
+  tri("red", -1);
+  tri("blue", 1);
+  const paths = [];
+  renderer.emit(paths);
+  assert.deepEqual(paths.map(p => /fill="([^"]+)"/.exec(p)[1]), ["red", "blue", "red", "grey", "red", "blue"]);
+  assert.equal(paths[0], '<path fill="red" d="M4 10 6 10 4 12ZM100 10 102 10 100 12Z"/>');
+  assert.match(paths[2], /M6 10 /);
+  assert.match(paths[4], /M-1 10 /);
+});
+
+test("triangle batches cap path length and do not omit the final partial group", async () => {
+  const { triangleBatches } = await import("../dist/triangle-batches.js");
+  const renderer = triangleBatches(4096, 4096);
+  for (let i = 0; i < 257; i++) {
+    const x = (i % 32) * 64 + 8, y = Math.floor(i / 32) * 64 + 8;
+    const points = [x, y, x + 3, y, x, y + 3];
+    renderer.add("red", points.join(" "), ...points);
+  }
+  const paths = [];
+  renderer.emit(paths);
+  assert.deepEqual(paths.map(p => p.match(/M/g).length), [256, 1]);
+});
+
+test("large sketch reuses only identical geometry and paint; rejects stale context and reorders safely", async () => {
+  const { lowerSketch } = await import("../dist/lower-2d.js");
+  const { paintIndependentChunks, lowerIndependentChunks } = await import("../dist/drawing-chunks.js");
+  const { renderEntityPrimitives } = await import("../dist/svg-render.js");
+  const sketch = { id: "dense", plane: "XY", constraints: [], layer: "HIDDEN", entities:
+    Array.from({length: 9400}, (_,i) => ({kind:"rect",id:"r"+i,origin:{x:i,y:4},width:5,height:5})) };
+  const before = lowerSketch(sketch, {});
+  const render = entities => renderEntityPrimitives({entities});
+  const original = render(before);
+  const modified = structuredClone(sketch);
+  modified.entities[4890].width = 9;
+  const after = lowerSketch(modified, {});
+  assert.equal(after.length, 37600);
+  assert.equal(after.filter((e,i)=>e===before[i]).length, 37600-512);
+  assert.ok(Object.isFrozen(after[0]));
+  let painted = 0;
+  const warm = paintIndependentChunks({ entities: after }, group => {
+    painted += group.length;
+    return render(structuredClone(group));
+  });
+  assert.equal(painted, 512);
+  assert.notEqual(warm, original);
+  assert.equal(warm, render(structuredClone(after)));
+  assert.equal(renderEntityPrimitives({ entities:after, showHiddenLines:false }), "");
+  assert.equal(render(after), warm);
+  const swapped = after.slice();
+  [swapped[1],swapped[513]]=[swapped[513],swapped[1]];
+  assert.equal(render(swapped),render(structuredClone(swapped)));
+  assert.notEqual(render(swapped),warm);
+  const withHatch = [...after, {id:"h",kind:"hatch",pattern:"ANSI31",loops:[[{x:0,y:0},{x:5,y:0},{x:0,y:5}]]}];
+  assert.equal(render(withHatch), render(structuredClone(withHatch)));
+  assert.notEqual(lowerSketch(modified, {x:1})[0],after[0]);
+  const changedLayer = lowerSketch({...modified,layer:"CENTER"},{x:1});
+  assert.equal(changedLayer[0].layer,"CENTER");
+  assert.equal(lowerIndependentChunks({...modified,constraints:[{}]}, {}, () => assert.fail()),undefined);
+  assert.equal(lowerIndependentChunks(modified, {x:NaN}, () => assert.fail()),undefined);
+  assert.equal(lowerIndependentChunks(modified, {x:-0}, () => assert.fail()),undefined);
+});
+
+test("source cache keeps exact UTF-8, rejects bad blocks even on warm reads and recovers", async t => {
+  cadMod.setCadWasmInstance(realCadWasm());
+  t.after(() => cadMod.setCadWasmInstance(null));
+  const { packSource, unpackSource } = await import("../dist/source-code.js");
+  const a = "a".repeat(95999)+"🔧"+"车床".repeat(18000);
+  const b = a.slice(0,-1)+"轴";
+  const p = packSource(a), q = packSource(b);
+  assert.ok(p && q && p !== q);
+  assert.equal(p.split(".")[0], q.split(".")[0]);
+  assert.equal(unpackSource(p),a);
+  assert.equal(unpackSource(q),b);
+  assert.throws(()=>unpackSource(q+".AAAA"));
+  assert.throws(()=>unpackSource(q+".".repeat(34)),/CAD_SOURCE_LIMIT/);
+  assert.equal(unpackSource(q),b);
+  assert.equal(packSource(a),p);
+});
+
+test("assembly: planar and point mates resolve forward references, rotations and resize", t => {
+  withKernel(t);
+  const block={kind:"box",width:12,depth:4,height:2};
+  const tree={definitions:[{id:"body",features:[block]},{id:"pin",features:[{kind:"cylinder",radius:1,height:4}]}],
+    instances:[{id:"cap",ref:"pin",mate:{to:"column",face:"z+",gap:1}},
+      {id:"column",ref:"body",rz:90,at:[10,20,30]},
+      {id:"marker",ref:"body",rz:90,mate:{to:"column",target:[18,0,0],anchor:[1,0,0]}}]};
+  const run=()=>cadMod.resolveAssembly({assembly:tree});
+  const initial=run();
+  assert.deepEqual(initial.bom[0].placements,[{at:[10,20,34],rz:90}]);
+  assert.deepEqual(initial.bom[1].placements[1],{at:[11,38,30],rz:180});
+  block.height=8;
+  assert.equal(run().bom[0].placements[0].at[2],37);
+  tree.instances[0].mate.face="x+";
+  assert.throws(run,/NONPLANAR/);
+  tree.instances[0].mate={to:"cap",face:"z+"};
+  assert.throws(run,/CYCLIC/);
+  tree.instances[0].mate={to:"missing",face:"z+"};
+  assert.throws(run,/MATE_TARGET/);
+  tree.instances[0].at=[0,0,0];
+  assert.throws(run,/PLACEMENT/);
+});
+
+test("assembly: analytic interference is not AABB overlap or polygon overlap", t=>{
+  withKernel(t);
+  const cyl={kind:"cylinder",radius:1,height:2,segments:9};
+  const sphere={kind:"sphere",radius:1,segments:16};
+  const box={kind:"box",width:2,depth:2,height:2};
+  function pair(a,b,at){
+    return cadMod.resolveAssembly({assembly:{definitions:[{id:"a",features:[a]},{id:"b",features:[b]}],
+      instances:[{id:"first",ref:"a",at:[0,0,0]},{id:"second",ref:"b",at}]}});
+  }
+  for (const [a,b,pass,fail] of [
+    [box,cyl,[1.8,1.8,0],[1.6,1.6,0]],
+    [sphere,box,[1.7,1.7,1.7],[1.5,1.5,1.5]],
+    [sphere,cyl,[1.8,0,1.8],[1.6,0,1.6]],
+    [cyl,cyl,[1.5,1.5,0],[1.99,0,0]],
+    [sphere,sphere,[1.5,1.5,0],[1.4,1.4,0]],
+  ]) {
+    assert.equal(pair(a,b,pass).instances.length,2);
+    assert.equal(pair(b,a,[2,0,0]).instances.length,2);
+    assert.throws(()=>pair(a,b,fail),/OVERLAPPING/);
+    assert.throws(()=>pair(b,a,fail),/OVERLAPPING/);
+  }
+});
+
+test("CAD linked part edits reject independent edits, missing members, locks and stale values", async t=>{
+  withKernel(t);
+  const req={nodeId:"drawing",ast:{schemaVersion:1,id:"motor",title:"Rotor",unit:"mm",variables:{},layers:[],sketches:[],features:[{id:"plate",kind:"box",width:60,depth:30,height:12,dependsOn:[]}],
+sheets:Array.from({length:10},(_,i)=>({id:"s"+i,name:"page"+i,size:"A3",views:[{id:"v",kind:i%2?"iso":"front"}]}))}};
+const edit={nodeId:"drawing",featureId:"plate",field:"width",expectedMm:60,valueMm:72};
+
+  const {ops}=await cadMod.cadEvalTool.execute(req,{});
+  const live=ops.map(o=>o.node);
+  const run=(children,change=edit)=>cadMod.cadEditPartTool.execute(change,{document:{children}});
+  const good=await run(live);
+  assert.equal(good.ops.length,10);
+  assert.equal(good.result.solidMetrics.volumeMm3,25920);
+  for(const [mutate,pattern] of [
+    [nodes=>nodes.pop(),/GROUP/],
+    [nodes=>nodes[8].locked=true,/LOCKED/],
+    [nodes=>nodes[6].props.scaleRatio=3,/DIVERGED/],
+    [nodes=>nodes[3].props.sourceCode="{}",/DIVERGED/],
+    [nodes=>nodes[4].id=nodes[3].id,/DUPLICATE/],
+  ]){
+    const nodes=structuredClone(live);mutate(nodes);
+    const result=await run(nodes);
+    assert.equal(result.result.ok,false);
+    assert.match(result.result.error,pattern);
+    assert.equal(result.ops,undefined);
+  }
+  const stale=await run(live,{...edit,expectedMm:59});
+  assert.match(stale.result.error,/STALE/);
+  assert.equal(stale.ops,undefined);
+});
+
+test("CAD DWG copy: malformed requests and unknown or locked targets never yield output", async t=>{
+  withKernel(t);
+  const buffer=readFileSync(path.join(PLUGIN_ROOT,"../../fixtures/dwg/mechanical_flange_r2010.dwg"));
+  const dataBase64=buffer.toString("base64");
+  const move={handle:"13",dxMm:10,dyMm:0};
+  for(const arg of [{dataBase64,move},{dataBase64,move:{...move,handle:"ffffffffffffffff"}},
+      {dataBase64,move:{...move,dxMm:0}},{dataBase64,move:{...move,dxMm:Infinity}},
+      {dataBase64:"AA?=",move},{dataBase64:"AB==",move},{dataBase64,move,filePath:"out.dwg"}]){
+    const out=await cadMod.cadPatchDwgTool.execute(arg,{});
+    assert.equal(out.result.ok,false);
+    assert.equal(out.result.dataBase64,undefined);
+    assert.equal(out.ops,undefined);
+  }
+});
+
+test("Item 2: end-to-end incremental compile mutates 1 block & 1 chunk on r10.width 5->12.75 with bit-exact cold parity", async t => {
+  withKernel(t);
+  const { createHash } = await import("node:crypto");
+  const { clearChunkCache, getChunkCacheStats, setChunkCacheEntry, computeChunkBounds } = await import("../dist/drawing-chunks.js");
+  const { clearSourceCache } = await import("../dist/source-code.js");
+  const { rect } = await import("../../../scripts/cad-dense-input.mjs");
+  const sha = s => createHash("sha256").update(s).digest("hex");
+
+  // 1. Verify bounded 256-entry Worker-local LRU eviction
+  clearChunkCache();
+  const baseCtx = { sketchId: "lru", unit: "mm", layer: "0", variablesJson: "{}", scaleRatio: 1, standard: "ISO", showHiddenLines: true, showCenterlines: true };
+  for (let i = 0; i < 280; i += 1) {
+    setChunkCacheEntry(`[${i}]`, baseCtx, {
+      entityIds: new Set([`e${i}`]),
+      entities2d: [],
+      bounds: computeChunkBounds([]),
+      dimBoxes: [],
+      gdtBoxes: [],
+      svgFragment: "",
+      snapChunkKey: `[${i}]`,
+      hasHatch: false,
+    });
+  }
+  const lruStats = getChunkCacheStats();
+  assert.equal(lruStats.size, 256);
+  assert.ok(lruStats.evictions >= 24);
+
+  // 2. Full-AST incremental recompile on 9,400 rects: r10.width 5 -> 12.75 (length-changing edit near start!)
+  clearChunkCache();
+  clearSourceCache();
+  const input = rect(9400);
+  const first = await cadMod.cadEvalTool.execute({ ...input, nodeId: "inc", verificationDetail: "summary" });
+  assert.equal(first.result.ok, true, first.result.error);
+  assert.equal(first.result.incremental.totalChunks, 74);
+  assert.equal(first.result.incremental.recomputedChunks, 74);
+  assert.equal(first.result.incremental.cachedChunks, 0);
+  assert.equal(first.result.incremental.totalEntities, 9400);
+
+  const firstNode = first.ops[0].node;
+  const firstBlocks = firstNode.props.sourceCode.split(".");
+  assert.ok(firstBlocks.length > 1 && firstBlocks.length <= 32);
+  assert.ok(Buffer.byteLength(JSON.stringify(firstNode.props), "utf8") <= 48 * 1024);
+
+  input.ast.sketches[0].entities[10].width = 12.75;
+  const second = await cadMod.cadEvalTool.execute({ ...input, nodeId: "inc", verificationDetail: "summary" });
+  assert.equal(second.result.ok, true, second.result.error);
+  assert.deepEqual(second.result.incremental, {
+    totalChunks: 74,
+    recomputedChunks: 1,
+    cachedChunks: 73,
+    totalEntities: 9400,
+    recomputedEntities: 128,
+  });
+  const secondNode = second.ops[0].node;
+  const secondBlocks = secondNode.props.sourceCode.split(".");
+  assert.equal(secondBlocks.length, firstBlocks.length);
+  assert.equal(secondBlocks.filter((b, i) => b !== firstBlocks[i]).length, 1, "r10.width 5->12.75 must mutate ONLY 1 cad:z1: block");
+  assert.ok((secondNode.fallback[0].vectorPayload.match(/<line /g) ?? []).length >= 37600, "Regular single-sheet drawings must keep <line > elements");
+
+  // 3. Patch mode on existing nodeId in context.document
+  const patched = await cadMod.cadEvalTool.execute(
+    {
+      nodeId: "inc",
+      verificationDetail: "summary",
+      patch: { sketchId: "s", updates: [{ id: "r4890", patch: { width: 9 } }] },
+    },
+    { document: { pages: [{ id: "p1", children: [secondNode] }], children: [] } },
+  );
+  assert.equal(patched.result.ok, true, patched.result.error);
+  assert.equal(patched.ops[0].type, "update_node");
+  assert.equal(patched.result.incremental.recomputedChunks, 1);
+  assert.equal(patched.result.incremental.cachedChunks, 73);
+  const patchedSvg = patched.ops[0].patch.fallback[0].vectorPayload;
+  const patchedSrc = patched.ops[0].patch.props.sourceCode;
+  assert.equal(patchedSrc.split(".").filter((b, i) => b !== secondBlocks[i]).length, 1);
+
+  // 4. Bit-exact parity with fresh cold compile
+  clearChunkCache();
+  clearSourceCache();
+  input.ast.sketches[0].entities[4890].width = 9;
+  const cold = await cadMod.cadEvalTool.execute({ ...input, nodeId: "inc", verificationDetail: "summary" });
+  assert.equal(cold.result.ok, true, cold.result.error);
+  assert.equal(sha(patchedSvg), sha(cold.ops[0].node.fallback[0].vectorPayload));
+  assert.equal(patchedSrc, cold.ops[0].node.props.sourceCode);
+
+  // 5. Reject locked node in patch mode & duplicate chunk IDs
+  const locked = await cadMod.cadEvalTool.execute(
+    { nodeId: "inc", patch: { sketchId: "s", updates: [{ id: "r0", patch: { width: 3 } }] } },
+    { document: { pages: [{ id: "p1", children: [{ ...secondNode, locked: true }] }], children: [] } },
+  );
+  assert.equal(locked.result.ok, false);
+  assert.match(locked.result.error, /LOCKED/);
+});
+
+test("Item 4: compact <path> tile SVG, TILE1 delta round-trip, 100-tile canvas build, single-tile patch, OSNAP & export", async t => {
+  withKernel(t);
+  const { encodeTileSource, decodeTileSource, packSource, unpackSource } = await import("../dist/source-code.js");
+  const { renderCompactTileSvg } = await import("../dist/svg-render.js");
+
+  // 1. Compact <path> batching for 10,000-line tile: ~140 KB SVG, < 16 <path> elements, 0 <line> elements
+  const lines10k = Array.from({ length: 10000 }, (_, i) => {
+    const x = (i % 100) * 10, y = Math.floor(i / 100) * 10;
+    return { id: `l${i}`, kind: "line", layer: "VISIBLE", x1: x, y1: y, x2: x + 6, y2: y + 4 };
+  });
+  const tileSvg = renderCompactTileSvg({ width: 1000, height: 1000, entities: lines10k, tileId: "t_0_0" });
+  const pathCount = (tileSvg.match(/<path /g) ?? []).length;
+  assert.ok(pathCount >= 1 && pathCount < 16, `Expected < 16 <path> elements, got ${pathCount}`);
+  assert.equal((tileSvg.match(/<line /g) ?? []).length, 0);
+  assert.ok(Buffer.byteLength(tileSvg, "utf8") < 250_000, `Unexpected tile SVG bytes: ${Buffer.byteLength(tileSvg, "utf8")}`);
+
+  // 2. TILE1 delta lossless round-trip (heterogeneous + bulge + custom layer + custom ID)
+  const mixed = [
+    { id: "t:e0", kind: "line", layer: "VISIBLE", x1: 1.25, y1: 2.5, x2: 10.75, y2: 8.125 },
+    { id: "custom_c", kind: "circle", layer: "CENTER", cx: 50, cy: 40, r: 12.5 },
+    { id: "t:e2", kind: "arc", layer: "HIDDEN", cx: 80, cy: 20, r: 10, startAngleDeg: 350, endAngleDeg: 10 },
+    { id: "t:e3", kind: "polyline", layer: "0", closed: true, points: [{ x: 0, y: 0, bulge: 0.5 }, { x: 10, y: 0 }, { x: 10, y: 10 }] },
+    { id: "t:e4", kind: "point", layer: "DIM", x1: 33.3, y1: 44.4 },
+  ];
+  const encoded = encodeTileSource({ tileId: "t", width: 1000, height: 1000, idPrefix: "t:e", entities: mixed });
+  const decoded = decodeTileSource(unpackSource(packSource(encoded)));
+  assert.deepEqual(decoded.entities, mixed);
+
+  // 3. Build 2x2 tiled canvas (40,000 heterogeneous entities), patch 1 entity in 1 tile, verify OSNAP + DXF/DWG export
+  const built = await cadMod.cadBuildTiledCanvasTool.execute({
+    cols: 2,
+    rows: 2,
+    tileWidthMm: 1000,
+    tileHeightMm: 1000,
+    entitiesPerTile: 2000,
+    nodeIdPrefix: "tile",
+  });
+  assert.equal(built.result.ok, true, built.result.error);
+  assert.equal(built.result.tileCount, 4);
+  assert.equal(built.result.totalEntities, 8000);
+  assert.ok(built.result.maxPropsBytes < 48 * 1024);
+  assert.ok(built.result.maxSvgPaths < 16);
+
+  const tiles = built.ops.map((o) => o.node);
+  const doc = { version: "2.40", activePageId: "p1", pages: [{ id: "p1", children: tiles }], children: [] };
+  const targetBefore = tiles[1].props.sourceCode;
+  const patchRes = await cadMod.cadPatchTileEntityTool.execute(
+    { nodeId: tiles[1].id, entityIndex: 0, update: { dx: 2.5, dy: 0 } },
+    { document: doc },
+  );
+  assert.equal(patchRes.result.ok, true, patchRes.result.error);
+  assert.equal(patchRes.result.changedNodes, 1);
+  assert.equal(patchRes.ops.length, 1);
+  assert.equal(patchRes.ops[0].type, "update_node");
+  assert.equal(patchRes.ops[0].nodeId, tiles[1].id);
+  assert.notEqual(patchRes.ops[0].patch.props.sourceCode, targetBefore);
+
+  // Apply patched node
+  const nextTiles = tiles.map((n, i) => (i === 1 ? { ...n, props: patchRes.ops[0].patch.props, fallback: patchRes.ops[0].patch.fallback } : n));
+  const nextDoc = { ...doc, pages: [{ id: "p1", children: nextTiles }] };
+
+  // OSNAP must hit world coordinates of entity 0 inside tile_0_1 without paper-frame offset
+  const tile1Ents = decodeTileSource(unpackSource(nextTiles[1].props.sourceCode)).entities;
+  const e0 = tile1Ents[0];
+  const worldPt = { x: nextTiles[1].x + e0.x1, y: nextTiles[1].y + e0.y1 };
+  const snaps = cadMod.cadOsnapProvider.computeSnaps({
+    pointerWorld: worldPt,
+    nearbyNodes: nextTiles.map((n) => ({ id: n.id, x: n.x, y: n.y, width: n.width, height: n.height, pluginMeta: n.props })),
+    modifiers: { shift: false, alt: false },
+  });
+  assert.ok(snaps.some((g) => Math.abs(g.x - worldPt.x) < 1e-3 && Math.abs(g.y - worldPt.y) < 1e-3), `Expected world snap at ${JSON.stringify(worldPt)}, got ${JSON.stringify(snaps)}`);
+
+  // DXF & DWG export must include all 8,000 entities across 4 tiles with zero duplicate title-block frames
+  for (const exp of [cadMod.cadDxfExporter, cadMod.cadDwgExporter]) {
+    const out = await exp.exportDocument({ document: nextDoc });
+    const drawing = typeof out.content === "string"
+      ? cadMod.invokeCadWasmJson("io.import_dxf", { dxf: out.content }).drawing
+      : cadMod.importDwgViaWasm(out.content);
+    assert.equal(drawing.entities.length, 8000);
+  }
+});

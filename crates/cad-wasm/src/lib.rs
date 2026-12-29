@@ -29,12 +29,13 @@ use cad_geom2d::{
 };
 use cad_hlr_drafting::{ProjectionView, SheetSvgRequest, emit_sheet_svg, project_hlr_view};
 use cad_io::{
-    CadDrawing, ShxOutlineRequest, decode_tch_from_dxf_bytes, export_dwg_bytes, export_dxf_string,
-    import_dwg_bytes, import_dxf_bytes, outline_shx_text, parse_step_ast,
+    CadDrawing, ShxOutlineRequest, decode_tch_from_dxf_bytes, dwg_edit, export_dwg_bytes,
+    export_dxf_string, import_dwg_bytes, import_dxf_bytes, outline_shx_text, parse_step_ast,
 };
 use cad_solid3d::{
-    SolidBuildRequest, SolidFeature, SolidMesh, build_solid, evaluate_feature,
-    export_obj_string, export_stl_ascii, export_stl_binary, pack_mesh_binary,
+    CsgOp, SolidBuildRequest, SolidFeature, SolidMesh, build_solid, compute_metrics, csg_boolean,
+    evaluate_feature, export_obj_string, export_stl_ascii, export_stl_binary_parts,
+    pack_mesh_binary,
 };
 use cad_solver::{SketchSolveRequest, solve_sketch};
 use serde::Deserialize;
@@ -226,6 +227,13 @@ fn resolve_solid_mesh(req_json: &str) -> Result<(SolidMesh, String), String> {
 // before flattening for STL; never interpret an invalid mesh as an assembly.
 fn resolve_parts(req_json: &str, assembly: bool) -> Result<(Vec<SolidMesh>, String), String> {
     let val: Value = serde_json::from_str(req_json).map_err(|e| format!("invalid JSON: {e}"))?;
+    resolve_parts_value(val, assembly)
+}
+
+fn resolve_parts_value(val: Value, assembly: bool) -> Result<(Vec<SolidMesh>, String), String> {
+    if val.get("placements").is_some() {
+        return Err("placements require 3MF export".into());
+    }
     let name = val
         .get("name")
         .and_then(Value::as_str)
@@ -270,6 +278,21 @@ pub fn dispatch_json(op: &str, req_json: &str) -> Result<Value, String> {
             "license": "MIT",
             "modules": ["cad-io", "cad-geom2d", "cad-solver", "cad-solid3d", "cad-hlr-drafting"]
         })),
+        "source.pack" => {
+            let text: String = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+            if text.len() > 131072 {
+                return Err("source chunk too large".into());
+            }
+            let bytes = miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 9);
+            Ok(json!({"ok": true, "bytes": bytes}))
+        }
+        "source.unpack" => {
+            let bytes: Vec<u8> = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+            let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&bytes, 131072)
+                .map_err(|_| "invalid or oversized source chunk")?;
+            let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true, "text": text}))
+        }
         "io.import_dxf" => {
             let v: Value = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
             let text = v
@@ -370,6 +393,93 @@ pub fn dispatch_json(op: &str, req_json: &str) -> Result<Value, String> {
             let res = solve_sketch(&req)?;
             Ok(json!({ "ok": true, "result": res }))
         }
+        "solid.interference_volume" => {
+            let v: Value = serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+            let a_val = v
+                .get("a")
+                .cloned()
+                .ok_or_else(|| "solid.interference_volume requires 'a'".to_string())?;
+            let b_val = v
+                .get("b")
+                .cloned()
+                .ok_or_else(|| "solid.interference_volume requires 'b'".to_string())?;
+            let (mut pa, _) = resolve_parts_value(a_val, false)?;
+            let (mut pb, _) = resolve_parts_value(b_val, false)?;
+            let mesh_a = pa.remove(0);
+            let mesh_b = pb.remove(0);
+            let ma = compute_metrics(&mesh_a);
+            let mb = compute_metrics(&mesh_b);
+            let disjoint = (0..3).any(|k| {
+                ma.bbox_max[k] < mb.bbox_min[k] || mb.bbox_max[k] < ma.bbox_min[k]
+            });
+            if disjoint {
+                Ok(json!({
+                    "ok": true,
+                    "overlaps": false,
+                    "volumeMm3": 0.0,
+                    "isWatertight": true,
+                    "triangleCount": 0
+                }))
+            } else {
+                let common = csg_boolean(&mesh_a, &mesh_b, CsgOp::Intersect);
+                if common.indices.is_empty() {
+                    Ok(json!({
+                        "ok": true,
+                        "overlaps": false,
+                        "volumeMm3": 0.0,
+                        "isWatertight": true,
+                        "triangleCount": 0
+                    }))
+                } else {
+                    let mc = compute_metrics(&common);
+                    let vol = if mc.volume_mm3.is_finite() { mc.volume_mm3 } else { 0.0 };
+                    Ok(json!({
+                        "ok": true,
+                        "overlaps": vol > 1e-6,
+                        "volumeMm3": vol,
+                        "isWatertight": mc.is_watertight,
+                        "triangleCount": mc.triangle_count
+                    }))
+                }
+            }
+        }
+        "dwg.patch_entities" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct DwgPatchJsonReq {
+                dwg_base64: String,
+                ops: Vec<dwg_edit::DwgEditOp>,
+                #[serde(default)]
+                units: dwg_edit::DwgEditUnits,
+            }
+            let req: DwgPatchJsonReq =
+                serde_json::from_str(req_json).map_err(|e| format!("invalid dwg.patch_entities request: {e}"))?;
+            let input = dwg_edit::base64_decode(&req.dwg_base64)?;
+            let res = dwg_edit::patch_dwg_entities(&input, &req.ops, req.units)?;
+            Ok(json!({
+                "ok": true,
+                "dwgBase64": dwg_edit::base64_encode(&res.bytes),
+                "report": res.report,
+                "undoDelta": res.undo,
+            }))
+        }
+        "dwg.apply_undo" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct DwgUndoJsonReq {
+                dwg_base64: String,
+                undo_delta: dwg_edit::DwgUndoDelta,
+            }
+            let req: DwgUndoJsonReq =
+                serde_json::from_str(req_json).map_err(|e| format!("invalid dwg.apply_undo request: {e}"))?;
+            let current = dwg_edit::base64_decode(&req.dwg_base64)?;
+            let restored = dwg_edit::apply_undo_delta(&current, &req.undo_delta)?;
+            Ok(json!({
+                "ok": true,
+                "dwgBase64": dwg_edit::base64_encode(&restored),
+                "sha256": dwg_edit::sha256_hex(&restored),
+            }))
+        }
         "solid3d.build" => {
             let req: SolidBuildRequest =
                 serde_json::from_str(req_json).map_err(|e| e.to_string())?;
@@ -430,6 +540,25 @@ pub extern "C" fn cad_import_dwg_bin(dwg_ptr: u32, dwg_len: u32) -> i32 {
     }
 }
 
+/// Experimental copy only. Split handles avoid precision loss at the JS boundary.
+#[unsafe(no_mangle)]
+pub extern "C" fn cad_move_line_bin(
+    ptr: u32, len: u32, high: u32, low: u32, dx_mm: f64, dy_mm: f64,
+) -> i32 {
+    if len == 0 || len > 1024 * 1024 {
+        return store_err("dwg_edit_limit", "DWG_EDIT_LIMIT");
+    }
+    let input = match unsafe { read_slice(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(e) => return store_err("invalid_dwg_buffer", &e),
+    };
+    let handle = (u64::from(high) << 32) | u64::from(low);
+    match cad_io::dwg_line::translate_line(input, handle, dx_mm, dy_mm) {
+        Ok(candidate) => store_bytes(candidate.bytes),
+        Err(e) => store_err("dwg_edit_refused", &e),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cad_export_dwg_bin(req_ptr: u32, req_len: u32, ver_code: u32) -> i32 {
     let req = match unsafe { read_str(req_ptr, req_len) } {
@@ -452,20 +581,37 @@ pub extern "C" fn cad_export_stl_bin(req_ptr: u32, req_len: u32, ascii: u32) -> 
         Ok(s) => s,
         Err(e) => return store_err("invalid_req_utf8", &e),
     };
-    let (parts, name) = match resolve_parts(req, true) {
+    let (mut parts, name) = match resolve_parts(req, true) {
         Ok(m) => m,
         Err(e) => return store_err("solid_build_failed", &e),
     };
-    let mesh = if parts.len() == 1 { &parts[0] } else { &cad_solid3d::mesh::merge_meshes(&parts) };
     let result = if ascii != 0 {
-        export_stl_ascii(mesh, &name).map(String::into_bytes)
+        let mesh = if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            cad_solid3d::mesh::merge_meshes(&parts)
+        };
+        export_stl_ascii(&mesh, &name).map(String::into_bytes)
     } else {
-        export_stl_binary(mesh)
+        export_stl_binary_parts(&parts)
     };
     match result {
         Ok(bytes) => store_bytes(bytes),
         Err(e) => store_err("solid_build_failed", &e),
     }
+}
+
+fn export_3mf_request(req: &str) -> Result<Vec<u8>, String> {
+    use cad_solid3d::exporters::{PartPose, export_3mf_assembly};
+    let mut val: Value = serde_json::from_str(req).map_err(|e| e.to_string())?;
+    let poses: Option<Vec<Vec<PartPose>>> = val.as_object_mut()
+        .and_then(|o| o.remove("placements"))
+        .map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
+    if poses.is_some() && val.get("parts").is_none() {
+        return Err("3MF placements require explicit parts".into());
+    }
+    let (parts, name) = resolve_parts_value(val, true)?;
+    export_3mf_assembly(&parts, &name, poses.as_deref())
 }
 
 #[unsafe(no_mangle)]
@@ -474,11 +620,7 @@ pub extern "C" fn cad_export_3mf_bin(req_ptr: u32, req_len: u32) -> i32 {
         Ok(s) => s,
         Err(e) => return store_err("invalid_req_utf8", &e),
     };
-    let (parts, name) = match resolve_parts(req, true) {
-        Ok(m) => m,
-        Err(e) => return store_err("solid_build_failed", &e),
-    };
-    match cad_solid3d::exporters::export_3mf_parts(&parts, &name) {
+    match export_3mf_request(req) {
         Ok(bytes) => store_bytes(bytes),
         Err(e) => store_err("export_3mf_failed", &e),
     }

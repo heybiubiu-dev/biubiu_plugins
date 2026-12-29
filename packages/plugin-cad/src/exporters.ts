@@ -1,11 +1,17 @@
+import {binaryVolumeError} from "./stl-precision.js";
+import { utf8Encode } from "./utf8.js";
+import {exactJob,exactRecipe} from "./exact.js";
+import { authoredRoots } from "./document-roots.js";
+import { drawingEntities } from "./sheet-source.js";
 import type { ExporterContribution } from "@biubiu/plugin-sdk";
 import { tCad } from "./i18n.js";
 import { getTier2AdapterIfVerified } from "./tier2-bridge.js";
-import { resolveSketchGeometry } from "./compilers.js";
+import { resolveSketchGeometry } from "./sketch-geometry.js";
 import { entityIsVisible, sheetDimensions, sheetOptions, type CadEntity2D, type CadMesh3D, type CadSketchProps, type CadSheetProps, type CadStandard } from "./types.js";
 import { compose, IDENTITY, transformEntity, type Matrix } from "./transform-2d.js";
 import {
-  resolveNodeMesh, projectViewsViaWasm, type RustSolidMesh,
+  poseToRustPartPose,
+  resolveAssembly,resolveNodeMesh, projectViewsViaWasm, type RustPartPose, type RustSolidMesh,
   cadMeshToRustMesh,
   entitiesToRustDrawing,
   export3mfViaWasm,
@@ -18,6 +24,7 @@ interface CollectedNode {
   id: string;
   type: string;
   nodeType?: string;
+  sourceCode?: string;
   pluginId?: string;
   engine?: string;
   name?: string;
@@ -79,15 +86,7 @@ function collectCadNodes(doc: unknown): CollectedNode[] {
       if (Array.isArray(n.children)) walk(n.children, world);
     }
   };
-  const root = doc && typeof doc === "object" ? (doc as { pages?: unknown[]; children?: unknown[] }) : {};
-  if (Array.isArray(root.pages)) {
-    for (const page of root.pages) {
-      if (page && typeof page === "object" && Array.isArray((page as { children?: unknown[] }).children)) {
-        walk((page as { children: unknown[] }).children);
-      }
-    }
-  }
-  if (Array.isArray(root.children)) walk(root.children);
+  for (const roots of authoredRoots(doc)) walk(roots);
   return out;
 }
 
@@ -97,8 +96,9 @@ function extractEntities(nodes: readonly CollectedNode[]): CadEntity2D[] {
     if (n.type === "plugin_node" && isCadOwnedNode(n)) {
       const ent = n.nodeType === "cad_sketch" && n.props
         ? resolveSketchGeometry(n.props as CadSketchProps).entities
-        : n.props?.entities;
-      if (n.props && (n.nodeType === "cad_sheet" || n.props.features !== undefined || n.props.mesh !== undefined || n.props.solid !== undefined)) {
+        : n.nodeType === "cad_sheet" && n.props ? drawingEntities(n.props,n.sourceCode) : n.props?.entities;
+      const isTile = n.props?.tileId !== undefined || n.props?.compactPaths === true;
+      if (!isTile && n.props && (n.nodeType === "cad_sheet" || n.props.features !== undefined || n.props.mesh !== undefined || n.props.solid !== undefined)) {
         const solid = resolveNodeMesh(n.props);
         if (solid && n.nodeType === "cad_sheet") {
           const projected: CadEntity2D[] = [];
@@ -130,7 +130,8 @@ function extractEntities(nodes: readonly CollectedNode[]): CadEntity2D[] {
 
 // Repeated sheets describe one part only while their replayed solids agree.
 // Use the exact geometry key so even a hash collision cannot drop an edited copy.
-function* physicalParts(nodes: readonly CollectedNode[], includeIslands = false) {
+function* physicalParts(nodes: readonly CollectedNode[], mode:"placed"|"definitions"|"bom"="placed") {
+  const includeIslands=mode==="bom";
   const seen = new Set<string>();
   const sheetGeomKeys = new Set<string>();
   for (const n of nodes) {
@@ -140,10 +141,19 @@ function* physicalParts(nodes: readonly CollectedNode[], includeIslands = false)
   }
   for (const n of nodes) {
     if (!isCadOwnedNode(n) || (!includeIslands && n.type === "vector_island")) continue;
+    if(n.props?.assembly!==undefined && n.nodeType==="cad_solid_view"){
+      const {instances,bom}=resolveAssembly(n.props);
+      if(mode!=="placed"){
+        for(const {ref,mesh,quantity,placements} of bom)yield {node:{...n,id:n.id+"/"+ref},mesh,quantity,placements};
+      }else{
+        for(const {path,mesh} of instances)yield {node:{...n,id:n.id+"/"+path},mesh,quantity:1};
+      }
+      continue;
+    }
     const mesh = n.props && resolveNodeMesh(n.props);
     if (!mesh && !includeIslands) continue;
     if (!mesh && n.type === "plugin_node" && n.props?.features !== undefined &&
-        (!Array.isArray(n.props.entities) || !n.props.entities.length)) continue;
+        n.props.sourceSheet === undefined && (!Array.isArray(n.props.entities) || !n.props.entities.length)) continue;
     const id = n.props?.partId;
     const partId = typeof id === "string" && id ? id : undefined;
     const geomKey = mesh ? JSON.stringify([mesh.vertices, mesh.indices]) : undefined;
@@ -155,7 +165,7 @@ function* physicalParts(nodes: readonly CollectedNode[], includeIslands = false)
       : partId && "part:" + partId;
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
-    yield { node:n, mesh };
+    yield { node:n, mesh, quantity:1 };
   }
 }
 
@@ -197,6 +207,83 @@ export const cadDwgExporter: ExporterContribution = {
   },
 };
 
+function encodeDxfChunkBytes(text: string): Uint8Array {
+  const TE = (globalThis as { TextEncoder?: new () => { encode(s: string): Uint8Array } }).TextEncoder;
+  if (typeof TE === "function") return new TE().encode(text);
+  const out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x80) return utf8Encode(text);
+    out[i] = code;
+  }
+  return out;
+}
+
+function serializeDxfStreamingBytes(entities: readonly CadEntity2D[]): Uint8Array {
+  const layers = new Set<string>(["0"]);
+  for (let i = 0; i < entities.length; i += 1) {
+    const l = entities[i]!.layer;
+    if (l) layers.add(l);
+  }
+  const byteChunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  const pushText = (s: string) => {
+    const b = encodeDxfChunkBytes(s);
+    byteChunks.push(b);
+    totalBytes += b.byteLength;
+  };
+  const header: string[] = [
+    "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n9\n$INSUNITS\n70\n4\n9\n$HANDSEED\n5\n",
+    (entities.length + layers.size + 64).toString(16).toUpperCase(),
+    "\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n",
+    String(layers.size),
+    "\n",
+  ];
+  let handleSeq = 1;
+  for (const name of layers) {
+    header.push(
+      `0\nLAYER\n5\n${(handleSeq++).toString(16).toUpperCase()}\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\n${name}\n70\n0\n62\n7\n6\nCONTINUOUS\n`,
+    );
+  }
+  header.push("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
+  pushText(header.join(""));
+  const entStartHandle = 0x100;
+  const buf: string[] = [];
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i]!;
+    const h = (entStartHandle + i).toString(16).toUpperCase();
+    const layer = e.layer || "0";
+    if (e.kind === "line") {
+      buf.push(`0\nLINE\n5\n${h}\n100\nAcDbEntity\n8\n${layer}\n100\nAcDbLine\n10\n${e.x1}\n20\n${e.y1}\n30\n0\n11\n${e.x2}\n21\n${e.y2}\n31\n0\n`);
+    } else if (e.kind === "circle") {
+      buf.push(`0\nCIRCLE\n5\n${h}\n100\nAcDbEntity\n8\n${layer}\n100\nAcDbCircle\n10\n${e.cx}\n20\n${e.cy}\n30\n0\n40\n${e.r}\n`);
+    } else if (e.kind === "arc") {
+      buf.push(`0\nARC\n5\n${h}\n100\nAcDbEntity\n8\n${layer}\n100\nAcDbCircle\n10\n${e.cx}\n20\n${e.cy}\n30\n0\n40\n${e.r}\n100\nAcDbArc\n50\n${e.startAngleDeg ?? 0}\n51\n${e.endAngleDeg ?? 90}\n`);
+    } else if (e.kind === "polyline" && e.points?.length) {
+      let p = `0\nLWPOLYLINE\n5\n${h}\n100\nAcDbEntity\n8\n${layer}\n100\nAcDbPolyline\n90\n${e.points.length}\n70\n${e.closed ? 1 : 0}\n`;
+      for (const pt of e.points) {
+        p += `10\n${pt.x}\n20\n${pt.y}\n` + (pt.bulge ? `42\n${pt.bulge}\n` : "");
+      }
+      buf.push(p);
+    } else {
+      throw new Error(tCad("diag.unsupported_entity", { entityType: e.kind, handle: e.id ?? h, layer, reason: "DXF" }));
+    }
+    if (buf.length >= 4096) {
+      pushText(buf.join(""));
+      buf.length = 0;
+    }
+  }
+  if (buf.length) pushText(buf.join(""));
+  pushText("0\nENDSEC\n0\nEOF\n");
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of byteChunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 export const cadDxfExporter: ExporterContribution = {
   id: "cad-dxf",
   get label() { return tCad("exporter.cad-dxf"); },
@@ -204,10 +291,16 @@ export const cadDxfExporter: ExporterContribution = {
   async exportDocument({ document }) {
     const nodes = collectCadNodes(document);
     const entities = extractEntities(nodes);
-    const out = invokeCadWasmJson<{ ok: true; dxf: string }>("io.export_dxf", entitiesToRustDrawing(entities));
+    const isDenseTiled =
+      entities.length >= 50_000 &&
+      nodes.some((n) => n.props?.tileId !== undefined) &&
+      entities.every((e) => e.kind === "line" || e.kind === "circle" || e.kind === "arc" || e.kind === "polyline");
+    const dxf: string | Uint8Array = isDenseTiled
+      ? serializeDxfStreamingBytes(entities)
+      : invokeCadWasmJson<{ ok: true; dxf: string }>("io.export_dxf", entitiesToRustDrawing(entities)).dxf;
     return {
       mimeType: "application/dxf",
-      content: out.dxf,
+      content: dxf,
       suggestedFileName: `${docTitleSlug(document)}.dxf`,
     };
   },
@@ -218,8 +311,12 @@ export const cadStlExporter: ExporterContribution = {
   get label() { return tCad("exporter.cad-stl"); },
   ext: "stl",
   async exportDocument({ document }) {
-    const parts = exportParts(collectCadNodes(document), "STL");
+    const nodes=collectCadNodes(document);
+    const parts = exportParts(nodes, "STL");
     const stlBytes = exportStlViaWasm({ parts, name: docTitleSlug(document) }, false);
+    if(nodes.some(n=>isCadOwnedNode(n)&&n.props?.assembly!==undefined) && !(binaryVolumeError(parts,stlBytes)<0.001)){
+      throw Error("STL_PRECISION: "+tCad("exporter.stl_precision"));
+    }
     return {
       mimeType: "model/stl",
       content: stlBytes,
@@ -228,13 +325,31 @@ export const cadStlExporter: ExporterContribution = {
   },
 };
 
+export const cadAsciiStlExporter: ExporterContribution = {
+  id: "cad-stl-ascii",
+  get label() { return tCad("exporter.cad-stl-ascii"); },
+  ext: "stl",
+  async exportDocument({document}) {
+    const parts=exportParts(collectCadNodes(document),"STL");
+    const name=docTitleSlug(document);
+    return {mimeType:"model/stl",content:exportStlViaWasm({parts,name},true),suggestedFileName:name+"-ascii.stl"};
+  },
+};
+
 export const cad3mfExporter: ExporterContribution = {
   id: "cad-3mf",
   get label() { return tCad("exporter.cad-3mf"); },
   ext: "3mf",
   async exportDocument({ document }) {
-    const parts = exportParts(collectCadNodes(document), "3MF");
-    const mfBytes = export3mfViaWasm({ parts, name: docTitleSlug(document) });
+    const parts:RustSolidMesh[]=[];
+    const placements:RustPartPose[][]=[];
+    for(const part of physicalParts(collectCadNodes(document),"definitions")){
+      if(!part.mesh)continue;
+      parts.push(cadMeshToRustMesh(part.mesh));
+      placements.push((part.placements??[{at:[0,0,0],rz:0}]).map(poseToRustPartPose));
+    }
+    if(!parts.length)throw Error(tCad("exporter.no_solid",{format:"3MF"}));
+    const mfBytes = export3mfViaWasm({ parts, placements, name: docTitleSlug(document) });
     return {
       mimeType: "model/3mf",
       content: mfBytes,
@@ -247,12 +362,22 @@ export const cadStepExporter: ExporterContribution = {
   id: "cad-step",
   get label() { return tCad("exporter.cad-step"); },
   ext: "step",
-  async exportDocument({ document }) {
-    const solids = extractAllSolids(collectCadNodes(document));
+  async exportDocument({ document,host }) {
+    const parts=[...physicalParts(collectCadNodes(document))];
+    const solids=parts.map(p=>p.mesh);
     if (solids.length > 1) throw new Error(tCad("exporter.multiple_solids_unsupported"));
     const [solid] = solids;
     if (!solid) {
       throw new Error(tCad("exporter.no_solid", { format: "STEP" }));
+    }
+    if(solid.tier==="tier2-occt"){
+      const props=parts[0]!.node.props;
+      const exact=await exactJob(host,()=>({op:"export",recipe:exactRecipe(props?.features,props?.variables)}));
+      if(exact){
+        if(JSON.stringify(solid.vertices)!==JSON.stringify(exact.solid.vertices) ||
+           JSON.stringify(solid.indices)!==JSON.stringify(exact.solid.indices)) throw Error("BREP_STALE_PREVIEW");
+        return {mimeType:"application/step",content:exact.step,suggestedFileName:docTitleSlug(document)+".step"};
+      }
     }
     const tier2 = getTier2AdapterIfVerified("export_step");
     if (!tier2.ok) {
@@ -287,7 +412,7 @@ export const cadBomCsvExporter: ExporterContribution = {
 
     const rows: string[] = [header];
     let itemIdx = 1;
-    for (const {node:n, mesh:resolved} of physicalParts(nodes,true)) {
+    for (const {node:n, mesh:resolved,quantity} of physicalParts(nodes,"bom")) {
       const mesh = resolved ?? (n.props?.features === undefined ? n.props?.metrics as CadMesh3D | undefined : undefined);
       const dims = mesh
         ? `${(mesh.bbox.max[0] - mesh.bbox.min[0]).toFixed(1)}×${(mesh.bbox.max[1] - mesh.bbox.min[1]).toFixed(1)}×${(mesh.bbox.max[2] - mesh.bbox.min[2]).toFixed(1)}`
@@ -303,7 +428,7 @@ export const cadBomCsvExporter: ExporterContribution = {
           n.nodeType ?? n.type,
           String(n.props?.layer ?? "0"),
           String(n.props?.material ?? ""),
-          1,
+          quantity,
           dims,
           vol,
           notes,
@@ -323,6 +448,7 @@ export const CAD_EXPORTERS: ReadonlyArray<ExporterContribution> = [
   cadDwgExporter,
   cadDxfExporter,
   cadStlExporter,
+  cadAsciiStlExporter,
   cad3mfExporter,
   cadStepExporter,
   cadBomCsvExporter,

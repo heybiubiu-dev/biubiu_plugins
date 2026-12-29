@@ -1,8 +1,9 @@
+import { lowerIndependentChunks } from "./drawing-chunks.js";
 import {
   assertConstraintValues, resolveNumericParam, stitchLineLoop, dimensionAxis, tessellatePolyline, type CadDocumentAst, type Point2DExpr, type SketchEntity2D,
 } from "@heybiubiu/cad-dsl";
 import { hasCadWasm } from "./wasm-bridge.js";
-import { resolveSketchGeometry } from "./compilers.js";
+import { resolveSketchGeometry } from "./sketch-geometry.js";
 import { projectedLength, transformEntity, type Matrix } from "./transform-2d.js";
 import { entityLayer, type CadEntity2D, type CadPoint2D, type CadSketchSolveSummary } from "./types.js";
 
@@ -143,7 +144,7 @@ export function lowerSketchWithSolve(
 ): { entities: CadEntity2D[]; solve?: CadSketchSolveSummary } {
   const lower = entityLowerer(vars);
   const number = (value: string | number) => resolveNumericParam(value, vars);
-  const entities = sk.entities.flatMap(e => lower(e, sk.layer));
+  const entities = lowerIndependentChunks(sk, vars, lower) ?? sk.entities.flatMap(e => lower(e, sk.layer));
   if (!sk.constraints.length) return { entities };
   if (!hasCadWasm()) throw new Error("Sketch constraints require the CAD solver");
   const points = new Map<string, Point>();

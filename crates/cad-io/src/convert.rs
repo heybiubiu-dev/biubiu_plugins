@@ -11,7 +11,7 @@ use mitcad_drafting::entity::{
     Spline as MitSpline, Text as MitText, Vertex as MitVertex,
 };
 use mitcad_drafting::handle::Handle;
-use mitcad_drafting::space::{Drafting, SpaceId};
+use mitcad_drafting::space::Drafting;
 use mitcad_drafting::tables::{Layer, TableEntry};
 use serde::{Deserialize, Serialize};
 
@@ -536,8 +536,19 @@ pub fn drafting_to_cad_drawing(
     }
 }
 
-fn ensure_layer(d: &mut Drafting, name: &str, color_hex: Option<&str>) -> Handle {
-    if let Some(h) = d.tables.layer_named(name) {
+fn ensure_layer(
+    d: &mut Drafting,
+    layer_exact: &mut std::collections::HashMap<String, Handle>,
+    layer_lower: &mut std::collections::HashMap<String, Handle>,
+    name: &str,
+    color_hex: Option<&str>,
+) -> Handle {
+    if let Some(&h) = layer_exact.get(name) {
+        return h;
+    }
+    let lower = name.to_lowercase();
+    if let Some(&h) = layer_lower.get(&lower) {
+        layer_exact.insert(name.to_string(), h);
         return h;
     }
     let handle = d.next_handle();
@@ -560,11 +571,19 @@ fn ensure_layer(d: &mut Drafting, name: &str, color_hex: Option<&str>) -> Handle
         layer.color = c;
     }
     d.tables_mut().layers.insert(layer);
+    layer_exact.insert(name.to_string(), handle);
+    layer_lower.insert(lower, handle);
     handle
 }
 
-fn make_common(d: &mut Drafting, layer_name: &str, color_hex: Option<&str>) -> Common {
-    let lh = ensure_layer(d, layer_name, color_hex);
+fn make_common(
+    d: &mut Drafting,
+    layer_exact: &mut std::collections::HashMap<String, Handle>,
+    layer_lower: &mut std::collections::HashMap<String, Handle>,
+    layer_name: &str,
+    color_hex: Option<&str>,
+) -> Common {
+    let lh = ensure_layer(d, layer_exact, layer_lower, layer_name, color_hex);
     let mut common = Common::on(lh);
     if let Some(c) = color_hex.and_then(parse_hex_color) {
         common.color = c;
@@ -610,8 +629,16 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Result<Drafting, String>
         .map(TableEntry::handle)
         .unwrap_or(Handle(1));
 
+    // Seed O(1) layer lookup maps (case-insensitive per DXF rules, exact-case fast path).
+    let mut layer_exact = std::collections::HashMap::<String, Handle>::with_capacity(drawing.layers.len() + 4);
+    let mut layer_lower = std::collections::HashMap::<String, Handle>::with_capacity(drawing.layers.len() + 4);
+    for existing in d.tables.layers.iter() {
+        layer_exact.insert(existing.name.clone(), existing.handle);
+        layer_lower.insert(existing.name.to_lowercase(), existing.handle);
+    }
+
     for l in &drawing.layers {
-        let lh = ensure_layer(&mut d, &l.name, l.color_hex.as_deref());
+        let lh = ensure_layer(&mut d, &mut layer_exact, &mut layer_lower, &l.name, l.color_hex.as_deref());
         if let Some(entry) = d.tables_mut().layers.get_mut(lh) {
             if let Some(color) = l.color_hex.as_deref().and_then(parse_hex_color) {
                 entry.color = color;
@@ -622,7 +649,7 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Result<Drafting, String>
     }
 
     // Reserve every handle before resolving nested INSERTs, including forward references.
-    let mut block_handles = std::collections::BTreeMap::new();
+    let mut block_handles = std::collections::HashMap::with_capacity(drawing.blocks.len());
     for block in &drawing.blocks {
         if block.entities.len() != block.entity_count {
             return Err(format!("incomplete block definition '{}'", block.name));
@@ -635,54 +662,65 @@ pub fn cad_drawing_to_drafting(drawing: &CadDrawing) -> Result<Drafting, String>
     }
     for block in &drawing.blocks {
         let handle = block_handles[block.name.as_str()];
-        write_entities(&mut d, &block_handles, &block.entities, default_text_style, default_dim_style)?;
-        let contents = std::mem::take(&mut d.model);
+        let contents = build_entity_store(
+            &mut d,
+            &mut layer_exact,
+            &mut layer_lower,
+            &block_handles,
+            &block.entities,
+            default_text_style,
+            default_dim_style,
+        )?;
         d.tables_mut().blocks.get_mut(handle).ok_or("missing block")?.entities = contents;
     }
-    write_entities(&mut d, &block_handles, &drawing.entities, default_text_style, default_dim_style)?;
+    d.model = build_entity_store(
+        &mut d,
+        &mut layer_exact,
+        &mut layer_lower,
+        &block_handles,
+        &drawing.entities,
+        default_text_style,
+        default_dim_style,
+    )?;
     Ok(d)
 }
 
-fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&str, Handle>, entities: &[CadEntity], default_text_style: Handle, default_dim_style: Handle) -> Result<(), String> {
+fn build_entity_store(
+    d: &mut Drafting,
+    layer_exact: &mut std::collections::HashMap<String, Handle>,
+    layer_lower: &mut std::collections::HashMap<String, Handle>,
+    block_handles: &std::collections::HashMap<&str, Handle>,
+    entities: &[CadEntity],
+    default_text_style: Handle,
+    default_dim_style: Handle,
+) -> Result<mitcad_drafting::Store<Entity>, String> {
+    let mut items = Vec::with_capacity(entities.len());
     for ent in entities {
-        match ent {
-            CadEntity::Line { layer, color, start, end, .. } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Line(MitLine {
-                        start: *start,
-                        end: *end,
-                    }),
-                );
-            }
-            CadEntity::Arc { layer, color, center, radius, start_angle, end_angle, .. } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Arc(MitArc {
-                        center: *center,
-                        radius: *radius,
-                        start_angle: *start_angle,
-                        end_angle: *end_angle,
-                    }),
-                );
-            }
-            CadEntity::Circle { layer, color, center, radius, .. } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Circle(MitCircle {
-                        center: *center,
-                        radius: *radius,
-                    }),
-                );
-            }
+        let (common, kind) = match ent {
+            CadEntity::Line { layer, color, start, end, .. } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Line(MitLine {
+                    start: *start,
+                    end: *end,
+                }),
+            ),
+            CadEntity::Arc { layer, color, center, radius, start_angle, end_angle, .. } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Arc(MitArc {
+                    center: *center,
+                    radius: *radius,
+                    start_angle: *start_angle,
+                    end_angle: *end_angle,
+                }),
+            ),
+            CadEntity::Circle { layer, color, center, radius, .. } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Circle(MitCircle {
+                    center: *center,
+                    radius: *radius,
+                }),
+            ),
             CadEntity::LwPolyline { layer, color, vertices, closed, width, .. } => {
-                let c = make_common(d, layer, color.as_deref());
                 let mut pl = MitPolyline::new(
                     vertices
                         .iter()
@@ -696,7 +734,10 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                     *closed,
                 );
                 pl.width = *width;
-                d.add(&SpaceId::Model, c, EntityKind::Polyline(pl));
+                (
+                    make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                    EntityKind::Polyline(pl),
+                )
             }
             CadEntity::Ellipse {
                 layer,
@@ -707,20 +748,16 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                 start_param,
                 end_param,
                 ..
-            } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Ellipse(MitEllipse {
-                        center: *center,
-                        major_axis: *major_axis,
-                        ratio: *ratio,
-                        start: *start_param,
-                        end: *end_param,
-                    }),
-                );
-            }
+            } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Ellipse(MitEllipse {
+                    center: *center,
+                    major_axis: *major_axis,
+                    ratio: *ratio,
+                    start: *start_param,
+                    end: *end_param,
+                }),
+            ),
             CadEntity::Spline {
                 layer,
                 color,
@@ -730,23 +767,18 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                 weights,
                 closed,
                 ..
-            } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Spline(MitSpline {
-                        degree: *degree,
-                        knots: knots.clone(),
-                        control: control_points.clone(),
-                        weights: weights.clone(),
-                        closed: *closed,
-                        ..MitSpline::default()
-                    }),
-                );
-            }
+            } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Spline(MitSpline {
+                    degree: *degree,
+                    knots: knots.clone(),
+                    control: control_points.clone(),
+                    weights: weights.clone(),
+                    closed: *closed,
+                    ..MitSpline::default()
+                }),
+            ),
             CadEntity::Hatch { layer, color, pattern, solid, scale, angle, loops, .. } => {
-                let c = make_common(d, layer, color.as_deref());
                 let mit_loops = loops
                     .iter()
                     .map(|verts| mitcad_drafting::entity::HatchLoop {
@@ -766,15 +798,14 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                         sources: Vec::new(),
                     })
                     .collect();
-                d.add(
-                    &SpaceId::Model,
-                    c,
+                (
+                    make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
                     EntityKind::Hatch(MitHatch {
                         pattern: pattern.clone(),
                         solid: *solid,
                         associative: false,
                         style: 0,
-                        pattern_type: if *solid { 1 } else { 1 },
+                        pattern_type: 1,
                         angle: *angle,
                         scale: *scale,
                         double: false,
@@ -783,7 +814,7 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                         seeds: Vec::new(),
                         gradient: None,
                     }),
-                );
+                )
             }
             CadEntity::Insert {
                 layer,
@@ -794,12 +825,11 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                 rotation,
                 ..
             } => {
-                let block_handle = *block_handles.get(bname.as_str())
+                let block_handle = *block_handles
+                    .get(bname.as_str())
                     .ok_or_else(|| format!("INSERT references missing block '{bname}'"))?;
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
+                (
+                    make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
                     EntityKind::Insert(MitInsert {
                         block: block_handle,
                         at: *position,
@@ -812,7 +842,7 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                         attributes: Vec::new(),
                         extent: None,
                     }),
-                );
+                )
             }
             CadEntity::Dimension {
                 layer,
@@ -829,38 +859,34 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                 text,
                 measurement,
                 ..
-            } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Dimension(Box::new(MitDim {
-                        kind: parse_dim_kind(dim_kind),
-                        definition: *definition,
-                        text_at: *text_at,
-                        p13: *p13,
-                        p14: *p14,
-                        p15: *p15,
-                        p16: *p16,
-                        rotation: *rotation,
-                        oblique: 0.0,
-                        text_rotation: 0.0,
-                        text: text.clone(),
-                        style: default_dim_style,
-                        block: None,
-                        measurement: *measurement,
-                        leader_length: 0.0,
-                        ordinate_x: *ordinate_x,
-                        text_moved: false,
-                        extra: if dim_kind.eq_ignore_ascii_case("ordinate") && *rotation != 0.0 {
-                            vec![mitcad_drafting::RawGroup(51, (-rotation.to_degrees()).to_string())]
-                        } else {
-                            Vec::new()
-                        },
-                        links: Vec::new(),
-                    })),
-                );
-            }
+            } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Dimension(Box::new(MitDim {
+                    kind: parse_dim_kind(dim_kind),
+                    definition: *definition,
+                    text_at: *text_at,
+                    p13: *p13,
+                    p14: *p14,
+                    p15: *p15,
+                    p16: *p16,
+                    rotation: *rotation,
+                    oblique: 0.0,
+                    text_rotation: 0.0,
+                    text: text.clone(),
+                    style: default_dim_style,
+                    block: None,
+                    measurement: *measurement,
+                    leader_length: 0.0,
+                    ordinate_x: *ordinate_x,
+                    text_moved: false,
+                    extra: if dim_kind.eq_ignore_ascii_case("ordinate") && *rotation != 0.0 {
+                        vec![mitcad_drafting::RawGroup(51, (-rotation.to_degrees()).to_string())]
+                    } else {
+                        Vec::new()
+                    },
+                    links: Vec::new(),
+                })),
+            ),
             CadEntity::Text {
                 layer,
                 color,
@@ -871,26 +897,22 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                 width_factor,
                 flags,
                 ..
-            } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::Text(MitText {
-                        at: *position,
-                        align_at: None,
-                        height: *height,
-                        text: text.clone(),
-                        rotation: *rotation,
-                        width_factor: *width_factor,
-                        oblique: 0.0,
-                        style: default_text_style,
-                        halign: 0,
-                        valign: 0,
-                        flags: u8::try_from(*flags).map_err(|_| "invalid text flags")?,
-                    }),
-                );
-            }
+            } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::Text(MitText {
+                    at: *position,
+                    align_at: None,
+                    height: *height,
+                    text: text.clone(),
+                    rotation: *rotation,
+                    width_factor: *width_factor,
+                    oblique: 0.0,
+                    style: default_text_style,
+                    halign: 0,
+                    valign: 0,
+                    flags: u8::try_from(*flags).map_err(|_| "invalid text flags")?,
+                }),
+            ),
             CadEntity::MText {
                 layer,
                 color,
@@ -900,33 +922,42 @@ fn write_entities(d: &mut Drafting, block_handles: &std::collections::BTreeMap<&
                 text,
                 rotation,
                 ..
-            } => {
-                let c = make_common(d, layer, color.as_deref());
-                d.add(
-                    &SpaceId::Model,
-                    c,
-                    EntityKind::MText(MitMText {
-                        at: *position,
-                        height: *height,
-                        width: *width,
-                        attachment: 1,
-                        rotation: *rotation,
-                        style: default_text_style,
-                        text: text.clone(),
-                        line_spacing: 1.0,
-                        spacing_style: Default::default(),
-                        defined_height: 0.0,
-                        mask: None,
-                        columns: None,
-                    }),
-                );
-            }
+            } => (
+                make_common(d, layer_exact, layer_lower, layer, color.as_deref()),
+                EntityKind::MText(MitMText {
+                    at: *position,
+                    height: *height,
+                    width: *width,
+                    attachment: 1,
+                    rotation: *rotation,
+                    style: default_text_style,
+                    text: text.clone(),
+                    line_spacing: 1.0,
+                    spacing_style: Default::default(),
+                    defined_height: 0.0,
+                    mask: None,
+                    columns: None,
+                }),
+            ),
             CadEntity::Unknown { handle, dxf_type, .. } => {
                 return Err(format!("cannot export unsupported entity {dxf_type} ({handle})"));
             }
+        };
+        let handle = d.next_handle();
+        let mut entity = Entity::new(handle, common, kind);
+        if matches!(
+            entity.kind,
+            EntityKind::Insert(_)
+                | EntityKind::Tolerance(_)
+                | EntityKind::Text(_)
+                | EntityKind::MText(_)
+        ) {
+            d.place(&mut entity);
         }
+        items.push(entity);
     }
-    Ok(())
+    mitcad_drafting::Store::from_items(items)
+        .map_err(|h| format!("duplicate generated entity handle {h}"))
 }
 
 // Keep unused Entity import warning-free in case tests reference it directly.

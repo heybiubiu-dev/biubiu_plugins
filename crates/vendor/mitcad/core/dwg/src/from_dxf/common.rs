@@ -257,7 +257,8 @@ pub(crate) fn xdata(w: &mut ObjectWriter, rec: &Rec, cx: &mut Cx) {
                     let mut b = cp1252(value);
                     b.truncate(255);
                     bytes.push(b.len() as u8);
-                    bytes.extend(30u16.to_le_bytes());
+                    // Real AutoCAD R2000/R2004 stores the ANSI code page big-endian (0x00, 0x1E).
+                    bytes.extend(30u16.to_be_bytes());
                     bytes.extend(b);
                 }
             }

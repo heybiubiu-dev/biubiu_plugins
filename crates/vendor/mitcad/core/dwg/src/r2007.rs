@@ -268,6 +268,19 @@ pub(crate) fn decompress_partial(src: &[u8], size: usize) -> (Vec<u8>, bool) {
 }
 
 fn decompress_into(src: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), DwgError> {
+    decode_with_literals(src, size, out, |_, _, _| {})
+}
+
+#[path = "r2007_patch.rs"]
+mod patch;
+pub use patch::{patch_object_page, repack_sections};
+
+fn decode_with_literals(
+    src: &[u8],
+    size: usize,
+    out: &mut Vec<u8>,
+    mut literal: impl FnMut(usize, usize, usize),
+) -> Result<(), DwgError> {
     let mut input = Input { src, i: 0 };
     let mut length = 0;
     // An opcode 0x2X first: two bytes after it, then the byte whose low
@@ -301,6 +314,7 @@ fn decompress_into(src: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), Dwg
             copy_literals(&src[input.i..input.i + whole], out, whole);
             return Err(corrupt("a literal run past the end"));
         }
+        literal(input.i, out.len(), length);
         copy_literals(&src[input.i..end], out, length);
         input.i = end;
         if input.i >= src.len() {

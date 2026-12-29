@@ -10,6 +10,8 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./web-companion": { "types": "./dist/web-companion.d.ts", "import": "./dist/web-companion.js" },
+    "./companion": { "types": "./dist/companion.d.ts", "import": "./dist/companion.js" },
     "./node-cache": {
       "types": "./dist/node-cache.d.ts",
       "import": "./dist/node-cache.js"

@@ -95,6 +95,7 @@ version = "0.1.0"
 dependencies = [
  "cad-geom2d",
  "mitcad-3mf",
+ "mitcad-geom2d",
  "mitcad-vec3",
  "serde",
  "serde_json",
@@ -119,6 +120,7 @@ dependencies = [
  "cad-io",
  "cad-solid3d",
  "cad-solver",
+ "miniz_oxide",
  "serde",
  "serde_json",
 ]

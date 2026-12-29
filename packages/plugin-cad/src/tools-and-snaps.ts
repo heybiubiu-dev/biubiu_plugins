@@ -12,37 +12,23 @@ import {
   segmentIntersection,
 } from "./spatial-index.js";
 
-let cachedRTree: CadSnapRTree | null = null;
-let cachedNodesRef: ReadonlyArray<unknown> | null = null;
-let cachedNodesLen = -1;
-let cachedActiveNodeId: string | undefined;
-
-function getOrBuildRTree(
-  nearbyNodes: ReadonlyArray<{ id: string; x: number; y: number; width: number; height: number; pluginMeta?: unknown }>,
-  activeNodeId?: string,
-): CadSnapRTree {
-  if (
-    cachedRTree &&
-    cachedNodesRef === nearbyNodes &&
-    cachedNodesLen === nearbyNodes.length &&
-    cachedActiveNodeId === activeNodeId
-  ) {
-    return cachedRTree;
-  }
-  const tree = new CadSnapRTree();
-  tree.load(extractSnapTargetsFromNodes(nearbyNodes, activeNodeId));
-  cachedRTree = tree;
-  cachedNodesRef = nearbyNodes;
-  cachedNodesLen = nearbyNodes.length;
-  cachedActiveNodeId = activeNodeId;
-  return tree;
-}
+import { entitySnaps, hasEntityModel } from "./entity-snaps.js";
 
 export const cadOsnapProvider: SnapProvider = {
   id: "cad-osnap-provider",
   computeSnaps({ pointerWorld, activeNodeId, nearbyNodes, modifiers }) {
     const tol = 14;
-    const tree = getOrBuildRTree(nearbyNodes, activeNodeId);
+    const shapes = [], boxes = [];
+    for (const node of nearbyNodes) {
+      if (node.id === activeNodeId) continue;
+      if (hasEntityModel(node)) shapes.push(node);
+      else if (Math.min(node.x,node.x+node.width) <= pointerWorld.x + tol &&
+          Math.max(node.x,node.x+node.width) >= pointerWorld.x - tol &&
+          Math.min(node.y,node.y+node.height) <= pointerWorld.y + tol &&
+          Math.max(node.y,node.y+node.height) >= pointerWorld.y - tol) boxes.push(node);
+    }
+    const tree = new CadSnapRTree();
+    tree.load(extractSnapTargetsFromNodes(boxes));
     const hits = tree.search({
       minX: pointerWorld.x - tol,
       minY: pointerWorld.y - tol,
@@ -50,7 +36,7 @@ export const cadOsnapProvider: SnapProvider = {
       maxY: pointerWorld.y + tol,
     });
 
-    const guides: SnapGuide[] = [];
+    const guides: SnapGuide[] = entitySnaps(shapes, pointerWorld.x, pointerWorld.y, tol);
     const segments: Array<{ x: number; y: number; x2: number; y2: number }> = [];
 
     for (let i = 0; i < hits.length && guides.length < 10; i += 1) {

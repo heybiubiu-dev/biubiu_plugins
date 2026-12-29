@@ -392,7 +392,22 @@ export const PAPER_SIZES_MM: Readonly<Record<IsoPaperSize, { readonly width: num
 export const DRAWING_VIEW_KINDS = ["front", "top", "bottom", "left", "right", "back", "iso", "section"] as const;
 export type DrawingViewKind = typeof DRAWING_VIEW_KINDS[number];
 
+export interface DrawingSectionPlane {
+  /** Model coordinates, always millimetres. */
+  readonly point: readonly [number,number,number];
+  readonly normal: readonly [number,number,number];
+}
+
+export function validDrawingSectionPlane(value:unknown):value is DrawingSectionPlane {
+  const p=value as DrawingSectionPlane | null;
+  const vector=(a:unknown)=>Array.isArray(a) && a.length===3 && a.every(Number.isFinite);
+  if (!p || !vector(p.point) || !vector(p.normal)) return false;
+  const length=Math.hypot(...p.normal);
+  return Number.isFinite(length) && length>1e-12;
+}
+
 export interface DrawingView {
+  readonly sectionPlane?: DrawingSectionPlane;
   readonly id: string;
   readonly kind: DrawingViewKind;
   readonly sourceFeatureId?: string;

@@ -13,7 +13,9 @@ use super::frame::{Obj, cmc, color_groups, lineweight_dxf};
 use super::{BlockInfo, Cx, G, Item, Role};
 
 /// The data every entry starts with: its name and the flags DXF's 70
-/// keeps (16 dependent on an external reference, 64 referenced).
+/// keeps (16 dependent on an external reference, 64 referenced before
+/// R2007; from R2007 on the stored 64-flag is the xref-ref bit which
+/// real AutoCAD sets to 1 while DXF group 70 stays 0).
 fn entry(o: &mut Obj) -> Result<(String, i64), DwgError> {
     let name = o.text()?;
     let d = &mut o.data;
@@ -23,7 +25,7 @@ fn entry(o: &mut Obj) -> Result<(String, i64), DwgError> {
     }
     let dependent = d.bit()?;
     let mut flags = 0;
-    if referenced {
+    if referenced && o.v < Version::R2007 {
         flags |= 64;
     }
     if dependent {

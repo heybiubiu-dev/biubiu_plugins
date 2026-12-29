@@ -374,8 +374,20 @@ fn write_records(classes: &[Class], records: &[Record], v: Version) -> Vec<u8> {
     let mut body = BitWriter::new(v);
     if v >= Version::R2007 {
         let mut data = w.clone();
-        data.append(&s);
-        data.rs(s.len as u16).bit(true);
+        if s.len > 0 {
+            data.append(&s);
+            let size = s.len;
+            if size >= 0x8000 {
+                // Long form: high bits before low bits with 0x8000 continuation flag.
+                data.rs((size >> 15) as u16)
+                    .rs((size & 0x7fff) as u16 | 0x8000);
+            } else {
+                data.rs(size as u16);
+            }
+            data.bit(true);
+        } else {
+            data.bit(false);
+        }
         // The bit size counts from the start of the section's data: the
         // 32 bits of the size field and the data.
         body.rl((data.len + 32) as u32);

@@ -18,3 +18,4 @@ cad-solid3d.workspace = true
 cad-hlr-drafting.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+miniz_oxide.workspace = true

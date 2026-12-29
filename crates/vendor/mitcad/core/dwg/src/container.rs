@@ -308,7 +308,10 @@ pub(crate) fn section_map(data: &[u8]) -> Result<Vec<SectionInfo>, DwgError> {
 }
 
 /// R2004 and its successors.
-fn read_r2004(file: &[u8]) -> Result<Sections, DwgError> {
+/// Addresses and descriptors for fixed-size page edits, without transcribing
+/// the page-map decoder in consumers.
+pub type PageMap = BTreeMap<u32, (u64, u32)>;
+pub fn r2004_pages(file: &[u8]) -> Result<(Vec<SectionInfo>, PageMap), DwgError> {
     let security = le32(file, 0x18)?;
     if security & 1 != 0 {
         return Err(DwgError::Unsupported(
@@ -339,6 +342,11 @@ fn read_r2004(file: &[u8]) -> Result<Sections, DwgError> {
         .copied()
         .ok_or_else(|| corrupt("the page map has no section map page"))?;
     let infos = section_map(&system_page(file, map_address as usize, SECTION_MAP_TYPE)?)?;
+    Ok((infos, addresses))
+}
+
+fn read_r2004(file: &[u8]) -> Result<Sections, DwgError> {
+    let (infos, addresses) = r2004_pages(file)?;
 
     let mut s = Sections {
         maintenance: *file.get(11).unwrap_or(&0),

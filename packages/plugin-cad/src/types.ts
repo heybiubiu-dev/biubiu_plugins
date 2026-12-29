@@ -1,4 +1,4 @@
-import { isValidViewIdent, type CadDimensionTolerance } from "@heybiubiu/cad-dsl";
+import { validDrawingSectionPlane, isValidViewIdent, type CadDimensionTolerance } from "@heybiubiu/cad-dsl";
 import type { IslandColorMappingSpec } from "@biubiu/plugin-sdk";
 
 export type CadLocale =
@@ -41,6 +41,7 @@ export function sheetDimensions(size: CadSheetSize, orientation: CadOrientation 
 }
 
 export interface CadViewSpec {
+  sectionPlane?: SectionPlane;
   kind: CadViewKind;
   sourceFeatureId?: string;
   label?: string;
@@ -59,6 +60,7 @@ export function sheetOptions({ size = "A3", sheetSize = size, orientation = "lan
   if (!validScale(scaleRatio) || typeof size !== "string" || !Object.hasOwn(SHEET_DIMENSIONS_MM,size)) return null;
   if (viewSpecs !== undefined && (!Array.isArray(viewSpecs) || !viewSpecs.every(v =>
     v && typeof v === "object" && !Array.isArray(v) && isViewKind(v.kind) && validScale(v.scaleRatio) &&
+    (v.sectionPlane === undefined || (v.kind === "section" && validDrawingSectionPlane(v.sectionPlane))) &&
     (v.sourceFeatureId === undefined || isValidViewIdent(v.sourceFeatureId)) &&
     (v.originMm === undefined || (Number.isFinite(v.originMm?.x) && Number.isFinite(v.originMm?.y))) &&
     [v.showHiddenLines, v.showCenterlines, v.showCenterLines].every(f => f === undefined || typeof f === "boolean")
@@ -158,6 +160,7 @@ export interface CadMesh3D {
   };
   readonly isWatertight: boolean;
   readonly tier: "tier1-mit" | "tier2-occt";
+  readonly exactRecipe?: string;
   readonly analyticalEdges?: ReadonlyArray<{
     readonly id: string;
     readonly points: ReadonlyArray<readonly [number, number, number]>;
@@ -172,6 +175,22 @@ export interface CadSketchSolveSummary {
   readonly converged: boolean;
   readonly conflictingConstraintIds?: readonly string[];
   readonly redundantConstraintIds?: readonly string[];
+}
+
+export interface CadTileBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface CadTileGridInfo {
+  readonly row: number;
+  readonly col: number;
+  readonly rows: number;
+  readonly cols: number;
+  readonly tileWidthMm: number;
+  readonly tileHeightMm: number;
 }
 
 export interface CadSheetProps extends Record<string, unknown> {
@@ -189,6 +208,12 @@ export interface CadSheetProps extends Record<string, unknown> {
   showHiddenLines: boolean;
   showCenterlines: boolean;
   sourceCode?: string;
+  sourceSheet?: unknown;
+  tileId?: string;
+  tileBounds?: CadTileBounds;
+  tileGrid?: CadTileGridInfo;
+  compactPaths?: boolean;
+  entityCount?: number;
   variables?: Record<string, number>;
   colorMappings?: Record<string, IslandColorMappingSpec>;
   entities?: ReadonlyArray<CadEntity2D>;

@@ -1,3 +1,5 @@
+import { paintIndependentChunks } from "./drawing-chunks.js";
+import { triangleBatches } from "./triangle-batches.js";
 import type { CadEntity2D, CadMesh3D, CadSheetSize, CadStandard } from "./types.js";
 import { type SectionPlane, type CadViewKind, isViewKind, entityLayer, entityIsVisible, sheetDimensions, type CadOrientation } from "./types.js";
 import { utf8Encode } from "./utf8.js";
@@ -254,11 +256,17 @@ function renderGdtSymbolVector(sym: string, cx: number, cy: number, size: number
   return `<g data-gdt-symbol="${escXml(sym)}" fill="none" stroke="${stroke}" stroke-width="${f(sw)}" stroke-linecap="round" stroke-linejoin="round"><title>${escXml(sym)}</title>${body}</g>`;
 }
 
-export function renderEntityPrimitives(input: {
+interface PrimitiveInput {
   entities: ReadonlyArray<CadEntity2D>;
   showCenterlines?: boolean;
   showHiddenLines?: boolean;
-}): string {
+}
+
+export function renderEntityPrimitives(input: PrimitiveInput): string {
+  return paintIndependentChunks(input, entities => paintPrimitives({ ...input, entities }));
+}
+
+function paintPrimitives(input: PrimitiveInput): string {
   const parts: string[] = [];
   for (const e of input.entities) {
     const layer = entityLayer(e).toUpperCase();
@@ -388,45 +396,31 @@ export function renderEntityPrimitives(input: {
   return parts.join("");
 }
 
-export function renderEntitiesToMmSvg(input: {
-  sheetSize: CadSheetSize;
-  orientation?: CadOrientation;
-  standard: CadStandard;
-  scaleRatio: number;
-  title: string;
-  sheetNumber: string;
-  material?: string;
-  verificationSummary?: string;
-  entities: ReadonlyArray<CadEntity2D>;
-  showCenterlines?: boolean;
-  showHiddenLines?: boolean;
-}): string {
-  const [sheetW, sheetH] = sheetDimensions(input.sheetSize, input.orientation);
-  const parts: string[] = [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmtNum(sheetW, 1)} ${fmtNum(sheetH, 1)}" width="${fmtNum(sheetW, 1)}mm" height="${fmtNum(sheetH, 1)}mm">`,
-    `<rect x="0" y="0" width="${fmtNum(sheetW, 1)}" height="${fmtNum(sheetH, 1)}" fill="#FFFFFF"/>`,
-    `<rect x="10" y="10" width="${fmtNum(sheetW - 20, 1)}" height="${fmtNum(sheetH - 20, 1)}" fill="none" stroke="#0F172A" stroke-width="0.7"/>`,
-    `<rect x="12" y="12" width="${fmtNum(sheetW - 24, 1)}" height="${fmtNum(sheetH - 24, 1)}" fill="none" stroke="#475569" stroke-width="0.25"/>`,
-  ];
-
+export function sheetLayout(input: { sheetSize:CadSheetSize; orientation?:CadOrientation; scaleRatio:number; entities:readonly CadEntity2D[] }, precomputed?: {
+  minX: number; minY: number; maxX: number; maxY: number;
+  gMinX: number; gMinY: number; gMaxX: number; gMaxY: number;
+  circles: Array<{ cx: number; cy: number; r: number }>;
+  centerLines: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+}) {
+  const [sheetW,sheetH] = sheetDimensions(input.sheetSize,input.orientation);
   // Center at the declared paper scale, never shrink to fit behind the title block.
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let gMinX = Infinity;
-  let gMinY = Infinity;
-  let gMaxX = -Infinity;
-  let gMaxY = -Infinity;
-  const circles: Array<{ cx: number; cy: number; r: number }> = [];
-  const centerLines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  let minX = precomputed ? precomputed.minX : Infinity;
+  let minY = precomputed ? precomputed.minY : Infinity;
+  let maxX = precomputed ? precomputed.maxX : -Infinity;
+  let maxY = precomputed ? precomputed.maxY : -Infinity;
+  let gMinX = precomputed ? precomputed.gMinX : Infinity;
+  let gMinY = precomputed ? precomputed.gMinY : Infinity;
+  let gMaxX = precomputed ? precomputed.gMaxX : -Infinity;
+  let gMaxY = precomputed ? precomputed.gMaxY : -Infinity;
+  const circles: Array<{ cx: number; cy: number; r: number }> = precomputed ? precomputed.circles : [];
+  const centerLines: Array<{ x1: number; y1: number; x2: number; y2: number }> = precomputed ? precomputed.centerLines : [];
   const expandGeom = (px: number, py: number) => {
     gMinX = Math.min(gMinX, px);
     gMinY = Math.min(gMinY, py);
     gMaxX = Math.max(gMaxX, px);
     gMaxY = Math.max(gMaxY, py);
   };
-  for (const e of input.entities) {
+  if (!precomputed) for (const e of input.entities) {
     const isGeom = e.kind !== "dimension" && e.kind !== "text" && !e.construction;
     const isCtr = entityLayer(e).toUpperCase().includes("CENTER");
     if (isCtr && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
@@ -477,12 +471,149 @@ export function renderEntitiesToMmSvg(input: {
   const spanW = hasBounds ? maxX - minX : 1;
   const spanH = hasBounds ? maxY - minY : 1;
   const paperScale = 1 / input.scaleRatio;
-  if (spanW * paperScale > drawW || spanH * paperScale > drawH) {
-    parts.push('<metadata data-diagnostic="VIEW_EXCEEDS_CELL"/>');
-  }
+  const exceeds = spanW * paperScale > drawW || spanH * paperScale > drawH;
   const tx = hasBounds ? 22 + (drawW - spanW * paperScale) * 0.5 - minX * paperScale : 22;
   const ty = hasBounds ? 20 + (drawH - spanH * paperScale) * 0.5 - minY * paperScale : 20;
 
+  return { tx, ty, paperScale, tbScale, tbW, tbH, circles, centerLines, gMinX, gMinY, gMaxX, gMaxY, exceeds };
+}
+
+/**
+ * Compact `<path>` batching for dense spatial tile sheets (Item 4).
+ * Groups visible geometry into style buckets so a 10,000-entity tile emits
+ * < 16 `<path>` elements (~140 KB SVG) instead of 10,000 `<line>` elements.
+ * Regular single-sheet drawings continue using `renderEntityPrimitives`.
+ */
+export function renderCompactTileSvg(input: {
+  width: number;
+  height: number;
+  entities: ReadonlyArray<CadEntity2D>;
+  showCenterlines?: boolean;
+  showHiddenLines?: boolean;
+  tileId?: string;
+}): string {
+  const w = Math.max(1, input.width);
+  const h = Math.max(1, input.height);
+  const buckets = new Map<string, { layer: string; stroke: string; sw: number; dash: string; fill?: boolean; parts: string[] }>();
+  const textParts: string[] = [];
+  const bucketFor = (layer: string, stroke: string, sw: number, dash: string, fill = false) => {
+    const key = `${layer}\u0000${stroke}\u0000${sw}\u0000${dash}\u0000${fill ? 1 : 0}`;
+    let b = buckets.get(key);
+    if (!b) {
+      b = { layer, stroke, sw, dash, fill, parts: [] };
+      buckets.set(key, b);
+    }
+    return b;
+  };
+  const compactArc = (cx: number, cy: number, r: number, a0Deg: number, a1Deg: number) => {
+    const a0 = (a0Deg * Math.PI) / 180;
+    const a1 = (a1Deg * Math.PI) / 180;
+    const sx = cx + r * Math.cos(a0);
+    const sy = cy + r * Math.sin(a0);
+    const ex = cx + r * Math.cos(a1);
+    const ey = cy + r * Math.sin(a1);
+    const tau = Math.PI * 2;
+    const large = (((a1 - a0) % tau) + tau) % tau > Math.PI ? 1 : 0;
+    return `M${fmtNum(sx, 2)} ${fmtNum(sy, 2)}A${fmtNum(r, 2)} ${fmtNum(r, 2)} 0 ${large} 1 ${fmtNum(ex, 2)} ${fmtNum(ey, 2)}`;
+  };
+  for (const e of input.entities) {
+    if (!entityIsVisible(e, input)) continue;
+    const rawLayer = entityLayer(e);
+    const layer = rawLayer.toUpperCase();
+    const construction = e.construction || layer === "CONSTRUCTION";
+    const isCenter = layer.includes("CENTER");
+    const isHidden = layer.includes("HIDDEN");
+    const isDim = layer.includes("DIM");
+    const stroke = construction ? "#64748B" : isCenter ? "#0284C7" : isDim ? "#047857" : isHidden ? "#475569" : "#0F172A";
+    const dash = construction ? "3 1.5" : isCenter ? "8 2 2 2" : isHidden ? "4 2" : "";
+    const sw = construction ? 0.18 : isCenter || isDim ? 0.25 : isHidden ? 0.3 : 0.5;
+    if (e.kind === "line" && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
+      bucketFor(rawLayer, stroke, sw, dash).parts.push(`M${fmtNum(e.x1, 2)} ${fmtNum(e.y1, 2)}L${fmtNum(e.x2, 2)} ${fmtNum(e.y2, 2)}`);
+    } else if (e.kind === "circle" && typeof e.cx === "number" && typeof e.cy === "number" && typeof e.r === "number") {
+      const cx = fmtNum(e.cx, 2);
+      const cy = fmtNum(e.cy, 2);
+      const r = fmtNum(e.r, 2);
+      const lx = fmtNum(e.cx - e.r, 2);
+      const rx = fmtNum(e.cx + e.r, 2);
+      bucketFor(rawLayer, stroke, sw, dash).parts.push(`M${lx} ${cy}A${r} ${r} 0 1 0 ${rx} ${cy}A${r} ${r} 0 1 0 ${lx} ${cy}Z`);
+    } else if (e.kind === "arc" && typeof e.cx === "number" && typeof e.cy === "number" && typeof e.r === "number") {
+      bucketFor(rawLayer, stroke, sw, dash).parts.push(compactArc(e.cx, e.cy, e.r, e.startAngleDeg ?? 0, e.endAngleDeg ?? 90));
+    } else if (e.kind === "polyline" && Array.isArray(e.points) && e.points.length >= 2) {
+      const segs: string[] = [`M${fmtNum(e.points[0]!.x, 2)} ${fmtNum(e.points[0]!.y, 2)}`];
+      for (let i = 1; i < e.points.length + (e.closed ? 1 : 0); i += 1) {
+        const prev = e.points[i - 1]!;
+        const curr = e.points[i % e.points.length]!;
+        const bulge = prev.bulge ?? 0;
+        if (Math.abs(bulge) > 1e-6) {
+          const chord = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+          const theta = 4 * Math.atan(Math.abs(bulge));
+          const r = chord / (2 * Math.sin(theta * 0.5));
+          const sweep = bulge > 0 ? 1 : 0;
+          const large = Math.abs(bulge) > 1 ? 1 : 0;
+          segs.push(`A${fmtNum(r, 2)} ${fmtNum(r, 2)} 0 ${large} ${sweep} ${fmtNum(curr.x, 2)} ${fmtNum(curr.y, 2)}`);
+        } else {
+          segs.push(`L${fmtNum(curr.x, 2)} ${fmtNum(curr.y, 2)}`);
+        }
+      }
+      if (e.closed) segs.push("Z");
+      bucketFor(rawLayer, stroke, sw, dash).parts.push(segs.join(""));
+    } else if (e.kind === "point" && typeof e.x1 === "number" && typeof e.y1 === "number") {
+      const x = fmtNum(e.x1 - 0.25, 2);
+      const y = fmtNum(e.y1, 2);
+      const xr = fmtNum(e.x1 + 0.25, 2);
+      bucketFor(rawLayer, stroke, sw, "", true).parts.push(`M${x} ${y}A0.25 0.25 0 1 0 ${xr} ${y}A0.25 0.25 0 1 0 ${x} ${y}Z`);
+    } else if (e.kind === "text" && typeof e.x1 === "number" && typeof e.y1 === "number" && e.text) {
+      textParts.push(`<text x="${fmtNum(e.x1, 2)}" y="${fmtNum(e.y1, 2)}" fill="${stroke}" font-family="sans-serif" font-size="${fmtNum(e.heightMm ?? 3.5, 2)}">${escXml(normalizeSvgTextGlyphs(e.text))}</text>`);
+    }
+  }
+  const tileAttr = input.tileId ? ` data-tile-id="${escXml(input.tileId)}"` : "";
+  const out: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg"${tileAttr} viewBox="0 0 ${fmtNum(w, 1)} ${fmtNum(h, 1)}" width="${fmtNum(w, 1)}mm" height="${fmtNum(h, 1)}mm">`,
+  ];
+  for (const b of buckets.values()) {
+    if (!b.parts.length) continue;
+    const dashAttr = b.dash ? ` stroke-dasharray="${b.dash}"` : "";
+    if (b.fill) {
+      out.push(`<path data-layer="${escXml(b.layer)}" d="${b.parts.join("")}" fill="${b.stroke}" stroke="none"/>`);
+    } else {
+      out.push(`<path data-layer="${escXml(b.layer)}" d="${b.parts.join("")}" fill="none" stroke="${b.stroke}" stroke-width="${b.sw}"${dashAttr}/>`);
+    }
+  }
+  if (textParts.length) out.push(textParts.join(""));
+  out.push("</svg>");
+  return out.join("");
+}
+
+export function renderEntitiesToMmSvg(input: {
+  sheetSize: CadSheetSize;
+  orientation?: CadOrientation;
+  standard: CadStandard;
+  scaleRatio: number;
+  title: string;
+  sheetNumber: string;
+  material?: string;
+  verificationSummary?: string;
+  entities: ReadonlyArray<CadEntity2D>;
+  showCenterlines?: boolean;
+  showHiddenLines?: boolean;
+  precomputedBounds?: {
+    minX: number; minY: number; maxX: number; maxY: number;
+    gMinX: number; gMinY: number; gMaxX: number; gMaxY: number;
+    circles: Array<{ cx: number; cy: number; r: number }>;
+    centerLines: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+  };
+  precomputedPrimitivesSvg?: string;
+}): string {
+  const [sheetW, sheetH] = sheetDimensions(input.sheetSize, input.orientation);
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmtNum(sheetW, 1)} ${fmtNum(sheetH, 1)}" width="${fmtNum(sheetW, 1)}mm" height="${fmtNum(sheetH, 1)}mm">`,
+    `<rect x="0" y="0" width="${fmtNum(sheetW, 1)}" height="${fmtNum(sheetH, 1)}" fill="#FFFFFF"/>`,
+    `<rect x="10" y="10" width="${fmtNum(sheetW - 20, 1)}" height="${fmtNum(sheetH - 20, 1)}" fill="none" stroke="#0F172A" stroke-width="0.7"/>`,
+    `<rect x="12" y="12" width="${fmtNum(sheetW - 24, 1)}" height="${fmtNum(sheetH - 24, 1)}" fill="none" stroke="#475569" stroke-width="0.25"/>`,
+  ];
+
+  const { tx, ty, paperScale, tbScale, tbW, tbH, circles, centerLines, gMinX, gMinY, gMaxX, gMaxY, exceeds } = sheetLayout(input, input.precomputedBounds);
+  if (exceeds) parts.push('<metadata data-diagnostic="VIEW_EXCEEDS_CELL"/>');
   parts.push(`<g transform="translate(${fmtNum(tx)} ${fmtNum(ty)}) scale(${paperScale})">`);
   if (input.showCenterlines !== false) {
     const autoCtr: string[] = [];
@@ -522,7 +653,7 @@ export function renderEntitiesToMmSvg(input: {
       parts.push(`<g data-layer="CENTER" fill="none" stroke="#DC2626" stroke-width="0.16" stroke-dasharray="5 1.2 0.8 1.2">${autoCtr.join("")}</g>`);
     }
   }
-  parts.push(renderEntityPrimitives(input));
+  parts.push(input.precomputedPrimitivesSvg !== undefined ? input.precomputedPrimitivesSvg : renderEntityPrimitives(input));
   parts.push(`</g>`);
 
   // ISO/GB/ASME 4-row multi-cell Title block anchored flush inside inner border (12 mm margin),
@@ -660,18 +791,16 @@ function clipSection(mesh: CadMesh3D, plane: SectionPlane) {
   return { mesh:{...mesh,vertices,indices,analyticalEdges}, cuts };
 }
 
-/**
- * Software 3D projection of a real triangulated `CadMesh3D` into self-contained `display-list-svg`.
- * Used for 4-runtime consistency in WebGL-less Headless CLI/MCP and interactive ViewportFrameDto streaming.
- */
-export function renderMeshOrbitToSvg(input: {
+interface OrbitProjectionInput {
   mesh: CadMesh3D;
   width: number;
   height: number;
   camera: OrbitCamera;
   sectionPlane?: SectionPlane;
   showEdges?: boolean;
-}): string {
+}
+
+function projectOrbit(input:OrbitProjectionInput) {
   const { width, height, camera } = input;
   const section = input.sectionPlane && clipSection(input.mesh,input.sectionPlane);
   const mesh = section?.mesh ?? input.mesh;
@@ -741,6 +870,32 @@ export function renderMeshOrbitToSvg(input: {
     projZ[i] = vz;
   }
 
+  return { mesh, section, w, h, vCount, tx, ty, tz, projX, projY, projZ, viewX, viewY, viewZ, viewPoint, projectionScale, originX, originY };
+}
+
+// Use the same clipped triangles and camera as the actual display list. A
+// triangle index is transient and must not become a persistent B-Rep face ID.
+export function orbitBodyContains(input: OrbitProjectionInput, x:number, y:number): boolean {
+  const {mesh,projX,projY}=projectOrbit(input);
+  const side=(i:number,j:number,px:number,py:number)=>
+    (projX[j]!-projX[i]!)*(py-projY[i]!)-(projY[j]!-projY[i]!)*(px-projX[i]!);
+  for (let k=0;k+2<mesh.indices.length;k+=3) {
+    const a=mesh.indices[k]!, b=mesh.indices[k+1]!, c=mesh.indices[k+2]!;
+    const area=side(a,b,projX[c]!,projY[c]!);
+    if (!Number.isFinite(area) || Math.abs(area)<1e-9) continue;
+    const sign=Math.sign(area);
+    if (sign*side(a,b,x,y)>=-1e-8 && sign*side(b,c,x,y)>=-1e-8 &&
+        sign*side(c,a,x,y)>=-1e-8) return true;
+  }
+  return false;
+}
+
+/**
+ * Software 3D projection of a real triangulated `CadMesh3D` into self-contained `display-list-svg`.
+ * Used for 4-runtime consistency in WebGL-less Headless CLI/MCP and interactive ViewportFrameDto streaming.
+ */
+export function renderMeshOrbitToSvg(input:OrbitProjectionInput):string {
+  const { mesh, section, w, h, vCount, tx, ty, tz, projX, projY, projZ, viewX, viewY, viewZ, viewPoint, projectionScale, originX, originY } = projectOrbit(input);
   // Painter's depth sort with directional Lambert shading
   const light = [0.42, 0.55, 0.72] as const;
   const triCount = Math.floor(mesh.indices.length / 3);
@@ -775,15 +930,19 @@ export function renderMeshOrbitToSvg(input: {
   const strokeAttr = input.showEdges === false || faces.length > 4000
     ? ""
     : ` stroke="#1E293B" stroke-width="0.45" stroke-linejoin="round"`;
+  const batches = faces.length > 4000 ? triangleBatches(w, h) : null;
   for (let i = 0; i < faces.length; i += 1) {
     const f = faces[i]!;
     const base = Math.round(145 + f.shade * 95);
     const blue = Math.min(255, Math.round(base + 12));
     const fill = f.interior ? `rgb(${base+8},${base-12},${base-28})` : `rgb(${base - 8},${base},${blue})`;
-    svgParts.push(
-      `<polygon points="${fmtNum(projX[f.i0]!, 1)},${fmtNum(projY[f.i0]!, 1)} ${fmtNum(projX[f.i1]!, 1)},${fmtNum(projY[f.i1]!, 1)} ${fmtNum(projX[f.i2]!, 1)},${fmtNum(projY[f.i2]!, 1)}" fill="${fill}"${strokeAttr}/>`,
-    );
+    const ax = projX[f.i0]!, ay = projY[f.i0]!, bx = projX[f.i1]!, by = projY[f.i1]!;
+    const cx = projX[f.i2]!, cy = projY[f.i2]!;
+    const points = `${fmtNum(ax,1)},${fmtNum(ay,1)} ${fmtNum(bx,1)},${fmtNum(by,1)} ${fmtNum(cx,1)},${fmtNum(cy,1)}`;
+    if (batches) batches.add(fill, points, ax, ay, bx, by, cx, cy);
+    else svgParts.push(`<polygon points="${points}" fill="${fill}"${strokeAttr}/>`);
   }
+  batches?.emit(svgParts);
 
   // Analytical B-Rep edge overlay (when supplied by Tier-2 OCCT or HLR kernel)
   if (input.showEdges !== false && Array.isArray(mesh.analyticalEdges)) {

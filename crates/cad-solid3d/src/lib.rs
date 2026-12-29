@@ -3,6 +3,7 @@
 //! 3D CSG booleans (`Union`/`Subtract`/`Intersect`), section slicing, exact mass
 //! properties, and real `.stl`, `.3mf` (`mitcad-3mf`), and `.obj` exporters.
 
+mod perforated;
 pub mod builders;
 pub mod csg;
 pub mod exporters;
@@ -17,7 +18,8 @@ pub use builders::{
 };
 pub use csg::{CsgOp, csg_boolean};
 pub use exporters::{
-    export_3mf_bytes, export_obj_string, export_stl_ascii, export_stl_binary, pack_mesh_binary,
+    export_3mf_bytes, export_obj_string, export_stl_ascii, export_stl_binary,
+    export_stl_binary_parts, pack_mesh_binary,
 };
 pub use mesh::{SolidMesh, SolidMetrics, compute_metrics, weld_triangles};
 

@@ -1,3 +1,5 @@
+import { unpackSource } from "./source-code.js";
+import { authoredRoots } from "./document-roots.js";
 import { resolveNodeMesh } from "./wasm-bridge.js";
 import type { DomainLintContribution, DomainLintFinding } from "@biubiu/plugin-sdk";
 import { detectTier2Promotion, verifyCadDocument } from "@heybiubiu/cad-dsl";
@@ -9,6 +11,7 @@ interface WalkNode {
   id: string;
   type: string;
   nodeType?: string;
+  sourceCode?: string;
   pluginId?: string;
   width?: number;
   height?: number;
@@ -27,15 +30,7 @@ function collectNodes(doc: unknown): WalkNode[] {
       if (Array.isArray(n.children)) walk(n.children);
     }
   };
-  const root = doc && typeof doc === "object" ? (doc as { pages?: unknown[]; children?: unknown[] }) : {};
-  if (Array.isArray(root.pages)) {
-    for (const p of root.pages) {
-      if (p && typeof p === "object" && Array.isArray((p as { children?: unknown[] }).children)) {
-        walk((p as { children: unknown[] }).children);
-      }
-    }
-  }
-  if (Array.isArray(root.children)) walk(root.children);
+  for (const roots of authoredRoots(doc)) walk(roots);
   return out;
 }
 
@@ -106,7 +101,7 @@ export const cadLint: DomainLintContribution = {
       }
 
       if (n.nodeType === "cad_solid_view") {
-        const mesh = (props.features === undefined ? props.mesh ?? props.metrics : resolveNodeMesh(props)) as CadMesh3D | undefined;
+        const mesh = (props.features === undefined && props.assembly===undefined ? props.mesh ?? props.metrics : resolveNodeMesh(props)) as CadMesh3D | undefined;
         if (mesh) {
           if (!mesh.isWatertight) {
             findings.push({
@@ -127,7 +122,7 @@ export const cadLint: DomainLintContribution = {
         }
         if (Array.isArray(props.features) && props.features.length > 0) {
           const promo = detectTier2Promotion({ features: props.features });
-          if (promo.required && !tier2Status.available) {
+          if (promo.required && !tier2Status.available && !mesh?.exactRecipe) {
             findings.push({
               rule: "cad-tier2-required",
               severity: "warn",
@@ -139,9 +134,12 @@ export const cadLint: DomainLintContribution = {
       }
 
       // Run full 3-layer @heybiubiu/cad-dsl verification gate when JSON source AST is attached
-      if (typeof props.sourceCode === "string" && props.sourceCode.trim().startsWith("{")) {
+      const source = n.sourceCode ?? props.sourceCode;
+      if (typeof source === "string") {
         try {
-          const parsedAst = JSON.parse(props.sourceCode) as Record<string, unknown>;
+          const raw = unpackSource(source);
+          if (!raw.trimStart().startsWith("{")) continue;
+          const parsedAst = JSON.parse(raw) as Record<string, unknown>;
           if (parsedAst && parsedAst.schemaVersion === 1) {
             const report = verifyCadDocument(parsedAst, { autoHeal: false });
             for (const issue of report.issues) {
@@ -154,7 +152,7 @@ export const cadLint: DomainLintContribution = {
             }
           }
         } catch {
-          // Non-JSON DSL text is parsed by cad_eval, not JSON.parse
+          findings.push({ rule:"CAD_SOURCE_INVALID", severity:"error", nodeId:n.id, message:tCad("lint.source_invalid") });
         }
       }
     }
