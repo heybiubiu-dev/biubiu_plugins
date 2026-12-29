@@ -1,0 +1,45 @@
+{
+  "id": "01_fully_constrained_bracket",
+  "description": "Closed right-angle mechanical bracket profile: fixed origin, horizontal base, vertical flange, fixed wall thickness, fully constrained (DOF = 0).",
+  "unit": "mm",
+  "expectedStatus": "fully_constrained",
+  "expectedDof": 0,
+  "toleranceMm": 1e-6,
+  "points": [
+    { "id": "p0", "x": 0.0, "y": 0.0 },
+    { "id": "p1", "x": 81.2, "y": 0.4 },
+    { "id": "p2", "x": 79.5, "y": 9.3 },
+    { "id": "p3", "x": 10.6, "y": 10.8 },
+    { "id": "p4", "x": 9.4, "y": 51.1 },
+    { "id": "p5", "x": 0.3, "y": 49.2 }
+  ],
+  "lines": [
+    { "id": "l_base", "start": "p0", "end": "p1" },
+    { "id": "l_toe", "start": "p1", "end": "p2" },
+    { "id": "l_inner_h", "start": "p2", "end": "p3" },
+    { "id": "l_inner_v", "start": "p3", "end": "p4" },
+    { "id": "l_top", "start": "p4", "end": "p5" },
+    { "id": "l_back", "start": "p5", "end": "p0" }
+  ],
+  "constraints": [
+    { "id": "c_fix_p0", "kind": "fixed", "point": "p0", "x": 0, "y": 0 },
+    { "id": "c_h_base", "kind": "horizontal", "line": "l_base" },
+    { "id": "c_v_toe", "kind": "vertical", "line": "l_toe" },
+    { "id": "c_h_inner", "kind": "horizontal", "line": "l_inner_h" },
+    { "id": "c_v_inner", "kind": "vertical", "line": "l_inner_v" },
+    { "id": "c_h_top", "kind": "horizontal", "line": "l_top" },
+    { "id": "c_v_back", "kind": "vertical", "line": "l_back" },
+    { "id": "c_len_base", "kind": "distance", "a": "p0", "b": "p1", "value": 80 },
+    { "id": "c_len_toe", "kind": "distance", "a": "p1", "b": "p2", "value": 10 },
+    { "id": "c_len_back", "kind": "distance", "a": "p5", "b": "p0", "value": 50 },
+    { "id": "c_eq_wall", "kind": "equal", "lineA": "l_toe", "lineB": "l_top" }
+  ],
+  "expectedPoints": {
+    "p0": [0, 0],
+    "p1": [80, 0],
+    "p2": [80, 10],
+    "p3": [10, 10],
+    "p4": [10, 50],
+    "p5": [0, 50]
+  }
+}

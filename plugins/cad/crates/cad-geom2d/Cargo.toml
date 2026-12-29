@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "cad-geom2d"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[dependencies]
+mitcad-geom2d.workspace = true
+mitcad-drafting.workspace = true
+mitcad-vec3.workspace = true
+rstar.workspace = true
+cavalier_contours.workspace = true
+i_overlay.workspace = true
+serde.workspace = true
+serde_json.workspace = true

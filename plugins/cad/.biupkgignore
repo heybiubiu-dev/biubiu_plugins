@@ -1,0 +1,27 @@
+# Exclude non-runtime sources, fixtures, build artifacts, and Tier-2 LGPL payloads from the main MIT .biupkg
+.git/
+.gitignore
+.biupkgignore
+.temp/
+node_modules/
+target/
+crates/
+fixtures/
+scripts/
+docs/
+Cargo.toml
+Cargo.lock
+deny.toml
+pnpm-workspace.yaml
+pnpm-lock.yaml
+tsconfig.base.json
+packages/cad-brep-occt/
+packages/cad-dsl/
+*.biupkg
+*.biupkg.sha256
+*.test.ts
+*.test.js
+*.test.mjs
+*.spec.ts
+*.tsbuildinfo
+*.log

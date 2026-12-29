@@ -1,0 +1,1459 @@
+manifestVersion: "1.0"
+kind: "worker-plugin"
+id: "heybiubiu.cad"
+name: "Biubiu CAD Studio"
+version: "0.1.0"
+author: "heybiubiu-dev"
+license: "MIT"
+domain: "CAD & Mechanical Engineering"
+description: "Precision 2D DWG/DXF engineering drafting, clean-room SHX strokes, nonlinear 2D sketch constraint solver, watertight 3D CSG solids, HLR 3-view projections, GD&T annotations, and optional lazy Tier-2 OCCT B-Rep/STEP."
+detailDoc: "docs/DETAIL.md"
+previewImage: "docs/preview.svg"
+planning:
+  deliverables:
+    - "Precision millimeter 2D CAD sheets with DWG/DXF round-trip, SHX strokes, GD&T frames, and HLR 3-view projections"
+    - "Constrained 2D sketches with nonlinear DOF diagnostics and arc-preserving offsets"
+    - "Watertight 3D CSG solids with volume/area/centroid metrics and STL/3MF/STEP export"
+  limitations:
+    - "Does not replace licensed PE/structural stamp review for safety-critical manufacturing or construction."
+    - "Exact rolling-ball Fillet, Chamfer, Shell, and STEP/IGES solid B-Rep require the optional separate LGPL-2.1+OCCT-Exception Tier-2 module."
+  requires:
+    - "Specify material thickness, dimensional tolerances, and projection standard (ISO, GB, or ASME) for production drawings."
+configSchema:
+  - id: "cad-defaults"
+    title: "CAD Drafting Defaults"
+    fields:
+      - key: "defaultStandard"
+        label: "Drawing Standard"
+        kind: "select"
+        defaultValue: "ISO"
+        options:
+          - value: "ISO"
+            label: "ISO (First Angle)"
+          - value: "GB"
+            label: "GB/T (China National)"
+          - value: "ASME"
+            label: "ASME Y14.5 (Third Angle)"
+      - key: "defaultUnit"
+        label: "Default Unit"
+        kind: "select"
+        defaultValue: "mm"
+        options:
+          - value: "mm"
+            label: "Millimeters (mm)"
+          - value: "cm"
+            label: "Centimeters (cm)"
+          - value: "m"
+            label: "Meters (m)"
+          - value: "in"
+            label: "Inches (in)"
+      - key: "defaultScaleRatio"
+        label: "Default Scale Ratio"
+        kind: "select"
+        defaultValue: "1"
+        options:
+          - value: "1"
+            label: "1:1 Full Scale"
+          - value: "2"
+            label: "1:2 Detail"
+          - value: "5"
+            label: "1:5 Assembly"
+          - value: "10"
+            label: "1:10 Layout"
+          - value: "20"
+            label: "1:20 Sub-Assembly"
+          - value: "50"
+            label: "1:50 Plan"
+          - value: "100"
+            label: "1:100 Site"
+      - key: "tier2AutoPrompt"
+        label: "Prompt for Optional Tier-2 OCCT B-Rep"
+        kind: "boolean"
+        defaultValue: true
+main: "dist/worker.js"
+capabilities:
+  requires:
+    - id: "host.viewport"
+      major: 1
+      minMinor: 0
+permissions:
+  - "canvas:read"
+  - "canvas:write-own-nodes"
+  - "project:read-tokens"
+  - "export:write-file"
+  - "host:measure-text"
+  - "host:companion"
+canvasBase:
+  units:
+    supported: ["mm", "cm", "m", "in"]
+    defaultUnit: "mm"
+    defaultScaleRatio: 1
+    scalePresets: [1, 2, 5, 10, 20, 50, 100]
+    grid:
+      majorStep: 100
+      minorSubdivisions: 10
+      snapModes: ["grid", "endpoint", "midpoint", "center", "quadrant", "intersection", "perpendicular", "tangent", "orthogonal"]
+  pagePresets:
+    - id: "iso-a4-land"
+      label: "ISO A4 Landscape (297×210 mm)"
+      width: 297
+      height: 210
+      unit: "mm"
+    - id: "iso-a3-land"
+      label: "ISO A3 Landscape (420×297 mm)"
+      width: 420
+      height: 297
+      unit: "mm"
+    - id: "iso-a2-land"
+      label: "ISO A2 Landscape (594×420 mm)"
+      width: 594
+      height: 420
+      unit: "mm"
+    - id: "iso-a1-land"
+      label: "ISO A1 Landscape (841×594 mm)"
+      width: 841
+      height: 594
+      unit: "mm"
+    - id: "iso-a0-land"
+      label: "ISO A0 Landscape (1189×841 mm)"
+      width: 1189
+      height: 841
+      unit: "mm"
+  toolsEntry: "tools"
+  toolIds: ["cad-line", "cad-polyline", "cad-arc", "cad-circle", "cad-dim", "cad-constrain", "cad-orbit-3d"]
+  snapProviderIds: ["cad-osnap-provider"]
+  snapSearchRadius: 14
+  dashboardIntents:
+    - id: "cad-mechanical-sheet"
+      matchTerms: ["CAD", "CAD drawing", "engineering drawing", "technical drawing", "GD&T", "three-view", "3-view", "orthographic", "parametric sketch", "2d sketch", "constrained sketch", "section view", "title block", "BOM", "工程图", "工程图纸", "机械图纸", "机械制图", "三视图", "零件图", "参数化草图", "2D草图", "2D 草图", "全约束", "约束草图", "公差", "形位公差", "剖视图", "圆角矩形", "安装板", "製図", "三面図"]
+      label: "Mechanical 3-View Sheet"
+      icon: "compass"
+      pagePresetId: "iso-a3-land"
+      prompt: "Create an ISO A3 millimeter mechanical engineering drawing sheet for a machined mounting bracket with constrained base sketch, watertight 3D CSG solid, HLR front/top/right/isometric projections, associative dimensions, GD&T flatness/perpendicularity callouts, and title block"
+    - id: "cad-3d-part"
+      matchTerms: ["3D CAD", "CSG solid", "STL", "3MF", "STEP", "parametric part", "bracket", "flange", "revolve", "extrude", "loft", "sweep", "boolean subtract", "mounting plate", "stepped shaft", "motor mount", "cooling plate", "三维建模", "参数化零件", "实体模型", "法兰", "法兰盘", "长方体零件", "通孔", "布尔减法", "布尔运算", "旋转体", "阶梯轴", "冷却板", "电机安装座", "安装座", "支架", "放样", "扫掠", "拉伸", "阵列", "工作平面"]
+      label: "Parametric 3D Solid"
+      icon: "box"
+      pagePresetId: "iso-a3-land"
+      prompt: "Build a parametric watertight 3D solid flange in millimeters using CSG boolean operations, circular bolt-hole pattern, exact volume and surface area metrics, interactive 3D orbit view, and STL/3MF export readiness"
+    - id: "cad-dwg-import"
+      matchTerms: ["DWG", "DXF", "AutoCAD", "SHX", "import cad", "图纸导入", "CAD导入"]
+      label: "DWG / DXF Import & Audit"
+      icon: "file-input"
+      pagePresetId: "iso-a2-land"
+      prompt: "Import a DWG or DXF engineering drawing into millimeter CAD layers, decode clean-room SHX text strokes, emit structured diagnostics for unsupported entities, run rule checks, and prepare CMYK/Spot vector PDF/X-4 output"
+elements:
+  - nodeType: "cad_sheet"
+    displayName: "CAD Drawing Sheet"
+    icon: "file-spreadsheet"
+    computeTier: "heavy"
+    defaultProps:
+      title: "Part Drawing"
+      sheetSize: "A3"
+      orientation: "landscape"
+      standard: "ISO"
+      scaleRatio: 1
+      units: "mm"
+      ctbProfile: "monochrome-cmyk"
+      showHiddenLines: true
+      showCenterlines: true
+    inspectorSchema:
+      - id: "sheet-meta"
+        title: "Sheet & Standard"
+        fields:
+          - key: "title"
+            label: "Drawing Title"
+            kind: "text"
+          - key: "sheetNumber"
+            label: "Drawing Number"
+            kind: "text"
+          - key: "sheetSize"
+            label: "Sheet Size"
+            kind: "select"
+            defaultValue: "A3"
+            options:
+              - value: "A4"
+                label: "ISO A4 (297×210 mm)"
+              - value: "A3"
+                label: "ISO A3 (420×297 mm)"
+              - value: "A2"
+                label: "ISO A2 (594×420 mm)"
+              - value: "A1"
+                label: "ISO A1 (841×594 mm)"
+              - value: "A0"
+                label: "ISO A0 (1189×841 mm)"
+          - key: "orientation"
+            label: "Orientation"
+            kind: "select"
+            defaultValue: "landscape"
+            options:
+              - value: "landscape"
+                label: "Landscape"
+              - value: "portrait"
+                label: "Portrait"
+          - key: "standard"
+            label: "Projection Standard"
+            kind: "select"
+            defaultValue: "ISO"
+            options:
+              - value: "ISO"
+                label: "ISO First Angle"
+              - value: "GB"
+                label: "GB/T China"
+              - value: "ASME"
+                label: "ASME Third Angle"
+          - key: "scaleRatio"
+            label: "Scale Ratio"
+            kind: "number"
+            min: 0.1
+            max: 1000
+            step: 1
+            defaultValue: 1
+          - key: "showHiddenLines"
+            label: "Show Hidden Lines"
+            kind: "boolean"
+            defaultValue: true
+          - key: "showCenterlines"
+            label: "Show Centerlines"
+            kind: "boolean"
+            defaultValue: true
+  - nodeType: "cad_sketch"
+    displayName: "Constrained 2D Sketch"
+    icon: "pen-tool"
+    defaultProps:
+      name: "Base Sketch"
+      units: "mm"
+      dofStatus: "under_constrained"
+      offsetMm: 0
+    inspectorSchema:
+      - id: "sketch-props"
+        title: "Sketch Solver"
+        fields:
+          - key: "name"
+            label: "Sketch Name"
+            kind: "text"
+          - key: "units"
+            label: "Units"
+            kind: "select"
+            defaultValue: "mm"
+            options:
+              - value: "mm"
+                label: "mm"
+              - value: "cm"
+                label: "cm"
+              - value: "m"
+                label: "m"
+              - value: "in"
+                label: "in"
+          - key: "offsetMm"
+            label: "Profile Offset"
+            kind: "length"
+            min: -500
+            max: 500
+            step: 0.5
+            unitSuffix: "mm"
+            defaultValue: 0
+          - key: "dofStatus"
+            label: "Constraint Status"
+            kind: "select"
+            defaultValue: "under_constrained"
+            options:
+              - value: "fully_constrained"
+                label: "Fully Constrained"
+              - value: "under_constrained"
+                label: "Under Constrained"
+              - value: "over_constrained"
+                label: "Over Constrained"
+  - nodeType: "cad_solid_view"
+    displayName: "3D CAD Solid View"
+    icon: "box"
+    computeTier: "heavy"
+    defaultProps:
+      name: "Solid Part"
+      units: "mm"
+      viewMode: "iso"
+      projection: "perspective"
+      showEdges: true
+      tierPreference: "auto"
+    inspectorSchema:
+      - id: "solid-view"
+        title: "3D Solid & View"
+        fields:
+          - key: "name"
+            label: "Part Name"
+            kind: "text"
+          - key: "viewMode"
+            label: "Camera Preset"
+            kind: "select"
+            defaultValue: "iso"
+            options:
+              - value: "iso"
+                label: "Isometric"
+              - value: "front"
+                label: "Front"
+              - value: "top"
+                label: "Top"
+              - value: "right"
+                label: "Right"
+              - value: "left"
+                label: "Left"
+              - value: "back"
+                label: "Back"
+              - value: "bottom"
+                label: "Bottom"
+              - value: "section"
+                label: "Section A-A"
+          - key: "projection"
+            label: "Projection"
+            kind: "select"
+            defaultValue: "perspective"
+            options:
+              - value: "perspective"
+                label: "Perspective"
+              - value: "orthographic"
+                label: "Orthographic"
+          - key: "showEdges"
+            label: "Overlay HLR Edges"
+            kind: "boolean"
+            defaultValue: true
+          - key: "tierPreference"
+            label: "Kernel Tier"
+            kind: "select"
+            defaultValue: "auto"
+            options:
+              - value: "auto"
+                label: "Auto (Tier-1 Fast / Tier-2 Exact)"
+              - value: "tier1-mit"
+                label: "Tier-1 MIT Only"
+              - value: "tier2-occt"
+                label: "Tier-2 OCCT B-Rep"
+libraries:
+  - "libraries/title-blocks.lib.json"
+  - "libraries/gdt-symbols.lib.json"
+ai:
+  skillsDir: "skills"
+  lintEntry: "lint"
+  rubricPath: "quality/rubric.json"
+  lintRulesPath: "quality/lint-rules.json"
+  mcpTools:
+    - name: "cad_eval"
+      description: "Evaluate parametric CAD from either sourceCode or ast, normalizing lengths to millimeters: solve 2D constraints, compile geometry, project HLR 3-view sheet, and run 3-layer verification."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        definitions:
+          dslId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+          scalar: { anyOf: [{ type: number }, { type: string, pattern: '\S' }] }
+          xyz: { type: object, required: [x, y, z], properties: { x: { type: number }, y: { type: number }, z: { type: number } } }
+          plane:
+            anyOf:
+              - enum: [XY, XZ, YZ]
+              - type: object
+                required: [origin, normal, xAxis]
+                properties:
+                  origin: { $ref: "#/definitions/xyz" }
+                  normal: { $ref: "#/definitions/xyz" }
+                  xAxis: { $ref: "#/definitions/xyz" }
+          variable:
+            type: object
+            required: [value]
+            properties:
+              value: { anyOf: [{ $ref: "#/definitions/scalar" }, { type: boolean }] }
+              unit: { enum: [mm, cm, m, in, deg, rad, count] }
+              min: { type: number }
+              max: { type: number }
+              description: { type: string }
+              i18nKey: { type: string }
+          point: { type: object, properties: { x: { $ref: "#/definitions/scalar" }, y: { $ref: "#/definitions/scalar" }, bulge: { $ref: "#/definitions/scalar" } } }
+          evalFeatureNode:
+            type: object
+            properties:
+              id: { $ref: "#/definitions/dslId" }
+              dependsOn: { type: array, items: { $ref: "#/definitions/dslId" } }
+              targetFeatureId: { $ref: "#/definitions/dslId" }
+              toolFeatureIds: { type: array, minItems: 1, items: { $ref: "#/definitions/dslId" } }
+              sketchId: { $ref: "#/definitions/dslId" }
+              pathSketchId: { $ref: "#/definitions/dslId" }
+              profileIds: { type: array, items: { $ref: "#/definitions/dslId" } }
+              suppressed: { type: boolean }
+              kind: { enum: [extrude, revolve, sweep, loft, boolean, pattern_linear, pattern_circular, mirror, section_cut, fillet, chamfer, shell, draft, import_step, export_step, import_iges, export_iges, box, cone, cylinder, sphere, translate, rotate, union, subtract, intersect, linearPattern, linear_pattern, circularPattern, circular_pattern, mesh] }
+              op: { enum: [extrude, revolve, sweep, loft, boolean, pattern_linear, pattern_circular, mirror, section_cut, fillet, chamfer, shell, draft, import_step, export_step, import_iges, export_iges, box, cone, cylinder, sphere, translate, rotate, union, subtract, intersect, linearPattern, linear_pattern, circularPattern, circular_pattern, mesh] }
+              precision: { enum: [csg_fast, brep_exact] }
+              booleanOp: { enum: [union, subtract, intersect] }
+              operation: { enum: [union, subtract, intersect] }
+              schema: { enum: [AP203, AP214, AP242] }
+              plane: { $ref: "#/definitions/plane" }
+              label: { type: string }
+              edgeSelector: { type: string }
+              faceSelector: { type: string }
+              filePath: { type: string }
+              width: { $ref: "#/definitions/scalar" }
+              height: { $ref: "#/definitions/scalar" }
+              depth: { $ref: "#/definitions/scalar" }
+              rTop: { $ref: "#/definitions/scalar" }
+              rBottom: { $ref: "#/definitions/scalar" }
+              r_top: { $ref: "#/definitions/scalar" }
+              r_bottom: { $ref: "#/definitions/scalar" }
+              segments: { $ref: "#/definitions/scalar" }
+              angleDeg: { $ref: "#/definitions/scalar" }
+              angle: { $ref: "#/definitions/scalar" }
+              angle_deg: { $ref: "#/definitions/scalar" }
+              totalAngleDeg: { $ref: "#/definitions/scalar" }
+              total_angle_deg: { $ref: "#/definitions/scalar" }
+              thickness: { $ref: "#/definitions/scalar" }
+              radius: { $ref: "#/definitions/scalar" }
+              bendRadius: { $ref: "#/definitions/scalar" }
+              distance: { $ref: "#/definitions/scalar" }
+              count: { $ref: "#/definitions/scalar" }
+              spacing: { $ref: "#/definitions/scalar" }
+              z0: { $ref: "#/definitions/scalar" }
+              divsU: { $ref: "#/definitions/scalar" }
+              divsV: { $ref: "#/definitions/scalar" }
+              divs_u: { $ref: "#/definitions/scalar" }
+              divs_v: { $ref: "#/definitions/scalar" }
+              center: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              offset: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              step: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              axis: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              dir: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              direction: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              planePoint: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              planeNormal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              plane_point: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              plane_normal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              normal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              target: { $ref: "#/definitions/evalFeatureNode" }
+              a: { $ref: "#/definitions/evalFeatureNode" }
+              b: { $ref: "#/definitions/evalFeatureNode" }
+          sketchEntityNode:
+            type: object
+            properties:
+              id: { $ref: "#/definitions/dslId" }
+              kind: { enum: [point, line, rect, arc, circle, ellipse, polyline, spline, text] }
+              layer: { type: string }
+              content: { type: string }
+              width: { $ref: "#/definitions/scalar" }
+              height: { $ref: "#/definitions/scalar" }
+              radius: { $ref: "#/definitions/scalar" }
+              cornerRadius: { $ref: "#/definitions/scalar" }
+              startAngleDeg: { $ref: "#/definitions/scalar" }
+              endAngleDeg: { $ref: "#/definitions/scalar" }
+              heightMm: { $ref: "#/definitions/scalar" }
+              rotationDeg: { $ref: "#/definitions/scalar" }
+              degree: { $ref: "#/definitions/scalar" }
+              rx: { $ref: "#/definitions/scalar" }
+              ry: { $ref: "#/definitions/scalar" }
+              p: { $ref: "#/definitions/point" }
+              start: { $ref: "#/definitions/point" }
+              end: { $ref: "#/definitions/point" }
+              origin: { $ref: "#/definitions/point" }
+              position: { $ref: "#/definitions/point" }
+              center: { $ref: "#/definitions/point" }
+              vertices: { type: array, items: { $ref: "#/definitions/point" } }
+              controlPoints: { type: array, items: { $ref: "#/definitions/point" } }
+              construction: { type: boolean }
+              closed: { type: boolean }
+        not: { anyOf: [{ required: ["ast", "sourceCode"] }, { required: ["ast", "patch"] }, { required: ["sourceCode", "patch"] }] }
+        anyOf:
+          - required: ["ast"]
+          - required: ["sourceCode"]
+          - required: ["patch", "nodeId"]
+        properties:
+          ast:
+            type: object
+            properties:
+              schemaVersion: { const: 1 }
+              id: { type: string }
+              title: { type: string }
+              unit: { enum: [mm, cm, m, in] }
+              standard: { enum: [ISO, GB, ASME] }
+              variables:
+                type: object
+                propertyNames: { pattern: '^[A-Za-z_][A-Za-z0-9_]*$' }
+                additionalProperties: { $ref: "#/definitions/variable" }
+              features:
+                type: array
+                items: { $ref: "#/definitions/evalFeatureNode" }
+              solidMetrics:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    featureId: { type: string }
+                    volumeMm3: { type: number }
+                    areaMm2: { type: number }
+                    nonManifoldEdges: { type: number }
+                    boundaryEdges: { type: number }
+                    minThicknessMm: { type: number }
+                    bboxMinMm: { $ref: "#/definitions/xyz" }
+                    bboxMaxMm: { $ref: "#/definitions/xyz" }
+                    isWatertight: { type: boolean }
+              layers:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    colorToken: { type: string }
+                    colorHex: { type: string }
+                    spotColor: { type: string }
+                    lineType: { enum: [continuous, dashed, center, phantom, hidden] }
+                    lineWeightMm: { type: number, minimum: 0 }
+                    id: { $ref: "#/definitions/dslId" }
+                    visible: { type: boolean }
+                    locked: { type: boolean }
+                    printable: { type: boolean }
+              sketches:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    plane: { $ref: "#/definitions/plane" }
+                    layer: { type: string }
+                    offsetMm: { $ref: "#/definitions/scalar" }
+                    dofCount: { type: number }
+                    residualMm: { type: number }
+                    dofStatus: { enum: [fully_constrained, under_constrained, over_constrained, unknown] }
+                    id: { $ref: "#/definitions/dslId" }
+                    constraints:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          id: { $ref: "#/definitions/dslId" }
+                          kind: { enum: [coincident, horizontal, vertical, parallel, perpendicular, tangent, concentric, equal, distance, angle, symmetric, fixed, radius, diameter] }
+                          value: { $ref: "#/definitions/scalar" }
+                          valueDeg: { $ref: "#/definitions/scalar" }
+                          refs: { type: array, items: { $ref: "#/definitions/dslId" } }
+                          axisRef: { $ref: "#/definitions/dslId" }
+                    expectedClosed: { type: boolean }
+                    entities:
+                      type: array
+                      items: { $ref: "#/definitions/sketchEntityNode" }
+              blocks:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    entities:
+                      type: array
+                      items: { $ref: "#/definitions/sketchEntityNode" }
+              sheets:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    size: { enum: [A0, A1, A2, A3, A4] }
+                    orientation: { enum: [landscape, portrait] }
+                    projection: { enum: [first_angle, third_angle] }
+                    standard: { enum: [ISO, GB, ASME] }
+                    scale: { $ref: "#/definitions/scalar" }
+                    titleBlock:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        title: { type: string }
+                        partNumber: { type: string }
+                        revision: { type: string }
+                        author: { type: string }
+                        scaleText: { type: string }
+                        material: { type: string }
+                        date: { type: string }
+                        standard: { enum: [ISO, GB, ASME] }
+                        projection: { enum: [first_angle, third_angle] }
+                        unit: { enum: [mm, cm, m, in] }
+                        sheetIndex: { type: number }
+                        sheetCount: { type: number }
+                        bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
+                        customFields: { type: object, additionalProperties: { type: string } }
+                    id: { $ref: "#/definitions/dslId" }
+                    showHiddenLines: { type: boolean }
+                    showCenterlines: { type: boolean }
+                    showCenterLines: { type: boolean }
+                    views:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
+                          kind: { enum: [front, back, top, bottom, left, right, iso, section] }
+                          scale: { $ref: "#/definitions/scalar" }
+                          sectionLabel: { type: string }
+                          label: { type: string }
+                          sectionPlane:
+                            type: object
+                            required: [point, normal]
+                            properties:
+                              point: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                              normal: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                          originMm: { type: object, description: "View center (cx, cy) in sheet mm; omit for automatic 2x2 grid placement.", properties: { x: { type: number }, y: { type: number } } }
+                          bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
+                          sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
+                          showHiddenLines: { type: boolean }
+                          showCenterlines: { type: boolean }
+                          showCenterLines: { type: boolean }
+              dimensions:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind: { enum: [linear, aligned, radius, diameter, angular, ordinate] }
+                    axis: { enum: [x, y] }
+                    standard: { enum: [ISO, GB, ASME] }
+                    layer: { type: string }
+                    textOverride: { type: string }
+                    rotationDeg: { $ref: "#/definitions/scalar" }
+                    value: { $ref: "#/definitions/scalar" }
+                    textHeightMm: { $ref: "#/definitions/scalar" }
+                    anchorPoints: { type: array, items: { $ref: "#/definitions/point" } }
+                    leaderPoints: { type: array, items: { $ref: "#/definitions/point" } }
+                    textPos: { $ref: "#/definitions/point" }
+                    tolerance: { type: object, properties: { plusMm: { type: number }, minusMm: { type: number }, fitClass: { type: string } } }
+                    id: { $ref: "#/definitions/dslId" }
+                    sheetId: { $ref: "#/definitions/dslId" }
+                    viewId: { $ref: "#/definitions/dslId" }
+              turningCircles:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    center: { $ref: "#/definitions/point" }
+                    diameterMm: { $ref: "#/definitions/scalar" }
+                    requiredDiameterMm: { type: number }
+                    label: { type: string }
+                    id: { $ref: "#/definitions/dslId" }
+              corridors:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    clearWidthMm: { $ref: "#/definitions/scalar" }
+                    label: { type: string }
+                    bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
+                    id: { $ref: "#/definitions/dslId" }
+                    accessible: { type: boolean }
+              gdtFrames:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    characteristic: { enum: [flatness, straightness, circularity, cylindricity, profile_line, profile_surface, parallelism, perpendicularity, angularity, position, concentricity, symmetry, circular_runout, total_runout] }
+                    materialCondition: { enum: [MMC, LMC, RFS] }
+                    layer: { type: string }
+                    toleranceValueMm: { $ref: "#/definitions/scalar" }
+                    position: { $ref: "#/definitions/point" }
+                    leaderPoints: { type: array, items: { $ref: "#/definitions/point" } }
+                    heightMm: { $ref: "#/definitions/scalar" }
+                    id: { $ref: "#/definitions/dslId" }
+                    sheetId: { $ref: "#/definitions/dslId" }
+                    targetRef: { $ref: "#/definitions/dslId" }
+                    datums: { type: array, items: { $ref: "#/definitions/dslId" } }
+                    diameterZone: { type: boolean }
+          patch:
+            type: object
+            required: ["sketchId"]
+            properties:
+              sketchId: { type: string, minLength: 1 }
+              updates:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "patch"]
+                  properties:
+                    id: { type: string, minLength: 1 }
+                    patch: { type: object }
+              inserts:
+                type: array
+                items:
+                  type: object
+                  required: ["entity"]
+                  properties:
+                    index: { type: integer, minimum: 0 }
+                    entity: { type: object }
+              deletes:
+                type: array
+                items: { type: string, minLength: 1 }
+          sourceCode: { type: string, pattern: '\S' }
+          verificationDetail: { enum: [full, summary], description: "Use summary for large edits. Runs all verification layers but omits the healedDocument echo on success." }
+          nodeId: { type: string }
+          locale: { type: string }
+    - name: "cad_edit_part"
+      description: "Edit one literal mm dimension in a multi-sheet cad_eval AST. Use the first sheet nodeId and featureId. Rebuild all linked sheets or refuse if stale, split or locked."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        additionalProperties: false
+        required: [nodeId, featureId, field, expectedMm, valueMm]
+        properties:
+          nodeId: { type: string, minLength: 1 }
+          featureId: { type: string, minLength: 1 }
+          field: { enum: [width, height, depth, radius] }
+          expectedMm: { type: number }
+          valueMm: { type: number, exclusiveMinimum: 0 }
+    - name: "cad_patch_dxf"
+      description: "List editable model LINE handles (64 per page), or move one by a millimetre delta. Returns new DXF text, not canvas operations. Retain original text encoding."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["textContent"]
+        properties:
+          textContent: { type: string, minLength: 1, maxLength: 16777216 }
+          offset: { type: integer, minimum: 0 }
+          move:
+            type: object
+            required: ["handle", "dxMm", "dyMm"]
+            properties:
+              handle: { type: string, pattern: '^[0-9a-fA-F]{1,16}$' }
+              dxMm: { type: number }
+              dyMm: { type: number }
+    - name: "cad_patch_dwg"
+      description: "Surgical DWG patching (up to 32 MiB): supports batch variable-length ops (translate/rotate/scale/set_radius/set_endpoints/set_vertices/set_text/set_insert_pose) with exact byte-delta undoDelta, undo restoration, or legacy fixed-length single-line move. Returns candidate dataBase64, never overwrites source files."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        additionalProperties: false
+        required: [dataBase64]
+        anyOf:
+          - required: [move]
+          - required: [ops]
+          - required: [undoDelta]
+        properties:
+          dataBase64: { type: string, minLength: 4, maxLength: 44739244 }
+          units: { enum: ["drawing", "mm"] }
+          ops:
+            type: array
+            minItems: 1
+            items: { type: object }
+          undoDelta: { type: object }
+          move:
+            type: object
+            additionalProperties: false
+            required: [handle, dxMm, dyMm]
+            properties:
+              handle: { type: string, pattern: '^[0-9a-fA-F]{1,16}$' }
+              dxMm: { type: number }
+              dyMm: { type: number }
+    - name: "cad_import_drawing"
+      description: "Import real DWG (R13-R2018), DXF, or STEP AST payloads into normalized CAD geometry with clean-room SHX decoding and structured CadImportDiagnostic[] reporting."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["format"]
+        anyOf:
+          - required: ["dataBase64"]
+            properties: { format: { const: "dwg" } }
+          - required: ["textContent"]
+            properties: { format: { enum: ["dxf", "step"] } }
+        properties:
+          page:
+            type: object
+            description: "Inspect DXF/DWG without insertion. Large drawings automatically return the first page. Use nextOffset with the original input."
+            properties:
+              collection: { type: string, enum: ["entities","layers","blocks","diagnostics"] }
+              offset: { type: integer, minimum: 0 }
+              limit: { type: integer, minimum: 1, maximum: 256 }
+              blockIndex: { type: integer, minimum: 0 }
+          format: { type: string, enum: ["dwg", "dxf", "step"] }
+          dataBase64: { type: string, pattern: '\S' }
+          textContent: { type: string, pattern: '\S' }
+          fileName: { type: string }
+          locale: { type: string }
+    - name: "cad_solve_sketch"
+      description: "Solve nonlinear 2D sketch constraints with DOF status (fully_constrained/under_constrained/over_constrained), conflict IDs, and arc-preserving offsets."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["sketch"]
+        properties:
+          sketch:
+            type: object
+            required: ["points"]
+            properties:
+              points:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "x", "y"]
+                  properties:
+                    id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    x: { type: number }
+                    y: { type: number }
+              entities:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "kind"]
+                  properties:
+                    id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    kind: { type: string, pattern: '\S' }
+              lines:
+                type: array
+                items:
+                  type: object
+                  required: ["id"]
+                  anyOf:
+                    - required: ["start", "end"]
+                    - required: ["p1", "p2"]
+                  properties:
+                    id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    start: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    end: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    p1: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    p2: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+              circles:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "center", "radius"]
+                  properties:
+                    id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    center: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    radius: { type: number }
+              arcs:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "center"]
+                  anyOf:
+                    - required: ["start", "end"]
+                    - required: ["p1", "p2"]
+                  properties:
+                    id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    center: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    start: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    end: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    p1: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    p2: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+              constraints:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "kind"]
+                  properties:
+                    id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+                    kind: { enum: [coincident, horizontal, vertical, parallel, perpendicular, tangent, concentric, equal, distance, angle, symmetric, fixed, radius, diameter] }
+                    value: { type: number }
+                    valueDeg: { type: number }
+          toleranceMm: { type: number, minimum: 0.0000001, maximum: 0.1 }
+    - name: "cad_build_tiled_canvas"
+      description: "Partition up to 1,000,000+ distinct heterogeneous 2D entities (line, circle, arc, polyline) into deterministic spatial tile plugin_nodes with compact <path> SVG and <48 KiB cad:z1: props."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          cols: { type: integer, minimum: 1, maximum: 64 }
+          rows: { type: integer, minimum: 1, maximum: 64 }
+          rowStart: { type: integer, minimum: 0, maximum: 63 }
+          rowCount: { type: integer, minimum: 1, maximum: 64 }
+          colStart: { type: integer, minimum: 0, maximum: 63 }
+          colCount: { type: integer, minimum: 1, maximum: 64 }
+          tileWidthMm: { type: number, exclusiveMinimum: 0 }
+          tileHeightMm: { type: number, exclusiveMinimum: 0 }
+          entitiesPerTile: { type: integer, minimum: 1, maximum: 20000 }
+          seed: { type: number }
+          nodeIdPrefix: { type: string, minLength: 1 }
+          layer: { type: string, minLength: 1 }
+          title: { type: string }
+          mix:
+            type: array
+            items: { enum: ["line", "circle", "arc", "polyline"] }
+          entities:
+            type: array
+            items: { type: object }
+          compileTiles: { type: boolean }
+          locale: { type: string }
+    - name: "cad_patch_tile_entity"
+      description: "Update, insert, or remove a single 2D entity inside one spatial tile plugin_node, emitting exactly 1 update_node op without touching other tiles."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        anyOf:
+          - required: ["nodeId"]
+          - required: ["tileId"]
+        properties:
+          nodeId: { type: string, minLength: 1 }
+          tileId: { type: string, minLength: 1 }
+          entityId: { type: string, minLength: 1 }
+          entityIndex: { type: integer, minimum: 0 }
+          update: { type: object }
+          insert: { type: object }
+          remove: { type: boolean }
+    - name: "cad_warm_tile_snaps"
+      description: "Pre-build bounded WASM R-Tree OSNAP indices for spatial tile nodes (up to 128 tiles per call) so interactive 50 ms computeSnaps queries remain warm."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          nodeIds: { type: array, items: { type: string } }
+          tiles: { type: array, maxItems: 128, items: { type: object } }
+    - name: "cad_build_assembly"
+      description: "Build a disjoint mm assembly with shared definitions, nested instances, and full SE(3) rigid transforms (rz:0/90/180/270, rot:[rx,ry,rz] deg, or axisAngle:{axis,deg}). Supports planar/face, point, coaxial, tangent (cyl-plane/cyl-cyl/sphere-plane/sphere-cyl/sphere-sphere), and spherical mates. Runs exact Tier-2 OCCT B-Rep common interference when companion is available, else Tier-1 CSG/analytic narrow-phase."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: [assembly]
+        properties:
+          name: { type: string }
+          nodeId: { type: string }
+          assembly:
+            type: object
+            required: [definitions, instances]
+            additionalProperties: false
+            properties:
+              definitions:
+                type: array
+                minItems: 1
+                maxItems: 128
+                items:
+                  type: object
+                  required: [id]
+                  properties:
+                    id: { type: string }
+                    features: { type: array, minItems: 1, items: { type: object } }
+                    instances: { type: array, minItems: 1, items: { type: object } }
+              instances:
+                type: array
+                minItems: 1
+                maxItems: 1024
+                items: { type: object }
+    - name: "cad_build_solid"
+      description: "Build a parametric watertight 3D CSG solid (Tier-1 MIT) and route fillet/chamfer/shell/STEP operations to optional lazy Tier-2 OCCT B-Rep when available."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["features"]
+        definitions:
+          dslId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+          scalar: { anyOf: [{ type: number }, { type: string, pattern: '\S' }] }
+          xyz: { type: object, required: [x, y, z], properties: { x: { type: number }, y: { type: number }, z: { type: number } } }
+          plane:
+            anyOf:
+              - enum: [XY, XZ, YZ]
+              - type: object
+                required: [origin, normal, xAxis]
+                properties:
+                  origin: { $ref: "#/definitions/xyz" }
+                  normal: { $ref: "#/definitions/xyz" }
+                  xAxis: { $ref: "#/definitions/xyz" }
+          variable:
+            type: object
+            required: [value]
+            properties:
+              value: { anyOf: [{ $ref: "#/definitions/scalar" }, { type: boolean }] }
+              unit: { enum: [mm, cm, m, in, deg, rad, count] }
+              min: { type: number }
+              max: { type: number }
+              description: { type: string }
+              i18nKey: { type: string }
+          buildFeatureNode:
+            type: object
+            anyOf:
+              - required: ["op"]
+              - required: ["kind"]
+            properties:
+              id: { $ref: "#/definitions/dslId" }
+              dependsOn: { type: array, items: { $ref: "#/definitions/dslId" } }
+              targetFeatureId: { $ref: "#/definitions/dslId" }
+              toolFeatureIds: { type: array, minItems: 1, items: { $ref: "#/definitions/dslId" } }
+              sketchId: { $ref: "#/definitions/dslId" }
+              pathSketchId: { $ref: "#/definitions/dslId" }
+              profileIds: { type: array, items: { $ref: "#/definitions/dslId" } }
+              suppressed: { type: boolean }
+              kind: { enum: [extrude, revolve, sweep, loft, boolean, pattern_linear, pattern_circular, mirror, section_cut, fillet, chamfer, shell, draft, import_step, export_step, import_iges, export_iges, box, cone, cylinder, sphere, translate, rotate, union, subtract, intersect, linearPattern, linear_pattern, circularPattern, circular_pattern, mesh] }
+              op: { enum: [extrude, revolve, sweep, loft, boolean, pattern_linear, pattern_circular, mirror, section_cut, fillet, chamfer, shell, draft, import_step, export_step, import_iges, export_iges, box, cone, cylinder, sphere, translate, rotate, union, subtract, intersect, linearPattern, linear_pattern, circularPattern, circular_pattern, mesh] }
+              precision: { enum: [csg_fast, brep_exact] }
+              booleanOp: { enum: [union, subtract, intersect] }
+              operation: { enum: [union, subtract, intersect] }
+              schema: { enum: [AP203, AP214, AP242] }
+              plane: { $ref: "#/definitions/plane" }
+              label: { type: string }
+              edgeSelector: { type: string }
+              faceSelector: { type: string }
+              filePath: { type: string }
+              width: { $ref: "#/definitions/scalar" }
+              height: { $ref: "#/definitions/scalar" }
+              depth: { $ref: "#/definitions/scalar" }
+              rTop: { $ref: "#/definitions/scalar" }
+              rBottom: { $ref: "#/definitions/scalar" }
+              r_top: { $ref: "#/definitions/scalar" }
+              r_bottom: { $ref: "#/definitions/scalar" }
+              segments: { $ref: "#/definitions/scalar" }
+              angleDeg: { $ref: "#/definitions/scalar" }
+              angle: { $ref: "#/definitions/scalar" }
+              angle_deg: { $ref: "#/definitions/scalar" }
+              totalAngleDeg: { $ref: "#/definitions/scalar" }
+              total_angle_deg: { $ref: "#/definitions/scalar" }
+              thickness: { $ref: "#/definitions/scalar" }
+              radius: { $ref: "#/definitions/scalar" }
+              bendRadius: { $ref: "#/definitions/scalar" }
+              distance: { $ref: "#/definitions/scalar" }
+              count: { $ref: "#/definitions/scalar" }
+              spacing: { $ref: "#/definitions/scalar" }
+              z0: { $ref: "#/definitions/scalar" }
+              divsU: { $ref: "#/definitions/scalar" }
+              divsV: { $ref: "#/definitions/scalar" }
+              divs_u: { $ref: "#/definitions/scalar" }
+              divs_v: { $ref: "#/definitions/scalar" }
+              center: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              offset: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              step: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              axis: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              dir: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              direction: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              planePoint: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              planeNormal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              plane_point: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              plane_normal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              normal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              target: { $ref: "#/definitions/buildFeatureNode" }
+              a: { $ref: "#/definitions/buildFeatureNode" }
+              b: { $ref: "#/definitions/buildFeatureNode" }
+        properties:
+          name: { type: string }
+          nodeId: { type: string }
+          features:
+            type: array
+            minItems: 1
+            items: { $ref: "#/definitions/buildFeatureNode" }
+          variables:
+            type: object
+            propertyNames: { pattern: '^[A-Za-z_][A-Za-z0-9_]*$' }
+            additionalProperties: { anyOf: [{ type: number }, { $ref: "#/definitions/variable" }] }
+          units: { type: string, enum: ["mm", "cm", "m", "in"] }
+          tierPreference: { type: string, enum: ["auto", "tier1-mit", "tier2-occt"] }
+          locale: { type: string }
+    - name: "cad_project_views"
+      description: "Run 3D-to-2D Hidden-Line Removal (HLR) projection for Front, Top, Right, Left, Back, Bottom, Iso, and Section views with associative dimensions, GD&T frames, and mm viewBox SVG."
+      readOnlyHint: false
+      destructiveHint: false
+      inputSchema:
+        type: object
+        required: ["solid"]
+        not: { required: ["views", "viewSpecs"] }
+        properties:
+          solid:
+            type: object
+            required: ["vertices", "indices"]
+            properties:
+              positions: false
+              vertices: { type: array, minItems: 12, items: { type: number } }
+              indices: { type: array, minItems: 12, items: { type: integer, minimum: 0 } }
+              normals: { type: array, minItems: 12, items: { type: number } }
+          locale: { type: string }
+          title: { type: string }
+          sheetNumber: { type: string }
+          size: { type: string, enum: ["A4", "A3", "A2", "A1", "A0"] }
+          showCenterLines: { type: boolean }
+          views: { type: array, items: { type: string, enum: ["front", "top", "right", "left", "back", "bottom", "iso", "section"] } }
+          standard: { type: string, enum: ["ISO", "GB", "ASME"] }
+          sheetSize: { type: string, enum: ["A4", "A3", "A2", "A1", "A0"] }
+          orientation: { type: string, enum: ["landscape", "portrait"] }
+          sourceSolids:
+            type: object
+            propertyNames: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
+            additionalProperties: { $ref: "#/properties/solid" }
+          viewSpecs:
+            type: array
+            items:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: ["front", "top", "right", "left", "back", "bottom", "iso", "section"] }
+                sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
+                scaleRatio: { type: number, exclusiveMinimum: 0 }
+                sectionPlane:
+                  type: object
+                  required: [point, normal]
+                  properties:
+                    point: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                    normal: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                originMm:
+                  type: object
+                  required: [x, y]
+                  properties: { x: { type: number }, y: { type: number } }
+                showHiddenLines: { type: boolean }
+                showCenterlines: { type: boolean }
+                showCenterLines: { type: boolean }
+          showCenterlines: { type: boolean }
+          showHiddenLines: { type: boolean }
+          scaleRatio: { type: number, exclusiveMinimum: 0 }
+    - name: "cad_inspect_brep"
+      description: "Inspect STEP/B-Rep header metadata (Tier-1 ruststep AST) and exact solid metrics or Tier-2 OCCT availability and SHA-256 cache status."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        properties:
+          stepText: { type: string, pattern: '\S' }
+          solid:
+            type: object
+            required: ["vertices", "indices"]
+            properties:
+              positions: false
+              vertices: { type: array, minItems: 12, items: { type: number } }
+              indices: { type: array, minItems: 12, items: { type: integer, minimum: 0 } }
+              normals: { type: array, minItems: 12, items: { type: number } }
+          checkTier2: { type: boolean }
+          locale: { type: string }
+    - name: "cad_check_rules"
+      description: "Run 3-layer deterministic CAD verification (watertightness, DOF, self-intersection, clearance, bend radius, annotation overlap, and hotspot crops)."
+      readOnlyHint: true
+      destructiveHint: false
+      inputSchema:
+        type: object
+        definitions:
+          dslId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '//' } }
+          scalar: { anyOf: [{ type: number }, { type: string, pattern: '\S' }] }
+          xyz: { type: object, required: [x, y, z], properties: { x: { type: number }, y: { type: number }, z: { type: number } } }
+          plane:
+            anyOf:
+              - enum: [XY, XZ, YZ]
+              - type: object
+                required: [origin, normal, xAxis]
+                properties:
+                  origin: { $ref: "#/definitions/xyz" }
+                  normal: { $ref: "#/definitions/xyz" }
+                  xAxis: { $ref: "#/definitions/xyz" }
+          variable:
+            type: object
+            required: [value]
+            properties:
+              value: { anyOf: [{ $ref: "#/definitions/scalar" }, { type: boolean }] }
+              unit: { enum: [mm, cm, m, in, deg, rad, count] }
+              min: { type: number }
+              max: { type: number }
+              description: { type: string }
+              i18nKey: { type: string }
+          point: { type: object, properties: { x: { $ref: "#/definitions/scalar" }, y: { $ref: "#/definitions/scalar" }, bulge: { $ref: "#/definitions/scalar" } } }
+          evalFeatureNode:
+            type: object
+            properties:
+              id: { $ref: "#/definitions/dslId" }
+              dependsOn: { type: array, items: { $ref: "#/definitions/dslId" } }
+              targetFeatureId: { $ref: "#/definitions/dslId" }
+              toolFeatureIds: { type: array, minItems: 1, items: { $ref: "#/definitions/dslId" } }
+              sketchId: { $ref: "#/definitions/dslId" }
+              pathSketchId: { $ref: "#/definitions/dslId" }
+              profileIds: { type: array, items: { $ref: "#/definitions/dslId" } }
+              suppressed: { type: boolean }
+              kind: { enum: [extrude, revolve, sweep, loft, boolean, pattern_linear, pattern_circular, mirror, section_cut, fillet, chamfer, shell, draft, import_step, export_step, import_iges, export_iges, box, cone, cylinder, sphere, translate, rotate, union, subtract, intersect, linearPattern, linear_pattern, circularPattern, circular_pattern, mesh] }
+              op: { enum: [extrude, revolve, sweep, loft, boolean, pattern_linear, pattern_circular, mirror, section_cut, fillet, chamfer, shell, draft, import_step, export_step, import_iges, export_iges, box, cone, cylinder, sphere, translate, rotate, union, subtract, intersect, linearPattern, linear_pattern, circularPattern, circular_pattern, mesh] }
+              precision: { enum: [csg_fast, brep_exact] }
+              booleanOp: { enum: [union, subtract, intersect] }
+              operation: { enum: [union, subtract, intersect] }
+              schema: { enum: [AP203, AP214, AP242] }
+              plane: { $ref: "#/definitions/plane" }
+              label: { type: string }
+              edgeSelector: { type: string }
+              faceSelector: { type: string }
+              filePath: { type: string }
+              width: { $ref: "#/definitions/scalar" }
+              height: { $ref: "#/definitions/scalar" }
+              depth: { $ref: "#/definitions/scalar" }
+              rTop: { $ref: "#/definitions/scalar" }
+              rBottom: { $ref: "#/definitions/scalar" }
+              r_top: { $ref: "#/definitions/scalar" }
+              r_bottom: { $ref: "#/definitions/scalar" }
+              segments: { $ref: "#/definitions/scalar" }
+              angleDeg: { $ref: "#/definitions/scalar" }
+              angle: { $ref: "#/definitions/scalar" }
+              angle_deg: { $ref: "#/definitions/scalar" }
+              totalAngleDeg: { $ref: "#/definitions/scalar" }
+              total_angle_deg: { $ref: "#/definitions/scalar" }
+              thickness: { $ref: "#/definitions/scalar" }
+              radius: { $ref: "#/definitions/scalar" }
+              bendRadius: { $ref: "#/definitions/scalar" }
+              distance: { $ref: "#/definitions/scalar" }
+              count: { $ref: "#/definitions/scalar" }
+              spacing: { $ref: "#/definitions/scalar" }
+              z0: { $ref: "#/definitions/scalar" }
+              divsU: { $ref: "#/definitions/scalar" }
+              divsV: { $ref: "#/definitions/scalar" }
+              divs_u: { $ref: "#/definitions/scalar" }
+              divs_v: { $ref: "#/definitions/scalar" }
+              center: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              offset: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              step: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              axis: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              dir: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              direction: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              planePoint: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              planeNormal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              plane_point: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              plane_normal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              normal: { type: array, minItems: 3, maxItems: 3, items: { $ref: "#/definitions/scalar" } }
+              target: { $ref: "#/definitions/evalFeatureNode" }
+              a: { $ref: "#/definitions/evalFeatureNode" }
+              b: { $ref: "#/definitions/evalFeatureNode" }
+          sketchEntityNode:
+            type: object
+            properties:
+              id: { $ref: "#/definitions/dslId" }
+              kind: { enum: [point, line, rect, arc, circle, ellipse, polyline, spline, text] }
+              layer: { type: string }
+              content: { type: string }
+              width: { $ref: "#/definitions/scalar" }
+              height: { $ref: "#/definitions/scalar" }
+              radius: { $ref: "#/definitions/scalar" }
+              cornerRadius: { $ref: "#/definitions/scalar" }
+              startAngleDeg: { $ref: "#/definitions/scalar" }
+              endAngleDeg: { $ref: "#/definitions/scalar" }
+              heightMm: { $ref: "#/definitions/scalar" }
+              rotationDeg: { $ref: "#/definitions/scalar" }
+              degree: { $ref: "#/definitions/scalar" }
+              rx: { $ref: "#/definitions/scalar" }
+              ry: { $ref: "#/definitions/scalar" }
+              p: { $ref: "#/definitions/point" }
+              start: { $ref: "#/definitions/point" }
+              end: { $ref: "#/definitions/point" }
+              origin: { $ref: "#/definitions/point" }
+              position: { $ref: "#/definitions/point" }
+              center: { $ref: "#/definitions/point" }
+              vertices: { type: array, items: { $ref: "#/definitions/point" } }
+              controlPoints: { type: array, items: { $ref: "#/definitions/point" } }
+              construction: { type: boolean }
+              closed: { type: boolean }
+        properties:
+          ast:
+            type: object
+            properties:
+              schemaVersion: { const: 1 }
+              id: { type: string }
+              title: { type: string }
+              unit: { enum: [mm, cm, m, in] }
+              standard: { enum: [ISO, GB, ASME] }
+              variables:
+                type: object
+                propertyNames: { pattern: '^[A-Za-z_][A-Za-z0-9_]*$' }
+                additionalProperties: { $ref: "#/definitions/variable" }
+              features:
+                type: array
+                items: { $ref: "#/definitions/evalFeatureNode" }
+              solidMetrics:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    featureId: { type: string }
+                    volumeMm3: { type: number }
+                    areaMm2: { type: number }
+                    nonManifoldEdges: { type: number }
+                    boundaryEdges: { type: number }
+                    minThicknessMm: { type: number }
+                    bboxMinMm: { $ref: "#/definitions/xyz" }
+                    bboxMaxMm: { $ref: "#/definitions/xyz" }
+                    isWatertight: { type: boolean }
+              layers:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    colorToken: { type: string }
+                    colorHex: { type: string }
+                    spotColor: { type: string }
+                    lineType: { enum: [continuous, dashed, center, phantom, hidden] }
+                    lineWeightMm: { type: number, minimum: 0 }
+                    id: { $ref: "#/definitions/dslId" }
+                    visible: { type: boolean }
+                    locked: { type: boolean }
+                    printable: { type: boolean }
+              sketches:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    plane: { $ref: "#/definitions/plane" }
+                    layer: { type: string }
+                    offsetMm: { $ref: "#/definitions/scalar" }
+                    dofCount: { type: number }
+                    residualMm: { type: number }
+                    dofStatus: { enum: [fully_constrained, under_constrained, over_constrained, unknown] }
+                    id: { $ref: "#/definitions/dslId" }
+                    constraints:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          id: { $ref: "#/definitions/dslId" }
+                          kind: { enum: [coincident, horizontal, vertical, parallel, perpendicular, tangent, concentric, equal, distance, angle, symmetric, fixed, radius, diameter] }
+                          value: { $ref: "#/definitions/scalar" }
+                          valueDeg: { $ref: "#/definitions/scalar" }
+                          refs: { type: array, items: { $ref: "#/definitions/dslId" } }
+                          axisRef: { $ref: "#/definitions/dslId" }
+                    expectedClosed: { type: boolean }
+                    entities:
+                      type: array
+                      items: { $ref: "#/definitions/sketchEntityNode" }
+              blocks:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    entities:
+                      type: array
+                      items: { $ref: "#/definitions/sketchEntityNode" }
+              sheets:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    size: { enum: [A0, A1, A2, A3, A4] }
+                    orientation: { enum: [landscape, portrait] }
+                    projection: { enum: [first_angle, third_angle] }
+                    standard: { enum: [ISO, GB, ASME] }
+                    scale: { $ref: "#/definitions/scalar" }
+                    titleBlock:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        title: { type: string }
+                        partNumber: { type: string }
+                        revision: { type: string }
+                        author: { type: string }
+                        scaleText: { type: string }
+                        material: { type: string }
+                        date: { type: string }
+                        standard: { enum: [ISO, GB, ASME] }
+                        projection: { enum: [first_angle, third_angle] }
+                        unit: { enum: [mm, cm, m, in] }
+                        sheetIndex: { type: number }
+                        sheetCount: { type: number }
+                        bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
+                        customFields: { type: object, additionalProperties: { type: string } }
+                    id: { $ref: "#/definitions/dslId" }
+                    showHiddenLines: { type: boolean }
+                    showCenterlines: { type: boolean }
+                    showCenterLines: { type: boolean }
+                    views:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          id: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
+                          kind: { enum: [front, back, top, bottom, left, right, iso, section] }
+                          scale: { $ref: "#/definitions/scalar" }
+                          sectionLabel: { type: string }
+                          label: { type: string }
+                          sectionPlane:
+                            type: object
+                            required: [point, normal]
+                            properties:
+                              point: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                              normal: { type: array, minItems: 3, maxItems: 3, items: { type: number } }
+                          originMm: { type: object, description: "View center (cx, cy) in sheet mm; omit for automatic 2x2 grid placement.", properties: { x: { type: number }, y: { type: number } } }
+                          bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
+                          sourceFeatureId: { type: string, pattern: '^[^\s="''#;()[\]{},]+$', not: { pattern: '^auto$|//' } }
+                          showHiddenLines: { type: boolean }
+                          showCenterlines: { type: boolean }
+                          showCenterLines: { type: boolean }
+              dimensions:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind: { enum: [linear, aligned, radius, diameter, angular, ordinate] }
+                    axis: { enum: [x, y] }
+                    standard: { enum: [ISO, GB, ASME] }
+                    layer: { type: string }
+                    textOverride: { type: string }
+                    rotationDeg: { $ref: "#/definitions/scalar" }
+                    value: { $ref: "#/definitions/scalar" }
+                    textHeightMm: { $ref: "#/definitions/scalar" }
+                    anchorPoints: { type: array, items: { $ref: "#/definitions/point" } }
+                    leaderPoints: { type: array, items: { $ref: "#/definitions/point" } }
+                    textPos: { $ref: "#/definitions/point" }
+                    tolerance: { type: object, properties: { plusMm: { type: number }, minusMm: { type: number }, fitClass: { type: string } } }
+                    id: { $ref: "#/definitions/dslId" }
+                    sheetId: { $ref: "#/definitions/dslId" }
+                    viewId: { $ref: "#/definitions/dslId" }
+              turningCircles:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    center: { $ref: "#/definitions/point" }
+                    diameterMm: { $ref: "#/definitions/scalar" }
+                    requiredDiameterMm: { type: number }
+                    label: { type: string }
+                    id: { $ref: "#/definitions/dslId" }
+              corridors:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    clearWidthMm: { $ref: "#/definitions/scalar" }
+                    label: { type: string }
+                    bboxMm: { type: object, properties: { minX: { type: number }, minY: { type: number }, maxX: { type: number }, maxY: { type: number } } }
+                    id: { $ref: "#/definitions/dslId" }
+                    accessible: { type: boolean }
+              gdtFrames:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    characteristic: { enum: [flatness, straightness, circularity, cylindricity, profile_line, profile_surface, parallelism, perpendicularity, angularity, position, concentricity, symmetry, circular_runout, total_runout] }
+                    materialCondition: { enum: [MMC, LMC, RFS] }
+                    layer: { type: string }
+                    toleranceValueMm: { $ref: "#/definitions/scalar" }
+                    position: { $ref: "#/definitions/point" }
+                    leaderPoints: { type: array, items: { $ref: "#/definitions/point" } }
+                    heightMm: { $ref: "#/definitions/scalar" }
+                    id: { $ref: "#/definitions/dslId" }
+                    sheetId: { $ref: "#/definitions/dslId" }
+                    targetRef: { $ref: "#/definitions/dslId" }
+                    datums: { type: array, items: { $ref: "#/definitions/dslId" } }
+                    diameterZone: { type: boolean }
+          locale: { type: string }
+  authoringRoutes:
+    - id: "cad-2d-sheet"
+      capabilityId: "heybiubiu.cad.mcp.cad_eval"
+      operation: "execute"
+      representation: "dsl-island"
+      editability: "island-source"
+      streaming: "atomic-compile"
+      contractVersion: 1
+      whenToUse: "Precision 2D DWG/DXF drawings, constrained sketches, GD&T, and HLR 3-view sheets. Call read_skill('heybiubiu-cad-studio') first for CAD DSL syntax."
+    - id: "cad-3d-solid"
+      capabilityId: "heybiubiu.cad.mcp.cad_build_solid"
+      operation: "execute"
+      representation: "constructive-geometry"
+      editability: "parametric-props"
+      streaming: "atomic-compile"
+      contractVersion: 1
+      whenToUse: "Parametric watertight 3D CSG solids, optional OCCT fillet/shell/STEP, STL/3MF."
+exporters:
+  - id: "cad-dwg"
+    label: "AutoCAD DWG (.dwg)"
+    ext: "dwg"
+  - id: "cad-dxf"
+    label: "AutoCAD DXF (.dxf)"
+    ext: "dxf"
+  - id: "cad-stl"
+    label: "Binary STL (.stl)"
+    ext: "stl"
+  - id: "cad-stl-ascii"
+    label: "ASCII STL (.stl)"
+    ext: "stl"
+  - id: "cad-3mf"
+    label: "3MF Mesh (.3mf)"
+    ext: "3mf"
+  - id: "cad-step"
+    label: "STEP AP214/AP242 (.step)"
+    ext: "step"
+  - id: "cad-bom-csv"
+    label: "BOM & Layer Schedule (.csv)"
+    ext: "csv"

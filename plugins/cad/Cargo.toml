@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: MIT
+[workspace]
+resolver = "2"
+members = [
+  "crates/cad-io",
+  "crates/cad-geom2d",
+  "crates/cad-solver",
+  "crates/cad-solid3d",
+  "crates/cad-hlr-drafting",
+  "crates/cad-wasm",
+]
+exclude = [
+  "crates/vendor/mitcad",
+]
+
+[workspace.package]
+version = "0.97.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+rstar = { version = "0.14", default-features = false }
+cavalier_contours = "0.9.0"
+i_overlay = "9.5.0"
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+roxmltree = "0.20.0"
+
+# Vendored pure-Rust MIT Mitcad v0.97.0 crates (commit 88257ad2eb4f26f0d1deb677a14b2011c4541d45)
+mitcad-vec3 = { path = "crates/vendor/mitcad/core/vec3" }
+mitcad-reading = { path = "crates/vendor/mitcad/core/reading" }
+mitcad-expr = { path = "crates/vendor/mitcad/core/expr" }
+mitcad-print-keys = { path = "crates/vendor/mitcad/core/print-keys" }
+mitcad-appinfo = { path = "crates/vendor/mitcad/core/appinfo" }
+mitcad-model-base = { path = "crates/vendor/mitcad/core/model-base" }
+mitcad-asm = { path = "crates/vendor/mitcad/core/asm" }
+mitcad-dxf = { path = "crates/vendor/mitcad/core/dxf" }
+mitcad-geom2d = { path = "crates/vendor/mitcad/core/geom2d" }
+mitcad-dwg = { path = "crates/vendor/mitcad/core/dwg", default-features = false }
+mitcad-solver = { path = "crates/vendor/mitcad/core/solver" }
+mitcad-drafting = { path = "crates/vendor/mitcad/core/drafting" }
+mitcad-zip = { path = "crates/vendor/mitcad/core/zip" }
+mitcad-3mf = { path = "crates/vendor/mitcad/core/3mf" }
+
+# Local workspace crates
+cad-io = { path = "crates/cad-io" }
+cad-geom2d = { path = "crates/cad-geom2d" }
+cad-solver = { path = "crates/cad-solver" }
+cad-solid3d = { path = "crates/cad-solid3d" }
+cad-hlr-drafting = { path = "crates/cad-hlr-drafting" }
+
+[profile.dev]
+opt-level = 1
+lto = "off"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,139 @@
+{
+  "version": "2.30",
+  "meta": {
+    "docId": "heybiubiu-cad-gdt-symbols",
+    "pluginBase": "heybiubiu.cad",
+    "unitConfig": {
+      "unit": "mm",
+      "scaleRatio": 1
+    },
+    "title": "GD&T Tolerance Frames & Drafting Symbols",
+    "revision": 0,
+    "isLibrary": true
+  },
+  "variables": {
+    "gdt-surface": { "type": "color", "value": "#FFFFFF" },
+    "gdt-stroke": { "type": "color", "value": "#0F172A" },
+    "gdt-text": { "type": "color", "value": "#0F172A" },
+    "gdt-accent": { "type": "color", "value": "#0369A1" },
+    "gdt-datum-fill": { "type": "color", "value": "#F1F5F9" }
+  },
+  "children": [
+    {
+      "id": "gdt_fcf_perpendicularity",
+      "name": "GD&T Perpendicularity Frame",
+      "reusable": true,
+      "type": "frame",
+      "x": 0,
+      "y": 0,
+      "width": 48,
+      "height": 10,
+      "layout": "horizontal",
+      "fill": [{ "type": "color", "color": "$gdt-surface" }],
+      "stroke": { "thickness": 0.35, "fill": [{ "type": "color", "color": "$gdt-stroke" }] },
+      "children": [
+        {
+          "id": "gdt_perp_sym",
+          "type": "text",
+          "name": "Symbol",
+          "content": "⊥",
+          "fontSize": 5,
+          "fill": [{ "type": "color", "color": "$gdt-accent" }]
+        },
+        {
+          "id": "gdt_perp_tol",
+          "type": "text",
+          "name": "Tolerance",
+          "content": "0.05",
+          "fontSize": 4,
+          "fill": [{ "type": "color", "color": "$gdt-text" }]
+        },
+        {
+          "id": "gdt_perp_datum",
+          "type": "text",
+          "name": "Datum",
+          "content": "A",
+          "fontSize": 4,
+          "fill": [{ "type": "color", "color": "$gdt-text" }]
+        }
+      ]
+    },
+    {
+      "id": "gdt_fcf_flatness",
+      "name": "GD&T Flatness Frame",
+      "reusable": true,
+      "type": "frame",
+      "x": 64,
+      "y": 0,
+      "width": 36,
+      "height": 10,
+      "layout": "horizontal",
+      "fill": [{ "type": "color", "color": "$gdt-surface" }],
+      "stroke": { "thickness": 0.35, "fill": [{ "type": "color", "color": "$gdt-stroke" }] },
+      "children": [
+        {
+          "id": "gdt_flat_sym",
+          "type": "text",
+          "name": "Symbol",
+          "content": "⏥",
+          "fontSize": 5,
+          "fill": [{ "type": "color", "color": "$gdt-accent" }]
+        },
+        {
+          "id": "gdt_flat_tol",
+          "type": "text",
+          "name": "Tolerance",
+          "content": "0.02",
+          "fontSize": 4,
+          "fill": [{ "type": "color", "color": "$gdt-text" }]
+        }
+      ]
+    },
+    {
+      "id": "gdt_datum_target_a",
+      "name": "Datum Feature Symbol A",
+      "reusable": true,
+      "type": "frame",
+      "x": 116,
+      "y": 0,
+      "width": 12,
+      "height": 12,
+      "layout": "horizontal",
+      "fill": [{ "type": "color", "color": "$gdt-datum-fill" }],
+      "stroke": { "thickness": 0.5, "fill": [{ "type": "color", "color": "$gdt-stroke" }] },
+      "children": [
+        {
+          "id": "gdt_datum_lbl",
+          "type": "text",
+          "name": "Datum Label",
+          "content": "A",
+          "fontSize": 5,
+          "fill": [{ "type": "color", "color": "$gdt-text" }]
+        }
+      ]
+    },
+    {
+      "id": "cad_section_arrow",
+      "name": "Section A-A Cut Arrow",
+      "reusable": true,
+      "type": "frame",
+      "x": 144,
+      "y": 0,
+      "width": 18,
+      "height": 12,
+      "layout": "horizontal",
+      "fill": [{ "type": "color", "color": "$gdt-surface" }],
+      "stroke": { "thickness": 0.5, "fill": [{ "type": "color", "color": "$gdt-stroke" }] },
+      "children": [
+        {
+          "id": "cad_sec_lbl",
+          "type": "text",
+          "name": "Section Label",
+          "content": "A-A",
+          "fontSize": 4,
+          "fill": [{ "type": "color", "color": "$gdt-text" }]
+        }
+      ]
+    }
+  ]
+}
