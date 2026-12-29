@@ -31,6 +31,7 @@ export interface CadWasmExports extends WebAssembly.Exports {
   cad_move_line_bin?: (ptr: number,len: number,high: number,low: number,dx: number,dy: number) => number;
   cad_import_dwg_bin?: (dwgPtr: number, dwgLen: number) => number;
   cad_export_dwg_bin?: (reqPtr: number, reqLen: number, verCode: number) => number;
+  cad_export_dwg_packed_bin?: (reqPtr: number, reqLen: number, verCode: number) => number;
   cad_export_stl_bin?: (reqPtr: number, reqLen: number, ascii: number) => number;
   cad_export_3mf_bin?: (reqPtr: number, reqLen: number) => number;
   cad_export_obj_bin?: (reqPtr: number, reqLen: number) => number;
@@ -282,6 +283,157 @@ export function exportDwgViaWasm(drawing: RustCadDrawing, verCode = 2018): Uint8
     return readResultBuffer(exports);
   } finally {
     exports.cad_dealloc(ptr, reqBytes.byteLength);
+    if (typeof exports.cad_result_clear === "function") exports.cad_result_clear();
+  }
+}
+
+export function canExportDwgPackedViaWasm(entities: ReadonlyArray<CadEntity2D>): boolean {
+  const inst = ensureCadWasmInstance();
+  if (!inst || typeof (inst.exports as CadWasmExports).cad_export_dwg_packed_bin !== "function") {
+    return false;
+  }
+  if (!entities.length) return false;
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i]!;
+    if (e.kind === "line") {
+      if (
+        typeof e.x1 !== "number" || typeof e.y1 !== "number" ||
+        typeof e.x2 !== "number" || typeof e.y2 !== "number" ||
+        !Number.isFinite(e.x1) || !Number.isFinite(e.y1) ||
+        !Number.isFinite(e.x2) || !Number.isFinite(e.y2)
+      ) return false;
+    } else if (e.kind === "circle") {
+      if (
+        typeof e.cx !== "number" || typeof e.cy !== "number" || typeof e.r !== "number" ||
+        !Number.isFinite(e.cx) || !Number.isFinite(e.cy) || !Number.isFinite(e.r) || e.r <= 0
+      ) return false;
+    } else if (e.kind === "arc") {
+      if (
+        typeof e.cx !== "number" || typeof e.cy !== "number" || typeof e.r !== "number" ||
+        !Number.isFinite(e.cx) || !Number.isFinite(e.cy) || !Number.isFinite(e.r) || e.r <= 0
+      ) return false;
+      if (e.startAngleDeg !== undefined && !Number.isFinite(e.startAngleDeg)) return false;
+      if (e.endAngleDeg !== undefined && !Number.isFinite(e.endAngleDeg)) return false;
+    } else if (e.kind === "polyline") {
+      if (!Array.isArray(e.points) || e.points.length < 2) return false;
+      for (let j = 0; j < e.points.length; j += 1) {
+        const p = e.points[j]!;
+        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+        if (p.bulge !== undefined && !Number.isFinite(p.bulge)) return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function exportDwgPackedViaWasm(
+  entities: ReadonlyArray<CadEntity2D>,
+  verCode = 2018,
+  unit: "mm" | "cm" | "m" | "in" | "ft" | "unitless" = "mm",
+): Uint8Array {
+  const exports = getExports();
+  if (
+    typeof exports.cad_alloc !== "function" ||
+    typeof exports.cad_dealloc !== "function" ||
+    typeof exports.cad_export_dwg_packed_bin !== "function"
+  ) {
+    throw new Error("cad_core_wasm.wasm missing cad_export_dwg_packed_bin export");
+  }
+  const layerMap = new Map<string, number>();
+  const layerBytes: Uint8Array[] = [];
+  const getLayerIdx = (name: string): number => {
+    const clean = name || "0";
+    let idx = layerMap.get(clean);
+    if (idx === undefined) {
+      idx = layerBytes.length;
+      if (idx >= 65535) throw new Error("Too many layers for CDWG export");
+      const enc = utf8Encode(clean);
+      if (enc.byteLength > 65535) throw new Error("Layer name too long for CDWG export");
+      layerMap.set(clean, idx);
+      layerBytes.push(enc);
+    }
+    return idx;
+  };
+  getLayerIdx("0");
+  // Pass 1: exact byte size & layer registration
+  let bodyBytes = 0;
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i]!;
+    getLayerIdx(entityLayer(e));
+    if (e.kind === "line") bodyBytes += 3 + 32;
+    else if (e.kind === "circle") bodyBytes += 3 + 24;
+    else if (e.kind === "arc") bodyBytes += 3 + 40;
+    else if (e.kind === "polyline") bodyBytes += 3 + 5 + (e.points?.length ?? 0) * 24;
+  }
+  let layerSectionBytes = 0;
+  for (let i = 0; i < layerBytes.length; i += 1) {
+    layerSectionBytes += 2 + layerBytes[i]!.byteLength;
+  }
+  const totalBytes = 4 + 4 + 1 + 4 + layerSectionBytes + 4 + bodyBytes;
+  const buf = new ArrayBuffer(totalBytes);
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  let off = 0;
+  u8[off++] = 0x43; u8[off++] = 0x44; u8[off++] = 0x57; u8[off++] = 0x47; // "CDWG"
+  dv.setUint32(off, 1, true); off += 4;
+  const unitCode = unit === "in" ? 1 : unit === "ft" ? 2 : unit === "mm" ? 4 : unit === "cm" ? 5 : unit === "m" ? 6 : 0;
+  u8[off++] = unitCode;
+  dv.setUint32(off, layerBytes.length, true); off += 4;
+  for (let i = 0; i < layerBytes.length; i += 1) {
+    const lb = layerBytes[i]!;
+    dv.setUint16(off, lb.byteLength, true); off += 2;
+    u8.set(lb, off); off += lb.byteLength;
+  }
+  dv.setUint32(off, entities.length, true); off += 4;
+  const DEG_TO_RAD = Math.PI / 180;
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i]!;
+    const layerIdx = layerMap.get(entityLayer(e) || "0") ?? 0;
+    if (e.kind === "line") {
+      u8[off++] = 1;
+      dv.setUint16(off, layerIdx, true); off += 2;
+      dv.setFloat64(off, e.x1!, true); off += 8;
+      dv.setFloat64(off, e.y1!, true); off += 8;
+      dv.setFloat64(off, e.x2!, true); off += 8;
+      dv.setFloat64(off, e.y2!, true); off += 8;
+    } else if (e.kind === "circle") {
+      u8[off++] = 2;
+      dv.setUint16(off, layerIdx, true); off += 2;
+      dv.setFloat64(off, e.cx!, true); off += 8;
+      dv.setFloat64(off, e.cy!, true); off += 8;
+      dv.setFloat64(off, e.r!, true); off += 8;
+    } else if (e.kind === "arc") {
+      u8[off++] = 3;
+      dv.setUint16(off, layerIdx, true); off += 2;
+      dv.setFloat64(off, e.cx!, true); off += 8;
+      dv.setFloat64(off, e.cy!, true); off += 8;
+      dv.setFloat64(off, e.r!, true); off += 8;
+      dv.setFloat64(off, (e.startAngleDeg ?? 0) * DEG_TO_RAD, true); off += 8;
+      dv.setFloat64(off, (e.endAngleDeg ?? 90) * DEG_TO_RAD, true); off += 8;
+    } else if (e.kind === "polyline") {
+      const pts = e.points!;
+      u8[off++] = 4;
+      dv.setUint16(off, layerIdx, true); off += 2;
+      u8[off++] = e.closed ? 1 : 0;
+      dv.setUint32(off, pts.length, true); off += 4;
+      for (let j = 0; j < pts.length; j += 1) {
+        const p = pts[j]!;
+        dv.setFloat64(off, p.x, true); off += 8;
+        dv.setFloat64(off, p.y, true); off += 8;
+        dv.setFloat64(off, p.bulge ?? 0, true); off += 8;
+      }
+    }
+  }
+  const ptr = allocate(exports.cad_alloc, totalBytes);
+  try {
+    new Uint8Array(exports.memory.buffer).set(u8, ptr);
+    const rc = exports.cad_export_dwg_packed_bin(ptr, totalBytes, verCode);
+    if (rc < 0) throwFromResultError(exports, "cad_export_dwg_packed_bin", rc);
+    return readResultBuffer(exports);
+  } finally {
+    exports.cad_dealloc(ptr, totalBytes);
     if (typeof exports.cad_result_clear === "function") exports.cad_result_clear();
   }
 }
@@ -889,119 +1041,237 @@ const cross = (a: Vec3,b: Vec3): Vec3 => [
 
 // Mirror mesh.rs: split on the longest box axis and test only later leaves.
 // Narrow-phase distances are capped relative to the smallest local altitude.
+// All hot paths use flattened scalar math to avoid per-call tuple allocations
+// inside V8 worker sandboxes.
 const CONTACT = 1e-7;
-type Facet = { ids: Vec3; points: [Vec3,Vec3,Vec3]; normal: Vec3; lo: Vec3; hi: Vec3; eps: number };
-type Bounds = { lo: Vec3; hi: Vec3; start: number; end: number; children?: [Bounds,Bounds] };
-const length3 = (v: Vec3) => Math.sqrt(dot(v,v));
+const MAX_VERIFIED_MESH_CACHE = 32;
+const MAX_VERIFIED_MESH_CACHE_ELEMENTS = 200_000;
+const HASH_F64 = new Float64Array(1);
+const HASH_U32 = new Uint32Array(HASH_F64.buffer);
 
-function facet(positions: Vec3[], ids: Vec3): Facet {
-  const a = positions[ids[0]]!, b = positions[ids[1]]!, c = positions[ids[2]]!;
-  const ab = sub(b,a), ac = sub(c,a), n = cross(ab,ac), area = length3(n);
-  const longest = Math.max(length3(ab), length3(ac), length3(sub(c,b)));
-  const lo: Vec3 = [...a], hi: Vec3 = [...a];
-  for (const d of axes) {
-    lo[d] = Math.min(a[d],b[d],c[d]);
-    hi[d] = Math.max(a[d],b[d],c[d]);
-    n[d] /= area;
-  }
-  return { ids, points:[a,b,c], normal:n, lo, hi, eps:CONTACT*Math.min(1,area/longest) };
+interface VerifiedMeshCacheEntry {
+  vertices: Float64Array;
+  indices: Uint32Array;
+  volumeMm3: number;
+  surfaceAreaMm2: number;
+  centroid: readonly [number, number, number];
+  bboxMin: readonly [number, number, number];
+  bboxMax: readonly [number, number, number];
+}
+
+const verifiedMeshCache = new Map<string, VerifiedMeshCacheEntry>();
+
+type ScalarFacet = {
+  i0: number; i1: number; i2: number;
+  ax: number; ay: number; az: number;
+  bx: number; by: number; bz: number;
+  cx: number; cy: number; cz: number;
+  nx: number; ny: number; nz: number;
+  lo0: number; lo1: number; lo2: number;
+  hi0: number; hi1: number; hi2: number;
+  eps: number;
+};
+type Bounds = {
+  lo0: number; lo1: number; lo2: number;
+  hi0: number; hi1: number; hi2: number;
+  start: number; end: number;
+  left?: Bounds; right?: Bounds;
+};
+
+function makeScalarFacet(vertices: readonly number[], i0: number, i1: number, i2: number): ScalarFacet {
+  const o0 = i0 * 3, o1 = i1 * 3, o2 = i2 * 3;
+  const ax = vertices[o0]!, ay = vertices[o0 + 1]!, az = vertices[o0 + 2]!;
+  const bx = vertices[o1]!, by = vertices[o1 + 1]!, bz = vertices[o1 + 2]!;
+  const cx = vertices[o2]!, cy = vertices[o2 + 1]!, cz = vertices[o2 + 2]!;
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const cbx = cx - bx, cby = cy - by, cbz = cz - bz;
+  const nx = aby * acz - abz * acy;
+  const ny = abz * acx - abx * acz;
+  const nz = abx * acy - aby * acx;
+  const area = Math.sqrt(nx * nx + ny * ny + nz * nz);
+  const longest = Math.max(
+    Math.sqrt(abx * abx + aby * aby + abz * abz),
+    Math.sqrt(acx * acx + acy * acy + acz * acz),
+    Math.sqrt(cbx * cbx + cby * cby + cbz * cbz),
+  );
+  const invArea = 1 / area;
+  return {
+    i0, i1, i2,
+    ax, ay, az, bx, by, bz, cx, cy, cz,
+    nx: nx * invArea, ny: ny * invArea, nz: nz * invArea,
+    lo0: Math.min(ax, bx, cx), lo1: Math.min(ay, by, cy), lo2: Math.min(az, bz, cz),
+    hi0: Math.max(ax, bx, cx), hi1: Math.max(ay, by, cy), hi2: Math.max(az, bz, cz),
+    eps: CONTACT * Math.min(1, area / longest),
+  };
 }
 
 // Clip the plane intersection against the triangle's three inward half-planes.
 // For coplanar segments clip the entire interval, including boundary contact.
-function hitsTriangle(face: Facet, p: Vec3, q: Vec3, eps: number): boolean {
-  const {points,normal} = face;
-  const h = dot(normal,sub(p,points[0])), k = dot(normal,sub(q,points[0]));
-  if (Math.min(h,k)>eps || Math.max(h,k)<-eps) return false;
+function clipEdgeAgainstTriangle(
+  face: ScalarFacet,
+  px: number, py: number, pz: number,
+  qx: number, qy: number, qz: number,
+  eps: number,
+): boolean {
+  const { ax, ay, az, bx, by, bz, cx, cy, cz, nx, ny, nz } = face;
+  const h = nx * (px - ax) + ny * (py - ay) + nz * (pz - az);
+  const k = nx * (qx - ax) + ny * (qy - ay) + nz * (qz - az);
+  if ((h < k ? h : k) > eps || (h > k ? h : k) < -eps) return false;
   let lo = 0, hi = 1;
-  if (Math.max(Math.abs(h),Math.abs(k))>eps) lo = hi = Math.max(0,Math.min(1,h/(h-k)));
-  for (const i of axes) {
-    const a = points[i], inward = cross(normal,sub(points[(i+1)%3]!,a));
-    const slack = eps*length3(inward);
-    const u = dot(inward,sub(p,a))+slack, v = dot(inward,sub(q,a))+slack;
-    if (u<0 && v<0) return false;
-    if (u<0) lo = Math.max(lo,u/(u-v));
-    else if (v<0) hi = Math.min(hi,u/(u-v));
-    if (lo>hi) return false;
+  const absH = h < 0 ? -h : h;
+  const absK = k < 0 ? -k : k;
+  if ((absH > absK ? absH : absK) > eps) {
+    const t = h / (h - k);
+    lo = hi = t < 0 ? 0 : t > 1 ? 1 : t;
+  }
+  for (let i = 0; i < 3; i++) {
+    let sx: number, sy: number, sz: number, ex: number, ey: number, ez: number;
+    if (i === 0) { sx = ax; sy = ay; sz = az; ex = bx - ax; ey = by - ay; ez = bz - az; }
+    else if (i === 1) { sx = bx; sy = by; sz = bz; ex = cx - bx; ey = cy - by; ez = cz - bz; }
+    else { sx = cx; sy = cy; sz = cz; ex = ax - cx; ey = ay - cy; ez = az - cz; }
+    const ix = ny * ez - nz * ey;
+    const iy = nz * ex - nx * ez;
+    const iz = nx * ey - ny * ex;
+    const slack = eps * Math.sqrt(ix * ix + iy * iy + iz * iz);
+    const u = ix * (px - sx) + iy * (py - sy) + iz * (pz - sz) + slack;
+    const v = ix * (qx - sx) + iy * (qy - sy) + iz * (qz - sz) + slack;
+    if (u < 0 && v < 0) return false;
+    if (u < 0) {
+      const t = u / (u - v);
+      if (t > lo) lo = t;
+    } else if (v < 0) {
+      const t = u / (u - v);
+      if (t < hi) hi = t;
+    }
+    if (lo > hi) return false;
   }
   return true;
 }
 
-function trianglesIntersect3D(a: Facet, b: Facet): boolean {
-  let shared = 0;
-  for (const id of a.ids) if (b.ids.includes(id)) shared++;
-  if (shared>=2) {
-    // Oppositely directed half-edges overlap only on a 180-degree fold.
-    const n = a.normal, m = b.normal;
-    return shared===3 || length3([n[0]+m[0],n[1]+m[1],n[2]+m[2]])<=CONTACT;
+function testOppositeEdges(src: ScalarFacet, dst: ScalarFacet, shared: number, eps: number): boolean {
+  if (shared !== 1 || src.i0 === dst.i0 || src.i0 === dst.i1 || src.i0 === dst.i2) {
+    if (clipEdgeAgainstTriangle(dst, src.bx, src.by, src.bz, src.cx, src.cy, src.cz, eps)) return true;
   }
-  // An intersection beyond a common vertex reaches at least one opposite edge.
-  const eps = Math.min(a.eps,b.eps);
-  for (const source of [a,b]) {
-    const target = source===a ? b : a;
-    for (const i of axes) {
-      if (shared===1 && !target.ids.includes(source.ids[i])) continue;
-      if (hitsTriangle(target,source.points[(i+1)%3]!,source.points[(i+2)%3]!,eps)) return true;
-    }
+  if (shared !== 1 || src.i1 === dst.i0 || src.i1 === dst.i1 || src.i1 === dst.i2) {
+    if (clipEdgeAgainstTriangle(dst, src.cx, src.cy, src.cz, src.ax, src.ay, src.az, eps)) return true;
+  }
+  if (shared !== 1 || src.i2 === dst.i0 || src.i2 === dst.i1 || src.i2 === dst.i2) {
+    if (clipEdgeAgainstTriangle(dst, src.ax, src.ay, src.az, src.bx, src.by, src.bz, eps)) return true;
   }
   return false;
 }
 
-function hasIntersections({indices,positions}: RustSolidMesh): boolean {
-  const faces = indices.map(ids=>facet(positions,ids));
+function trianglesIntersect3D(a: ScalarFacet, b: ScalarFacet): boolean {
+  let shared = 0;
+  if (a.i0 === b.i0 || a.i0 === b.i1 || a.i0 === b.i2) shared++;
+  if (a.i1 === b.i0 || a.i1 === b.i1 || a.i1 === b.i2) shared++;
+  if (a.i2 === b.i0 || a.i2 === b.i1 || a.i2 === b.i2) shared++;
+  if (shared >= 2) {
+    if (shared === 3) return true;
+    const dx = a.nx + b.nx, dy = a.ny + b.ny, dz = a.nz + b.nz;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz) <= CONTACT;
+  }
+  const eps = a.eps < b.eps ? a.eps : b.eps;
+  return testOppositeEdges(a, b, shared, eps) || testOppositeEdges(b, a, shared, eps);
+}
+
+function hasIntersectionsFlat(vertices: readonly number[], indices: readonly number[]): boolean {
+  const faceCount = indices.length / 3;
+  const faces = new Array<ScalarFacet>(faceCount);
+  for (let f = 0; f < faceCount; f++) {
+    const o = f * 3;
+    faces[f] = makeScalarFacet(vertices, indices[o]!, indices[o + 1]!, indices[o + 2]!);
+  }
   function build(start: number, end: number): Bounds {
-    const lo: Vec3 = [...faces[start]!.lo], hi: Vec3 = [...faces[start]!.hi];
-    for (let i=start+1; i<end; i++) {
+    const first = faces[start]!;
+    let lo0 = first.lo0, lo1 = first.lo1, lo2 = first.lo2;
+    let hi0 = first.hi0, hi1 = first.hi1, hi2 = first.hi2;
+    for (let i = start + 1; i < end; i++) {
       const f = faces[i]!;
-      for (const d of axes) {
-        lo[d] = Math.min(lo[d],f.lo[d]);
-        hi[d] = Math.max(hi[d],f.hi[d]);
-      }
+      if (f.lo0 < lo0) lo0 = f.lo0;
+      if (f.lo1 < lo1) lo1 = f.lo1;
+      if (f.lo2 < lo2) lo2 = f.lo2;
+      if (f.hi0 > hi0) hi0 = f.hi0;
+      if (f.hi1 > hi1) hi1 = f.hi1;
+      if (f.hi2 > hi2) hi2 = f.hi2;
     }
-    if (end-start<=8) return {lo,hi,start,end};
-    let d = 0;
-    const span = sub(hi,lo);
-    for (const k of axes) if (span[k]>span[d]!) d=k;
-    const ordered = faces.slice(start,end).sort((a,b)=>(a.lo[d]!+a.hi[d]!)-(b.lo[d]!+b.hi[d]!));
-    for (let i=start; i<end; i++) faces[i] = ordered[i-start]!;
-    const mid = Math.floor((start+end)/2);
-    return {lo,hi,start,end,children:[build(start,mid),build(mid,end)]};
+    if (end - start <= 8) return { lo0, lo1, lo2, hi0, hi1, hi2, start, end };
+    const sx = hi0 - lo0, sy = hi1 - lo1, sz = hi2 - lo2;
+    const d = sy > sx ? (sz > sy ? 2 : 1) : (sz > sx ? 2 : 0);
+    const ordered = faces.slice(start, end);
+    if (d === 0) ordered.sort((a, b) => (a.lo0 + a.hi0) - (b.lo0 + b.hi0));
+    else if (d === 1) ordered.sort((a, b) => (a.lo1 + a.hi1) - (b.lo1 + b.hi1));
+    else ordered.sort((a, b) => (a.lo2 + a.hi2) - (b.lo2 + b.hi2));
+    for (let i = start; i < end; i++) faces[i] = ordered[i - start]!;
+    const mid = (start + end) >> 1;
+    return { lo0, lo1, lo2, hi0, hi1, hi2, start, end, left: build(start, mid), right: build(mid, end) };
   }
-  function overlaps(a: Facet, b: Pick<Bounds,"lo"|"hi">) {
-    for (const d of axes) if (a.hi[d]+CONTACT<b.lo[d] || b.hi[d]+CONTACT<a.lo[d]) return false;
-    return true;
-  }
-  function intersects(node: Bounds, a: Facet, i: number): boolean {
-    if (node.end<=i+1 || !overlaps(a,node)) return false;
-    if (node.children) return intersects(node.children[0],a,i) || intersects(node.children[1],a,i);
-    for (let j=Math.max(node.start,i+1); j<node.end; j++) {
+  function intersects(node: Bounds, a: ScalarFacet, i: number): boolean {
+    if (
+      node.end <= i + 1 ||
+      a.hi0 + CONTACT < node.lo0 || node.hi0 + CONTACT < a.lo0 ||
+      a.hi1 + CONTACT < node.lo1 || node.hi1 + CONTACT < a.lo1 ||
+      a.hi2 + CONTACT < node.lo2 || node.hi2 + CONTACT < a.lo2
+    ) return false;
+    if (node.left) return intersects(node.left, a, i) || intersects(node.right!, a, i);
+    for (let j = node.start > i + 1 ? node.start : i + 1; j < node.end; j++) {
       const b = faces[j]!;
-      if (overlaps(a,b) && trianglesIntersect3D(a,b)) return true;
+      if (
+        a.hi0 + CONTACT >= b.lo0 && b.hi0 + CONTACT >= a.lo0 &&
+        a.hi1 + CONTACT >= b.lo1 && b.hi1 + CONTACT >= a.lo1 &&
+        a.hi2 + CONTACT >= b.lo2 && b.hi2 + CONTACT >= a.lo2 &&
+        trianglesIntersect3D(a, b)
+      ) return true;
     }
     return false;
   }
-  const root = build(0,faces.length);
-  return faces.some((a,i)=>intersects(root,a,i));
+  const root = build(0, faceCount);
+  for (let i = 0; i < faceCount; i++) {
+    if (intersects(root, faces[i]!, i)) return true;
+  }
+  return false;
 }
 
+const RAY_DIRS: readonly (readonly [number, number, number])[] = [
+  [1, Math.SQRT2, Math.sqrt(3)],
+  [-Math.sqrt(5), 1, Math.sqrt(7)],
+  [Math.sqrt(11), -Math.sqrt(13), 1],
+];
+
 // Same deterministic ray retries as the Rust kernel, including edge hits.
-function shellContains({positions,indices}: RustSolidMesh, shell: Shell, point: Vec3): boolean {
+function shellContainsFlat(
+  vertices: readonly number[],
+  indices: readonly number[],
+  shell: Shell,
+  px: number, py: number, pz: number,
+): boolean {
   const eps = 1e-10;
-  const directions: Vec3[] = [[1,Math.sqrt(2),Math.sqrt(3)],[-Math.sqrt(5),1,Math.sqrt(7)],[Math.sqrt(11),-Math.sqrt(13),1]];
-  ray: for (const dir of directions) {
+  const faces = shell.faces;
+  ray: for (let r = 0; r < RAY_DIRS.length; r++) {
+    const dir = RAY_DIRS[r]!;
+    const dx = dir[0], dy = dir[1], dz = dir[2];
     let inside = false;
-    for (const face of shell.faces) {
-      const [i,j,k] = indices[face]!;
-      const a = positions[i]!, e = sub(positions[j]!,a), f = sub(positions[k]!,a);
-      const p = cross(dir,f), det = dot(e,p);
-      if (Math.abs(det) <= 1e-14 * Math.hypot(...cross(e,f))) continue;
-      const delta = sub(point,a), u = dot(delta,p)/det;
-      if (u < -eps || u > 1+eps) continue;
-      const q = cross(delta,e), v = dot(dir,q)/det;
-      if (v < -eps || u+v > 1+eps) continue;
-      const t = dot(f,q)/det;
+    for (let fi = 0; fi < faces.length; fi++) {
+      const base = faces[fi]! * 3;
+      const o0 = indices[base]! * 3, o1 = indices[base + 1]! * 3, o2 = indices[base + 2]! * 3;
+      const ax = vertices[o0]!, ay = vertices[o0 + 1]!, az = vertices[o0 + 2]!;
+      const ex = vertices[o1]! - ax, ey = vertices[o1 + 1]! - ay, ez = vertices[o1 + 2]! - az;
+      const fx = vertices[o2]! - ax, fy = vertices[o2 + 1]! - ay, fz = vertices[o2 + 2]! - az;
+      const pvx = dy * fz - dz * fy, pvy = dz * fx - dx * fz, pvz = dx * fy - dy * fx;
+      const det = ex * pvx + ey * pvy + ez * pvz;
+      const cx = ey * fz - ez * fy, cy = ez * fx - ex * fz, cz = ex * fy - ey * fx;
+      if (Math.abs(det) <= 1e-14 * Math.sqrt(cx * cx + cy * cy + cz * cz)) continue;
+      const invDet = 1 / det;
+      const dlx = px - ax, dly = py - ay, dlz = pz - az;
+      const u = (dlx * pvx + dly * pvy + dlz * pvz) * invDet;
+      if (u < -eps || u > 1 + eps) continue;
+      const qx = dly * ez - dlz * ey, qy = dlz * ex - dlx * ez, qz = dlx * ey - dly * ex;
+      const v = (dx * qx + dy * qy + dz * qz) * invDet;
+      if (v < -eps || u + v > 1 + eps) continue;
+      const t = (fx * qx + fy * qy + fz * qz) * invDet;
       if (t < -eps) continue;
-      if (t <= eps || u <= eps || v <= eps || u+v >= 1-eps) continue ray;
+      if (t <= eps || u <= eps || v <= eps || u + v >= 1 - eps) continue ray;
       inside = !inside;
     }
     return inside;
@@ -1009,112 +1279,296 @@ function shellContains({positions,indices}: RustSolidMesh, shell: Shell, point: 
   throw new Error("Ambiguous solid shell containment");
 }
 
-function verifyShells(raw: RustSolidMesh, edges: Map<number,number>[], invalid: string) {
-  const {positions,indices} = raw;
+function verifyShellsFlat(
+  vertices: readonly number[],
+  indices: readonly number[],
+  edges: Map<number, number>[],
+  invalid: string,
+): void {
+  const faceCount = indices.length / 3;
   // A directed edge maps to its incident face. Walk opposite faces around
   // each vertex; a shorter cycle means the vertex pinches separate fans.
-  for (const [i,ring] of edges.entries()) {
+  for (let i = 0; i < edges.length; i++) {
+    const ring = edges[i]!;
     const first = ring.values().next().value;
     if (first === undefined || ring.size < 3) throw new Error(invalid);
     let face = first;
     for (let step = 1; step <= ring.size; ++step) {
-      const tri = indices[face]!;
-      const prev = tri[(tri.indexOf(i)+2)%3]!;
+      const base = face * 3;
+      const i0 = indices[base]!, i1 = indices[base + 1]!, i2 = indices[base + 2]!;
+      const prev = i0 === i ? i2 : i1 === i ? i0 : i2 === i ? i1 : -1;
+      if (prev < 0) throw new Error(invalid);
       const next = ring.get(prev);
       if (next === undefined || (next === first) !== (step === ring.size)) throw new Error(invalid);
       face = next;
     }
   }
-  if (hasIntersections(raw)) throw new Error(invalid);
+  if (hasIntersectionsFlat(vertices, indices)) throw new Error(invalid);
   const shells: Shell[] = [];
-  const visited = new Uint8Array(indices.length);
-  for (let start = 0; start < indices.length; ++start) {
+  const visited = new Uint8Array(faceCount);
+  for (let start = 0; start < faceCount; ++start) {
     if (visited[start]) continue;
-    const origin = positions[indices[start]![0]]!;
-    const shell: Shell = {faces:[start],min:[...origin],max:[...origin],sixVolume:0};
+    const o0 = indices[start * 3]! * 3;
+    const ox = vertices[o0]!, oy = vertices[o0 + 1]!, oz = vertices[o0 + 2]!;
+    const shell: Shell = { faces: [start], min: [ox, oy, oz], max: [ox, oy, oz], sixVolume: 0 };
     visited[start] = 1;
-    for (const face of shell.faces) {
-      const tri = indices[face]!;
-      const a = positions[tri[0]]!, b = positions[tri[1]]!, c = positions[tri[2]]!;
-      shell.sixVolume += dot(sub(a,origin),cross(sub(b,a),sub(c,a)));
-      for (const slot of axes) {
-        const i = tri[slot], j = tri[(slot+1)%3]!;
-        const next = edges[j]!.get(i);
+    for (let fi = 0; fi < shell.faces.length; fi++) {
+      const base = shell.faces[fi]! * 3;
+      const i0 = indices[base]!, i1 = indices[base + 1]!, i2 = indices[base + 2]!;
+      const a0 = i0 * 3, b0 = i1 * 3, c0 = i2 * 3;
+      const ax = vertices[a0]!, ay = vertices[a0 + 1]!, az = vertices[a0 + 2]!;
+      const bx = vertices[b0]!, by = vertices[b0 + 1]!, bz = vertices[b0 + 2]!;
+      const cx = vertices[c0]!, cy = vertices[c0 + 1]!, cz = vertices[c0 + 2]!;
+      const abx = bx - ax, aby = by - ay, abz = bz - az;
+      const acx = cx - ax, acy = cy - ay, acz = cz - az;
+      shell.sixVolume +=
+        (ax - ox) * (aby * acz - abz * acy) +
+        (ay - oy) * (abz * acx - abx * acz) +
+        (az - oz) * (abx * acy - aby * acx);
+      for (let slot = 0; slot < 3; slot++) {
+        const vi = slot === 0 ? i0 : slot === 1 ? i1 : i2;
+        const vj = slot === 0 ? i1 : slot === 1 ? i2 : i0;
+        const next = edges[vj]!.get(vi);
         if (next === undefined) throw new Error(invalid);
         if (!visited[next]) {
           visited[next] = 1;
           shell.faces.push(next);
         }
-        for (const d of axes) {
-          shell.min[d] = Math.min(shell.min[d],positions[i]![d]);
-          shell.max[d] = Math.max(shell.max[d],positions[i]![d]);
-        }
+        const vo = vi * 3;
+        const vx = vertices[vo]!, vy = vertices[vo + 1]!, vz = vertices[vo + 2]!;
+        if (vx < shell.min[0]) shell.min[0] = vx;
+        if (vy < shell.min[1]) shell.min[1] = vy;
+        if (vz < shell.min[2]) shell.min[2] = vz;
+        if (vx > shell.max[0]) shell.max[0] = vx;
+        if (vy > shell.max[1]) shell.max[1] = vy;
+        if (vz > shell.max[2]) shell.max[2] = vz;
       }
     }
     if (!Number.isFinite(shell.sixVolume) || Math.abs(shell.sixVolume) <= 6e-12) throw new Error(invalid);
     shells.push(shell);
   }
-  for (const shell of shells) {
-    const point = positions[indices[shell.faces[0]!]![0]]!;
+  for (let s = 0; s < shells.length; s++) {
+    const shell = shells[s]!;
+    const po = indices[shell.faces[0]! * 3]! * 3;
+    const px = vertices[po]!, py = vertices[po + 1]!, pz = vertices[po + 2]!;
     let depth = 0;
-    for (const other of shells) {
-      if (other === shell || axes.some(d => shell.min[d] < other.min[d] || shell.max[d] > other.max[d])) continue;
-      if (shellContains(raw,other,point)) depth++;
+    for (let o = 0; o < shells.length; o++) {
+      if (o === s) continue;
+      const other = shells[o]!;
+      if (
+        shell.min[0] < other.min[0] || shell.max[0] > other.max[0] ||
+        shell.min[1] < other.min[1] || shell.max[1] > other.max[1] ||
+        shell.min[2] < other.min[2] || shell.max[2] > other.max[2]
+      ) continue;
+      if (shellContainsFlat(vertices, indices, other, px, py, pz)) depth++;
     }
     if ((shell.sixVolume < 0) !== (depth % 2 === 1)) throw new Error(invalid);
   }
+}
+
+function validateFlatMeshStructure(mesh: CadMesh3D): { vertices: number[]; indices: number[]; vCount: number } {
+  if ("positions" in mesh) throw new Error("Use vertices instead of positions");
+  const vertices = mesh.vertices;
+  if (!Array.isArray(vertices) || vertices.length % 3 !== 0) {
+    throw new Error("vertices length must be divisible by 3");
+  }
+  for (let i = 0; i < vertices.length; i++) {
+    if (!Number.isFinite(vertices[i])) throw new Error("vertices must be finite");
+  }
+  const indices = mesh.indices;
+  if (!Array.isArray(indices) || indices.length % 3 !== 0) {
+    throw new Error("indices length must be divisible by 3");
+  }
+  const vCount = vertices.length / 3;
+  for (let i = 0; i < indices.length; i++) {
+    const v = indices[i]!;
+    if (!Number.isFinite(v)) throw new Error("indices must be finite");
+    if (!Number.isInteger(v) || v < 0 || v >= vCount) {
+      throw new Error("Mesh index out of range or not an integer");
+    }
+  }
+  if (!vCount || !indices.length) throw new Error("mesh must contain at least one triangle");
+  if (mesh.normals !== undefined) {
+    const normals = mesh.normals;
+    if (!Array.isArray(normals) || normals.length % 3 !== 0) {
+      throw new Error("normals length must be divisible by 3");
+    }
+    for (let i = 0; i < normals.length; i++) {
+      if (!Number.isFinite(normals[i])) throw new Error("normals must be finite");
+    }
+    if (normals.length !== vertices.length) throw new Error("Expected one normal per vertex");
+  }
+  return { vertices, indices, vCount };
+}
+
+function fingerprintMesh(vertices: readonly number[], indices: readonly number[]): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < vertices.length; i++) {
+    const v = vertices[i]!;
+    HASH_F64[0] = v === 0 ? 0 : v;
+    const lo = HASH_U32[0]!;
+    const hi = HASH_U32[1]!;
+    h1 = Math.imul(h1 ^ lo, 0x01000193) >>> 0;
+    h1 = Math.imul(h1 ^ hi, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (hi + i), 0x85ebca6b) >>> 0;
+    h2 = Math.imul(h2 ^ lo, 0xc2b2ae35) >>> 0;
+  }
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i]!;
+    h1 = Math.imul(h1 ^ idx, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (idx + i), 0x85ebca6b) >>> 0;
+  }
+  return `${vertices.length}:${indices.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function meshEqualsCached(
+  vertices: readonly number[],
+  indices: readonly number[],
+  entry: VerifiedMeshCacheEntry,
+): boolean {
+  if (entry.vertices.length !== vertices.length || entry.indices.length !== indices.length) return false;
+  for (let i = 0; i < vertices.length; i++) {
+    if (vertices[i] !== entry.vertices[i]) return false;
+  }
+  for (let i = 0; i < indices.length; i++) {
+    if (indices[i] !== entry.indices[i]) return false;
+  }
+  return true;
 }
 
 // A closed oriented manifold has exactly one cycle of incident faces at each
 // vertex. A repeated outgoing half-edge is bad winding or a non-manifold edge;
 // multiple cycles would admit two shells touching only at a pinched vertex.
 export function verifyStoredSolidMesh(mesh: CadMesh3D): CadMesh3D {
-  const raw = cadMeshToRustMesh(mesh);
-  const { positions, indices } = raw;
-  const keys = positions.map(p => p.map(x => Math.sign(x)*Math.round(Math.abs(x)*1e7)).join(","));
+  const { vertices, indices, vCount } = validateFlatMeshStructure(mesh);
+  const canCache = vertices.length + indices.length <= MAX_VERIFIED_MESH_CACHE_ELEMENTS;
+  const cacheKey = canCache ? fingerprintMesh(vertices, indices) : "";
+  if (canCache) {
+    const cached = verifiedMeshCache.get(cacheKey);
+    if (cached && meshEqualsCached(vertices, indices, cached)) {
+      return {
+        ...mesh,
+        isWatertight: true,
+        volumeMm3: cached.volumeMm3,
+        surfaceAreaMm2: cached.surfaceAreaMm2,
+        centroid: [cached.centroid[0], cached.centroid[1], cached.centroid[2]],
+        bbox: {
+          min: [cached.bboxMin[0], cached.bboxMin[1], cached.bboxMin[2]],
+          max: [cached.bboxMax[0], cached.bboxMax[1], cached.bboxMax[2]],
+        },
+      };
+    }
+  }
+
+  const posIds = new Int32Array(vCount);
+  const posTable = new Map<string, number>();
+  let nextPosId = 0;
+  for (let i = 0; i < vCount; i++) {
+    const o = i * 3;
+    const x = vertices[o]!, y = vertices[o + 1]!, z = vertices[o + 2]!;
+    const pk =
+      `${Math.sign(x) * Math.round(Math.abs(x) * 1e7)},` +
+      `${Math.sign(y) * Math.round(Math.abs(y) * 1e7)},` +
+      `${Math.sign(z) * Math.round(Math.abs(z) * 1e7)}`;
+    let pid = posTable.get(pk);
+    if (pid === undefined) {
+      pid = nextPosId++;
+      posTable.set(pk, pid);
+    }
+    posIds[i] = pid;
+  }
+
   const triangles = new Set<string>();
-  const links = positions.map(() => new Map<number, number>());
+  const links = new Array<Map<number, number>>(vCount);
+  for (let i = 0; i < vCount; i++) links[i] = new Map<number, number>();
   const invalid = "Expected a watertight 2-manifold mesh with consistent winding";
-  function link(i: number, j: number, face: number) {
-    const ring = links[i]!;
-    if (ring.has(j)) throw new Error(invalid);
-    ring.set(j, face);
-  }
-  const origin = positions[0]!;
-  const min = [...origin] as [number,number,number], max = [...min] as [number,number,number];
-  const moment: [number,number,number] = [0,0,0];
+
+  const ox = vertices[0]!, oy = vertices[1]!, oz = vertices[2]!;
+  let minX = ox, minY = oy, minZ = oz;
+  let maxX = ox, maxY = oy, maxZ = oz;
+  let mx = 0, my = 0, mz = 0;
   let sixVolume = 0, surfaceAreaMm2 = 0;
-  for (const [face,[i,j,k]] of indices.entries()) {
-    const key = [keys[i],keys[j],keys[k]].sort().join(";");
-    if (triangles.has(key)) throw new Error(invalid);
-    triangles.add(key);
-    const a = positions[i]!, b = positions[j]!, c = positions[k]!;
-    const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
-    const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
-    const nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
-    const twiceArea = Math.hypot(nx,ny,nz);
+  const faceCount = indices.length / 3;
+
+  for (let face = 0; face < faceCount; face++) {
+    const base = face * 3;
+    const i = indices[base]!, j = indices[base + 1]!, k = indices[base + 2]!;
+    let k0 = posIds[i]!, k1 = posIds[j]!, k2 = posIds[k]!;
+    if (k0 > k1) { const t = k0; k0 = k1; k1 = t; }
+    if (k1 > k2) { const t = k1; k1 = k2; k2 = t; }
+    if (k0 > k1) { const t = k0; k0 = k1; k1 = t; }
+    const tk = `${k0}:${k1}:${k2}`;
+    if (triangles.has(tk)) throw new Error(invalid);
+    triangles.add(tk);
+
+    const oi = i * 3, oj = j * 3, ok = k * 3;
+    const ax = vertices[oi]!, ay = vertices[oi + 1]!, az = vertices[oi + 2]!;
+    const ux = vertices[oj]! - ax, uy = vertices[oj + 1]! - ay, uz = vertices[oj + 2]! - az;
+    const vx = vertices[ok]! - ax, vy = vertices[ok + 1]! - ay, vz = vertices[ok + 2]! - az;
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const twiceArea = Math.sqrt(nx * nx + ny * ny + nz * nz);
     if (twiceArea < 1e-12) throw new Error("Degenerate solid mesh triangle");
-    link(i,j,face); link(j,k,face); link(k,i,face);
-    surfaceAreaMm2 += twiceArea / 2;
+
+    const ri = links[i]!; if (ri.has(j)) throw new Error(invalid); ri.set(j, face);
+    const rj = links[j]!; if (rj.has(k)) throw new Error(invalid); rj.set(k, face);
+    const rk = links[k]!; if (rk.has(i)) throw new Error(invalid); rk.set(i, face);
+
+    surfaceAreaMm2 += twiceArea * 0.5;
     // Divergence theorem in a local frame avoids cancellation for translated parts.
-    const determinant = (a[0]-origin[0])*nx + (a[1]-origin[1])*ny + (a[2]-origin[2])*nz;
-    sixVolume += determinant;
-    for (const d of [0,1,2] as const) {
-      moment[d] += determinant * ((a[d]-origin[d]) + (b[d]-origin[d]) + (c[d]-origin[d])) / 4;
-    }
+    const dax = ax - ox, day = ay - oy, daz = az - oz;
+    const dbx = vertices[oj]! - ox, dby = vertices[oj + 1]! - oy, dbz = vertices[oj + 2]! - oz;
+    const dcx = vertices[ok]! - ox, dcy = vertices[ok + 1]! - oy, dcz = vertices[ok + 2]! - oz;
+    const det = dax * nx + day * ny + daz * nz;
+    sixVolume += det;
+    const w = det * 0.25;
+    mx += w * (dax + dbx + dcx);
+    my += w * (day + dby + dcy);
+    mz += w * (daz + dbz + dcz);
   }
-  verifyShells(raw,links,invalid);
-  for (let i = 0; i < positions.length; ++i) {
-    for (const d of axes) {
-      min[d] = Math.min(min[d], positions[i]![d]);
-      max[d] = Math.max(max[d], positions[i]![d]);
-    }
+
+  verifyShellsFlat(vertices, indices, links, invalid);
+
+  for (let i = 0; i < vertices.length; i += 3) {
+    const x = vertices[i]!, y = vertices[i + 1]!, z = vertices[i + 2]!;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
   }
-  for (const d of [0,1,2] as const) moment[d] = origin[d] + moment[d] / sixVolume;
-  if (!(sixVolume > 0) || ![sixVolume,surfaceAreaMm2,...moment].every(Number.isFinite)) {
+  const cx = ox + mx / sixVolume;
+  const cy = oy + my / sixVolume;
+  const cz = oz + mz / sixVolume;
+  if (!(sixVolume > 0) || !Number.isFinite(sixVolume) || !Number.isFinite(surfaceAreaMm2) ||
+      !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) {
     throw new Error("Invalid mesh winding or non-positive solid metrics");
   }
-  return { ...mesh, isWatertight:true, volumeMm3:sixVolume/6, surfaceAreaMm2, centroid:moment, bbox:{min,max} };
+  const volumeMm3 = sixVolume / 6;
+  if (canCache) {
+    if (verifiedMeshCache.size >= MAX_VERIFIED_MESH_CACHE && !verifiedMeshCache.has(cacheKey)) {
+      const oldestKey = verifiedMeshCache.keys().next().value;
+      if (oldestKey !== undefined) verifiedMeshCache.delete(oldestKey);
+    }
+    verifiedMeshCache.set(cacheKey, {
+      vertices: Float64Array.from(vertices),
+      indices: Uint32Array.from(indices),
+      volumeMm3,
+      surfaceAreaMm2,
+      centroid: [cx, cy, cz],
+      bboxMin: [minX, minY, minZ],
+      bboxMax: [maxX, maxY, maxZ],
+    });
+  }
+  return {
+    ...mesh,
+    isWatertight: true,
+    volumeMm3,
+    surfaceAreaMm2,
+    centroid: [cx, cy, cz],
+    bbox: { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+  };
 }
 
 export function validateStoredMeshes(props: Readonly<Record<string, unknown>>): CadMesh3D | undefined {
@@ -1158,6 +1612,21 @@ export function resolveAssembly(props:Readonly<Record<string,unknown>>) {
   );
 }
 
+function readStoredMeshUnverified(props: Readonly<Record<string, unknown>>): CadMesh3D | undefined {
+  for (const candidate of [props.mesh, props.solid]) {
+    if (candidate === undefined) continue;
+    if (!candidate || typeof candidate !== "object") throw new Error("Invalid stored mesh");
+    return candidate as CadMesh3D;
+  }
+  return undefined;
+}
+
+function isCompactedTier2Metrics(props: Readonly<Record<string, unknown>>): Record<string, unknown> | undefined {
+  const m = props.metrics;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return undefined;
+  return (m as Record<string, unknown>).tier === "tier2-occt" ? (m as Record<string, unknown>) : undefined;
+}
+
 export function resolveNodeMesh(props: Readonly<Record<string, unknown>>): CadMesh3D | undefined {
   if(props.assembly!==undefined)return resolveAssembly(props).preview;
   const stored = validateStoredMeshes(props);
@@ -1165,6 +1634,44 @@ export function resolveNodeMesh(props: Readonly<Record<string, unknown>>): CadMe
   if (props.features === undefined) return stored;
   if (!Array.isArray(props.features)) throw new Error("Invalid features");
   if (!props.features.length) return undefined;
+  if (!stored) {
+    const compacted = isCompactedTier2Metrics(props);
+    if (compacted) {
+      if (typeof compacted.exactRecipe === "string" && JSON.stringify(exactRecipe(props.features, props.variables)) !== compacted.exactRecipe) {
+        throw Error("BREP_STALE_PREVIEW");
+      }
+      return undefined; // Never approximate a compacted Tier-2 exact B-Rep with Tier-1
+    }
+  }
+  if (stored?.tier === "tier2-occt" || !hasCadWasm()) return stored;
+  const feature = lowerOptionalSolidFeature(props.features, (props.variables ?? {}) as Record<string, number>);
+  return feature ? buildKernelSolid(feature) : undefined;
+}
+
+/**
+ * Lightweight mesh resolver for read-only `foldToJsx` (`get_jsx`) summaries.
+ * Skips full BVH self-intersection and shell ray-cast verification so JSX
+ * readbacks stay well within `PLUGIN_TIMEOUTS.compileGeometryMs` (150 ms).
+ * Validation, compilation, and export paths still use strict `resolveNodeMesh`.
+ */
+export function resolveNodeMeshForFold(props: Readonly<Record<string, unknown>>): CadMesh3D | undefined {
+  if (props.assembly !== undefined) return resolveAssembly(props).preview;
+  const stored = readStoredMeshUnverified(props);
+  if (stored?.exactRecipe !== undefined && JSON.stringify(exactRecipe(props.features, props.variables)) !== stored.exactRecipe) {
+    throw Error("BREP_STALE_PREVIEW");
+  }
+  if (props.features === undefined) return stored;
+  if (!Array.isArray(props.features)) throw new Error("Invalid features");
+  if (!props.features.length) return undefined;
+  if (!stored) {
+    const compacted = isCompactedTier2Metrics(props);
+    if (compacted) {
+      if (typeof compacted.exactRecipe === "string" && JSON.stringify(exactRecipe(props.features, props.variables)) !== compacted.exactRecipe) {
+        throw Error("BREP_STALE_PREVIEW");
+      }
+      return undefined; // Never approximate a compacted Tier-2 exact B-Rep with Tier-1
+    }
+  }
   if (stored?.tier === "tier2-occt" || !hasCadWasm()) return stored;
   const feature = lowerOptionalSolidFeature(props.features, (props.variables ?? {}) as Record<string, number>);
   return feature ? buildKernelSolid(feature) : undefined;
@@ -1191,6 +1698,7 @@ export function projectViewsViaWasm(req: {
   title?: string;
   sheetNumber?: string;
   material?: string;
+  revision?: string;
   verificationSummary?: string;
   showHiddenLines?: boolean;
   showCenterlines?: boolean;
@@ -1286,6 +1794,7 @@ export function projectViewsViaWasm(req: {
       sheetNumber: req.sheetNumber ?? "CAD-001",
       sheetSize: req.sheetSize,
       ...(req.material ? { material: req.material } : {}),
+      ...(req.revision ? { revision: req.revision } : {}),
       ...(req.verificationSummary ? { verification: req.verificationSummary } : {}),
       units: "mm",
     },

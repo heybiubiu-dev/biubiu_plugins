@@ -52,7 +52,7 @@ export function buildPortableFallbackNodes(input: {
   const { idPrefix, title, subtitle, width, height, entities } = input;
   const w = Math.max(10, width);
   const h = Math.max(10, height);
-  const accent = input.accentColor ?? "#0284C7";
+  const accent = input.accentColor ?? "#0369A1";
   const nodes: Array<Record<string, unknown>> = [
     {
       id: `${idPrefix}_paper`,
@@ -182,11 +182,11 @@ function normalizeSvgTextGlyphs(raw: string): string {
   return raw.replaceAll("\u2300", "\u00D8");
 }
 
-function arrowHeadPath(tipX: number, tipY: number, fromX: number, fromY: number, fill: string, len = 2.2, halfW = 0.45): string {
+function arrowHeadPath(tipX: number, tipY: number, fromX: number, fromY: number, fill: string, len = 2.2, halfW = 0.45, minDist = 4.5): string {
   const dx = tipX - fromX;
   const dy = tipY - fromY;
   const dist = Math.hypot(dx, dy);
-  if (dist < 4.5) return "";
+  if (dist < minDist) return "";
   const ux = dx / dist;
   const uy = dy / dist;
   const bx = tipX - ux * len;
@@ -260,6 +260,7 @@ interface PrimitiveInput {
   entities: ReadonlyArray<CadEntity2D>;
   showCenterlines?: boolean;
   showHiddenLines?: boolean;
+  strokeScale?: number;
 }
 
 export function renderEntityPrimitives(input: PrimitiveInput): string {
@@ -267,6 +268,8 @@ export function renderEntityPrimitives(input: PrimitiveInput): string {
 }
 
 function paintPrimitives(input: PrimitiveInput): string {
+  const s = Number.isFinite(input.strokeScale) && input.strokeScale! > 0 ? input.strokeScale! : 1;
+  const scaleFont = (raw?: number) => (s > 2 && typeof raw === "number" && raw > 20 ? raw : (raw ?? 3.5) * s);
   const parts: string[] = [];
   for (const e of input.entities) {
     const layer = entityLayer(e).toUpperCase();
@@ -277,50 +280,56 @@ function paintPrimitives(input: PrimitiveInput): string {
     if (!entityIsVisible(e,input)) continue;
     parts.push(`<g data-layer="${escXml(entityLayer(e))}">`);
     const stroke = construction ? "#64748B" : isCenter ? "#0284C7" : isDim ? "#047857" : isHidden ? "#475569" : "#0F172A";
-    const dash = construction ? ` stroke-dasharray="3 1.5"` : isCenter ? ` stroke-dasharray="8 2 2 2"` : isHidden ? ` stroke-dasharray="4 2"` : "";
-    const sw = construction ? 0.18 : isCenter || isDim ? 0.25 : isHidden ? 0.3 : 0.5;
+    const dash = construction
+      ? ` stroke-dasharray="${fmtNum(3 * s)} ${fmtNum(1.5 * s)}"`
+      : isCenter
+        ? ` stroke-dasharray="${fmtNum(8 * s)} ${fmtNum(2 * s)} ${fmtNum(2 * s)} ${fmtNum(2 * s)}"`
+        : isHidden
+          ? ` stroke-dasharray="${fmtNum(4 * s)} ${fmtNum(2 * s)}"`
+          : "";
+    const sw = fmtNum((construction ? 0.18 : isCenter || isDim ? 0.25 : isHidden ? 0.3 : 0.5) * s);
     if (e.kind === "point" && e.x1 !== undefined && e.y1 !== undefined) {
-      parts.push(`<circle cx="${fmtNum(e.x1)}" cy="${fmtNum(e.y1)}" r="0.25" fill="${stroke}"/>`);
+      parts.push(`<circle cx="${fmtNum(e.x1)}" cy="${fmtNum(e.y1)}" r="${fmtNum(0.25 * s)}" fill="${stroke}"/>`);
     } else if (e.kind === "hatch" && e.loops?.length) {
       const path = e.loops.map((loop) => "M " + loop.map((p) => fmtNum(p.x)+" "+fmtNum(p.y)).join(" L ") + " Z").join(" ");
       let fill = stroke;
       if ((e.pattern ?? "SOLID").toUpperCase() !== "SOLID") {
         const id = "hatch-" + parts.length;
-        const pitch = fmtNum(Math.max(0.1, 3 * (e.scale ?? 1)));
-        parts.push(`<defs><pattern id="${id}" width="${pitch}" height="${pitch}" patternUnits="userSpaceOnUse" patternTransform="rotate(${fmtNum(e.rotationDeg ?? 0)})"><path d="M 0 0 V ${pitch}" stroke="${stroke}" stroke-width="0.35"/></pattern></defs>`);
+        const pitch = fmtNum(Math.max(0.1 * s, 3 * (e.scale ?? 1) * s));
+        parts.push(`<defs><pattern id="${id}" width="${pitch}" height="${pitch}" patternUnits="userSpaceOnUse" patternTransform="rotate(${fmtNum(e.rotationDeg ?? 0)})"><path d="M 0 0 V ${pitch}" stroke="${stroke}" stroke-width="${fmtNum(0.35 * s)}"/></pattern></defs>`);
         fill = "url(#" + id + ")";
       }
       parts.push(`<path d="${path}" fill="${fill}" fill-rule="evenodd"/>`);
     } else if ((e.kind === "line" || e.kind === "dimension") && typeof e.x1 === "number" && typeof e.y1 === "number" && typeof e.x2 === "number" && typeof e.y2 === "number") {
       if (e.dimKind === "linear" && e.textAt) {
-        const angle = (e.dimRotationDeg ?? 0)*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
+        const angle = (e.dimRotationDeg ?? 0)*Math.PI/180, c = Math.cos(angle), sn = Math.sin(angle);
         const {x,y} = e.textAt;
         const projPt = (px:number,py:number) => {
-          const along = (px-x)*c + (py-y)*s;
-          return [x+along*c, y+along*s] as const;
+          const along = (px-x)*c + (py-y)*sn;
+          return [x+along*c, y+along*sn] as const;
         };
         const [d1x, d1y] = projPt(e.x1, e.y1);
         const [d2x, d2y] = projPt(e.x2, e.y2);
         const path = ["M",fmtNum(e.x1),fmtNum(e.y1),"L",fmtNum(d1x)+" "+fmtNum(d1y),fmtNum(d2x)+" "+fmtNum(d2y),fmtNum(e.x2),fmtNum(e.y2)];
         parts.push(`<path d="${path.join(" ")}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
         if (e.kind === "dimension") {
-          parts.push(arrowHeadPath(d1x, d1y, d2x, d2y, stroke));
-          parts.push(arrowHeadPath(d2x, d2y, d1x, d1y, stroke));
+          parts.push(arrowHeadPath(d1x, d1y, d2x, d2y, stroke, 2.2 * s, 0.45 * s, 4.5 * s));
+          parts.push(arrowHeadPath(d2x, d2y, d1x, d1y, stroke, 2.2 * s, 0.45 * s, 4.5 * s));
         }
       } else if (e.dimKind !== "angular" || !e.p15) {
         parts.push(`<line x1="${fmtNum(e.x1)}" y1="${fmtNum(e.y1)}" x2="${fmtNum(e.x2)}" y2="${fmtNum(e.y2)}" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
         if (e.kind === "dimension" && e.dimKind === "diameter") {
-          parts.push(arrowHeadPath(e.x1, e.y1, e.x2, e.y2, stroke));
-          parts.push(arrowHeadPath(e.x2, e.y2, e.x1, e.y1, stroke));
+          parts.push(arrowHeadPath(e.x1, e.y1, e.x2, e.y2, stroke, 2.2 * s, 0.45 * s, 4.5 * s));
+          parts.push(arrowHeadPath(e.x2, e.y2, e.x1, e.y1, stroke, 2.2 * s, 0.45 * s, 4.5 * s));
         } else if (e.kind === "dimension" && e.dimKind === "radius") {
-          parts.push(arrowHeadPath(e.x2, e.y2, e.x1, e.y1, stroke));
+          parts.push(arrowHeadPath(e.x2, e.y2, e.x1, e.y1, stroke, 2.2 * s, 0.45 * s, 4.5 * s));
         } else if (e.kind === "line" && e.id?.endsWith(".leader0")) {
-          parts.push(arrowHeadPath(e.x1, e.y1, e.x2, e.y2, stroke, 2.4, 0.55));
+          parts.push(arrowHeadPath(e.x1, e.y1, e.x2, e.y2, stroke, 2.4 * s, 0.55 * s, 4.5 * s));
         }
       }
       if (e.kind === "dimension") {
         const x = e.textAt?.x ?? (e.x1+e.x2)/2, y = e.textAt?.y ?? (e.y1+e.y2)/2;
-        const fontSize = e.heightMm ?? 3.5;
+        const fontSize = scaleFont(e.heightMm);
         const value = fmtNum(dimensionMeasurement(e), 2);
         if ((e.dimKind === "radius" || e.dimKind === "diameter") && e.textAt) {
           let ax = e.x2;
@@ -370,14 +379,14 @@ function paintPrimitives(input: PrimitiveInput): string {
         if (e.id?.endsWith(".datumTri") || e.id?.endsWith(".datumFrameTri")) {
           parts.push(`<path d="${path}" fill="#0F172A" stroke="none"/>`);
         } else if (e.id?.endsWith(".datumBox")) {
-          parts.push(`<path d="${path}" fill="#FFFFFF" stroke="#0F172A" stroke-width="0.35"/>`);
+          parts.push(`<path d="${path}" fill="#FFFFFF" stroke="#0F172A" stroke-width="${fmtNum(0.35 * s)}"/>`);
         } else {
           parts.push(`<path d="${path}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}/>`);
         }
       }
     } else if (e.kind === "text" && typeof e.x1 === "number" && typeof e.y1 === "number" && e.text) {
       const trimmed = e.text.trim();
-      const fontSize = e.heightMm ?? 3.5;
+      const fontSize = scaleFont(e.heightMm);
       if (layer === "GDT" && GDT_VECTOR_SYMBOLS.has(trimmed)) {
         const vec = renderGdtSymbolVector(trimmed, e.x1 + fontSize * 0.31, e.y1 - fontSize * 0.35, fontSize * 1.15);
         if (vec) {
@@ -592,6 +601,7 @@ export function renderEntitiesToMmSvg(input: {
   title: string;
   sheetNumber: string;
   material?: string;
+  revision?: string;
   verificationSummary?: string;
   entities: ReadonlyArray<CadEntity2D>;
   showCenterlines?: boolean;
@@ -613,6 +623,7 @@ export function renderEntitiesToMmSvg(input: {
   ];
 
   const { tx, ty, paperScale, tbScale, tbW, tbH, circles, centerLines, gMinX, gMinY, gMaxX, gMaxY, exceeds } = sheetLayout(input, input.precomputedBounds);
+  const strokeScale = Number.isFinite(input.scaleRatio) && input.scaleRatio > 0 ? input.scaleRatio : 1;
   if (exceeds) parts.push('<metadata data-diagnostic="VIEW_EXCEEDS_CELL"/>');
   parts.push(`<g transform="translate(${fmtNum(tx)} ${fmtNum(ty)}) scale(${paperScale})">`);
   if (input.showCenterlines !== false) {
@@ -624,11 +635,11 @@ export function renderEntitiesToMmSvg(input: {
         const len2 = dx * dx + dy * dy;
         if (len2 < 1e-6) return false;
         const t = Math.max(0, Math.min(1, ((px - l.x1) * dx + (py - l.y1) * dy) / len2));
-        return Math.hypot(px - (l.x1 + dx * t), py - (l.y1 + dy * t)) <= 1.0;
+        return Math.hypot(px - (l.x1 + dx * t), py - (l.y1 + dy * t)) <= 1.0 * strokeScale;
       });
     for (const c of circles) {
       if (!hasLineNear(c.cx, c.cy)) {
-        const ext = c.r + 3;
+        const ext = c.r + 3 * strokeScale;
         autoCtr.push(
           `<line x1="${fmtNum(c.cx - ext)}" y1="${fmtNum(c.cy)}" x2="${fmtNum(c.cx + ext)}" y2="${fmtNum(c.cy)}"/>`,
           `<line x1="${fmtNum(c.cx)}" y1="${fmtNum(c.cy - ext)}" x2="${fmtNum(c.cx)}" y2="${fmtNum(c.cy + ext)}"/>`,
@@ -643,17 +654,17 @@ export function renderEntitiesToMmSvg(input: {
         const cy = (gMinY + gMaxY) * 0.5;
         if (!hasLineNear(cx, cy)) {
           autoCtr.push(
-            `<line x1="${fmtNum(gMinX - 3)}" y1="${fmtNum(cy)}" x2="${fmtNum(gMaxX + 3)}" y2="${fmtNum(cy)}"/>`,
-            `<line x1="${fmtNum(cx)}" y1="${fmtNum(gMinY - 3)}" x2="${fmtNum(cx)}" y2="${fmtNum(gMaxY + 3)}"/>`,
+            `<line x1="${fmtNum(gMinX - 3 * strokeScale)}" y1="${fmtNum(cy)}" x2="${fmtNum(gMaxX + 3 * strokeScale)}" y2="${fmtNum(cy)}"/>`,
+            `<line x1="${fmtNum(cx)}" y1="${fmtNum(gMinY - 3 * strokeScale)}" x2="${fmtNum(cx)}" y2="${fmtNum(gMaxY + 3 * strokeScale)}"/>`,
           );
         }
       }
     }
     if (autoCtr.length > 0) {
-      parts.push(`<g data-layer="CENTER" fill="none" stroke="#DC2626" stroke-width="0.16" stroke-dasharray="5 1.2 0.8 1.2">${autoCtr.join("")}</g>`);
+      parts.push(`<g data-layer="CENTER" fill="none" stroke="#DC2626" stroke-width="${fmtNum(0.16 * strokeScale)}" stroke-dasharray="${fmtNum(5 * strokeScale)} ${fmtNum(1.2 * strokeScale)} ${fmtNum(0.8 * strokeScale)} ${fmtNum(1.2 * strokeScale)}">${autoCtr.join("")}</g>`);
     }
   }
-  parts.push(input.precomputedPrimitivesSvg !== undefined ? input.precomputedPrimitivesSvg : renderEntityPrimitives(input));
+  parts.push(input.precomputedPrimitivesSvg !== undefined ? input.precomputedPrimitivesSvg : renderEntityPrimitives({ ...input, strokeScale }));
   parts.push(`</g>`);
 
   // ISO/GB/ASME 4-row multi-cell Title block anchored flush inside inner border (12 mm margin),
@@ -674,8 +685,13 @@ export function renderEntitiesToMmSvg(input: {
   const coneX1 = isThirdAngle ? tbX + symW * 0.88 : tbX + symW * 0.44;
   const scaleLabel = formatIsoScale(input.scaleRatio);
   const matStr = input.material?.trim() || "UNSPECIFIED";
-  const titleText = input.sheetNumber ? `${input.title}  ${input.sheetNumber}` : input.title;
-  const metaText = `STD: ${input.standard} (${angleLabel})  SCALE: ${scaleLabel}  SIZE: ${input.sheetSize}  MAT: ${matStr}  UNIT: mm`;
+  const revStr = input.revision?.trim() || "";
+  const titleText =
+    input.sheetNumber && !input.title.toLowerCase().includes(input.sheetNumber.trim().toLowerCase())
+      ? `${input.title}  ${input.sheetNumber}`
+      : input.title;
+  const revPart = revStr ? `  REV: ${revStr}` : "";
+  const metaText = `STD: ${input.standard} (${angleLabel})  SCALE: ${scaleLabel}  SIZE: ${input.sheetSize}${revPart}  MAT: ${matStr}  UNIT: mm`;
   const rawVerify = input.verificationSummary?.trim() ?? "";
   const verifyLines = rawVerify ? rawVerify.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : [];
   const ver1 = verifyLines[0] ?? `STD: ${input.standard}  KERNEL: Tier-1 MIT`;
@@ -899,7 +915,7 @@ export function renderMeshOrbitToSvg(input:OrbitProjectionInput):string {
   // Painter's depth sort with directional Lambert shading
   const light = [0.42, 0.55, 0.72] as const;
   const triCount = Math.floor(mesh.indices.length / 3);
-  const faces: Array<{ i0: number; i1: number; i2: number; z: number; shade: number; interior: boolean }> = [];
+  const faces: Array<{ i0: number; i1: number; i2: number; z: number; shade: number; nx: number; ny: number; nz: number; interior: boolean }> = [];
   for (let t = 0; t < triCount; t += 1) {
     const i0 = mesh.indices[t * 3]!;
     const i1 = mesh.indices[t * 3 + 1]!;
@@ -916,8 +932,11 @@ export function renderMeshOrbitToSvg(input:OrbitProjectionInput):string {
     const nz = ax * by - ay * bx;
     const nLen = Math.hypot(nx, ny, nz);
     if (nLen < 1e-9) continue;
-    const ndl = Math.max(0.15, Math.abs((nx * light[0] + ny * light[1] + nz * light[2]) / nLen));
-    faces.push({ i0, i1, i2, z: (projZ[i0]! + projZ[i1]! + projZ[i2]!) / 3, shade: ndl, interior: !!section && nz < 0 });
+    const unx = nx / nLen;
+    const uny = ny / nLen;
+    const unz = nz / nLen;
+    const ndl = Math.max(0.15, Math.abs(unx * light[0] + uny * light[1] + unz * light[2]));
+    faces.push({ i0, i1, i2, z: (projZ[i0]! + projZ[i1]! + projZ[i2]!) / 3, shade: ndl, nx: unx, ny: uny, nz: unz, interior: !!section && unz < 0 });
   }
   faces.sort((a, b) => a.z - b.z);
 
@@ -926,10 +945,29 @@ export function renderMeshOrbitToSvg(input:OrbitProjectionInput):string {
     `<rect x="0" y="0" width="${w}" height="${h}" fill="#F8FAFC"/>`,
   ];
 
-  // Keep SVG compact for large CAD meshes by limiting polygon stroke detail past 4k triangles
-  const strokeAttr = input.showEdges === false || faces.length > 4000
-    ? ""
-    : ` stroke="#1E293B" stroke-width="0.45" stroke-linejoin="round"`;
+  // Suppress coplanar internal triangulation diagonals: keep only boundary, silhouette, or >25° crease edges.
+  const CREASE_COS = Math.cos((25 * Math.PI) / 180);
+  const drawCreaseEdges = input.showEdges !== false && faces.length <= 4000;
+  const edgeIncident = drawCreaseEdges ? new Map<string, number[]>() : null;
+  const vKey = (idx: number) =>
+    `${Math.round(mesh.vertices[idx * 3]! * 1000)},${Math.round(mesh.vertices[idx * 3 + 1]! * 1000)},${Math.round(mesh.vertices[idx * 3 + 2]! * 1000)}`;
+  const edgeKey = (a: number, b: number) => {
+    const ka = vKey(a);
+    const kb = vKey(b);
+    return ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+  };
+  if (edgeIncident) {
+    for (let fi = 0; fi < faces.length; fi += 1) {
+      const f = faces[fi]!;
+      for (const [u, v] of [[f.i0, f.i1], [f.i1, f.i2], [f.i2, f.i0]] as const) {
+        const k = edgeKey(u, v);
+        const list = edgeIncident.get(k);
+        if (list) list.push(fi);
+        else edgeIncident.set(k, [fi]);
+      }
+    }
+  }
+  const emittedEdges = drawCreaseEdges ? new Set<string>() : null;
   const batches = faces.length > 4000 ? triangleBatches(w, h) : null;
   for (let i = 0; i < faces.length; i += 1) {
     const f = faces[i]!;
@@ -940,7 +978,30 @@ export function renderMeshOrbitToSvg(input:OrbitProjectionInput):string {
     const cx = projX[f.i2]!, cy = projY[f.i2]!;
     const points = `${fmtNum(ax,1)},${fmtNum(ay,1)} ${fmtNum(bx,1)},${fmtNum(by,1)} ${fmtNum(cx,1)},${fmtNum(cy,1)}`;
     if (batches) batches.add(fill, points, ax, ay, bx, by, cx, cy);
-    else svgParts.push(`<polygon points="${points}" fill="${fill}"${strokeAttr}/>`);
+    else svgParts.push(`<polygon points="${points}" fill="${fill}" stroke="${fill}" stroke-width="0.35" stroke-linejoin="round"/>`);
+    if (edgeIncident && emittedEdges) {
+      for (const [u, v] of [[f.i0, f.i1], [f.i1, f.i2], [f.i2, f.i0]] as const) {
+        const k = edgeKey(u, v);
+        const inc = edgeIncident.get(k);
+        if (!inc) continue;
+        let isFeature = inc.length === 1;
+        if (!isFeature) {
+          for (const oi of inc) {
+            if (oi === i) continue;
+            const o = faces[oi]!;
+            const dot = f.nx * o.nx + f.ny * o.ny + f.nz * o.nz;
+            if (dot < CREASE_COS || (f.nz >= 0) !== (o.nz >= 0)) {
+              isFeature = true;
+              break;
+            }
+          }
+        }
+        if (isFeature && f.nz >= -1e-6 && !emittedEdges.has(k)) {
+          emittedEdges.add(k);
+          svgParts.push(`<line x1="${fmtNum(projX[u]!,1)}" y1="${fmtNum(projY[u]!,1)}" x2="${fmtNum(projX[v]!,1)}" y2="${fmtNum(projY[v]!,1)}" stroke="#1E293B" stroke-width="0.85" stroke-linecap="round"/>`);
+        }
+      }
+    }
   }
   batches?.emit(svgParts);
 

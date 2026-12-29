@@ -187,6 +187,61 @@ fn profile_parameters(profiles: &[NurbsCurve3], samples: usize) -> Result<Vec<f6
     Ok(params)
 }
 
+fn is_closed_ring(row: &[[f64; 3]]) -> bool {
+    row.len() >= 4 && len3(sub3(row[0], *row.last().unwrap())) <= 1e-6
+}
+
+/// Rotate and optionally reverse a closed loft cross-section ring so its seam
+/// and winding match the previous section, eliminating 90/180-degree twist bowties.
+fn align_closed_ring(prev: &[[f64; 3]], curr: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    let m = prev.len() - 1;
+    if m < 3 || curr.len() - 1 != m {
+        return curr.to_vec();
+    }
+    let centroid = |pts: &[[f64; 3]]| -> [f64; 3] {
+        let mut c = [0.0; 3];
+        for p in &pts[..m] {
+            c = add3(c, *p);
+        }
+        scale3(c, 1.0 / m as f64)
+    };
+    let cp = centroid(prev);
+    let cc = centroid(curr);
+    let mut best_cost = f64::INFINITY;
+    let mut best_shift = 0usize;
+    let mut best_rev = false;
+    for rev in [false, true] {
+        for shift in 0..m {
+            let mut cost = 0.0;
+            for k in 0..m {
+                let ci = if rev {
+                    (shift + m - k) % m
+                } else {
+                    (shift + k) % m
+                };
+                let d = sub3(sub3(prev[k], cp), sub3(curr[ci], cc));
+                cost += dot3(d, d);
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best_shift = shift;
+                best_rev = rev;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(curr.len());
+    for k in 0..m {
+        let ci = if best_rev {
+            (best_shift + m - k) % m
+        } else {
+            (best_shift + k) % m
+        };
+        out.push(curr[ci]);
+    }
+    out.push(out[0]);
+    out
+}
+
 impl NurbsSurface3 {
     pub fn try_loft(profiles: &[NurbsCurve3], sample_u: usize, max_deg_v: usize) -> Result<Self, String> {
         if profiles.len() < 2 {
@@ -198,11 +253,20 @@ impl NurbsSurface3 {
         if (nu-1).saturating_mul(nv) > crate::builders::MAX_CELLS {
             return Err("loft tessellation budget exceeded".into());
         }
-        let mut grid = Vec::with_capacity(nv);
+        let mut grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(nv);
         for prof in profiles {
             let (u0, u1) = prof.domain();
-            let row = params.iter().map(|&u| prof.point_at(u0 + (u1-u0)*u)).collect();
-            grid.push(row);
+            let row: Vec<[f64; 3]> = params.iter().map(|&u| prof.point_at(u0 + (u1-u0)*u)).collect();
+            let aligned = if let Some(prev) = grid.last() {
+                if is_closed_ring(prev) && is_closed_ring(&row) {
+                    align_closed_ring(prev, &row)
+                } else {
+                    row
+                }
+            } else {
+                row
+            };
+            grid.push(aligned);
         }
         let deg_v = (nv - 1).min(max_deg_v.max(1));
         let deg_u = 1;

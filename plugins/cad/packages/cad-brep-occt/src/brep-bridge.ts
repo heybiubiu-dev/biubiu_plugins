@@ -525,11 +525,42 @@ function evaluateNode(replicad: ReplicadModule, op: BrepSolidOp, child: (op: Bre
           createBrepDiagnostic("BREP_SHELL_FAILED", "error", "Shell operation requires an openFaces selector."),
         );
       }
+      const matchedFaces = filter(new replicad.FaceFinder()).find(shape);
+      const matchedCount = matchedFaces.length;
+      for (const face of matchedFaces) face.delete?.();
+      if (matchedCount === 0) {
+        throw new BrepOperationError(
+          createBrepDiagnostic(
+            "BREP_SHELL_FAILED",
+            "error",
+            `Shell (t=${op.thicknessMm} mm) matched 0 open faces. Apply shell before top-edge chamfer/fillet or verify openFaces.`,
+            { thicknessMm: op.thicknessMm, matchedFaces: 0 },
+          ),
+        );
+      }
+      const preVol = replicad.measureVolume(shape);
       try {
         // replicad shell() takes positive thickness inward or negative outward.
         const signedThickness = op.outward ? -op.thicknessMm : op.thicknessMm;
-        return safeSolidShape(shape.shell(signedThickness, filter), "shell");
+        const shelled = safeSolidShape(shape.shell(signedThickness, filter), "shell");
+        const postVol = replicad.measureVolume(shelled);
+        const noChange = op.outward
+          ? postVol <= preVol * (1 + 1e-4)
+          : postVol >= preVol * (1 - 1e-4);
+        if (!Number.isFinite(postVol) || postVol <= 0 || noChange) {
+          shelled.delete?.();
+          throw new BrepOperationError(
+            createBrepDiagnostic(
+              "BREP_SHELL_FAILED",
+              "error",
+              `Shell (t=${op.thicknessMm} mm) removed no material (pre=${preVol.toFixed(1)} mm³, post=${postVol.toFixed(1)} mm³). Apply shell before top-edge chamfer/fillet or verify openFaces.`,
+              { thicknessMm: op.thicknessMm, preVolumeMm3: preVol, postVolumeMm3: postVol },
+            ),
+          );
+        }
+        return shelled;
       } catch (err) {
+        if (err instanceof BrepOperationError) throw err;
         throw new BrepOperationError(
           createBrepDiagnostic(
             "BREP_SHELL_FAILED",

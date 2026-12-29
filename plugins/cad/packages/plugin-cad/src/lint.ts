@@ -59,7 +59,13 @@ export const cadLint: DomainLintContribution = {
             scaleRatio: unitSystem.scaleRatio,
           });
         }
-        const solid = (props.features === undefined ? props.solid ?? props.metrics : resolveNodeMesh(props)) as CadMesh3D | undefined;
+        const compactedTier2 =
+          Array.isArray(props.features) && props.features.length > 0 &&
+          props.metrics && typeof props.metrics === "object" &&
+          (props.metrics as Record<string, unknown>).tier === "tier2-occt"
+            ? props.metrics
+            : undefined;
+        const solid = (props.features === undefined ? props.solid ?? props.metrics : resolveNodeMesh(props) ?? compactedTier2) as CadMesh3D | undefined;
         if (solid) {
           if (!solid.isWatertight) {
             findings.push({
@@ -101,7 +107,13 @@ export const cadLint: DomainLintContribution = {
       }
 
       if (n.nodeType === "cad_solid_view") {
-        const mesh = (props.features === undefined && props.assembly===undefined ? props.mesh ?? props.metrics : resolveNodeMesh(props)) as CadMesh3D | undefined;
+        const compactedTier2 =
+          Array.isArray(props.features) && props.features.length > 0 &&
+          props.metrics && typeof props.metrics === "object" &&
+          (props.metrics as Record<string, unknown>).tier === "tier2-occt"
+            ? props.metrics
+            : undefined;
+        const mesh = (props.features === undefined && props.assembly===undefined ? props.mesh ?? props.metrics : resolveNodeMesh(props) ?? compactedTier2) as CadMesh3D | undefined;
         if (mesh) {
           if (!mesh.isWatertight) {
             findings.push({

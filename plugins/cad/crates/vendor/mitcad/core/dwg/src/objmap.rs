@@ -47,24 +47,61 @@ pub fn read(data: &[u8]) -> Result<BTreeMap<u64, u64>, DwgError> {
 
 /// Writes a map (the test files): the handles ascending.
 pub fn write(map: &BTreeMap<u64, u64>) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut run: Vec<u8> = Vec::new();
+    let mut out = Vec::with_capacity(map.len() * 4 + 32);
+    let mut run: Vec<u8> = Vec::with_capacity(2040);
+    let mut pair: Vec<u8> = Vec::with_capacity(24);
     let mut last = (0u64, 0i64);
     let flush = |out: &mut Vec<u8>, run: &mut Vec<u8>| {
         let size = (run.len() + 2) as u16;
-        let mut section = size.to_be_bytes().to_vec();
-        section.append(run);
-        let crc = crc16(0xC0C1, &section);
-        out.extend_from_slice(&section);
+        let start = out.len();
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(run);
+        let crc = crc16(0xC0C1, &out[start..]);
         out.extend_from_slice(&crc.to_be_bytes());
+        run.clear();
     };
     for (&handle, &location) in map {
-        let mut pair = Vec::new();
+        pair.clear();
         write_modular_char(&mut pair, handle - last.0);
         write_signed_modular_char(&mut pair, location as i64 - last.1);
         if run.len() + pair.len() > 2030 {
             flush(&mut out, &mut run);
             // The next run starts again from 0.
+            pair.clear();
+            write_modular_char(&mut pair, handle);
+            write_signed_modular_char(&mut pair, location as i64);
+        }
+        run.extend_from_slice(&pair);
+        last = (handle, location as i64);
+    }
+    if !run.is_empty() {
+        flush(&mut out, &mut run);
+    }
+    flush(&mut out, &mut run);
+    out
+}
+
+/// Writes an object map from pre-sorted `(handle, location)` pairs without building a `BTreeMap`.
+pub fn write_pairs(map: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(map.len() * 4 + 32);
+    let mut run: Vec<u8> = Vec::with_capacity(2040);
+    let mut pair: Vec<u8> = Vec::with_capacity(24);
+    let mut last = (0u64, 0i64);
+    let flush = |out: &mut Vec<u8>, run: &mut Vec<u8>| {
+        let size = (run.len() + 2) as u16;
+        let start = out.len();
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(run);
+        let crc = crc16(0xC0C1, &out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        run.clear();
+    };
+    for &(handle, location) in map {
+        pair.clear();
+        write_modular_char(&mut pair, handle - last.0);
+        write_signed_modular_char(&mut pair, location as i64 - last.1);
+        if run.len() + pair.len() > 2030 {
+            flush(&mut out, &mut run);
             pair.clear();
             write_modular_char(&mut pair, handle);
             write_signed_modular_char(&mut pair, location as i64);

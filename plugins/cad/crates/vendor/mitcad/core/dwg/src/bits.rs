@@ -473,14 +473,46 @@ impl BitWriter {
         self.bits(u64::from(v), 2)
     }
 
-    pub fn rc(&mut self, v: u8) -> &mut Self {
-        self.bits(u64::from(v), 8)
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.len = 0;
     }
 
-    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        for &v in b {
-            self.rc(v);
+    #[inline(always)]
+    pub fn rc(&mut self, v: u8) -> &mut Self {
+        let rem = self.len & 7;
+        if rem == 0 {
+            self.data.push(v);
+        } else {
+            let last = self.data.last_mut().unwrap();
+            *last |= v >> rem;
+            self.data.push(v << (8 - rem));
         }
+        self.len += 8;
+        self
+    }
+
+    #[inline]
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        if b.is_empty() {
+            return self;
+        }
+        let rem = self.len & 7;
+        if rem == 0 {
+            self.data.extend_from_slice(b);
+            self.len += b.len() * 8;
+            return self;
+        }
+        let inv = 8 - rem;
+        self.data.reserve(b.len());
+        let mut last = self.data.pop().unwrap();
+        for &v in b {
+            last |= v >> rem;
+            self.data.push(last);
+            last = v << inv;
+        }
+        self.data.push(last);
+        self.len += b.len() * 8;
         self
     }
 
@@ -621,8 +653,16 @@ impl BitWriter {
 
     /// Appends another writer's bits.
     pub fn append(&mut self, other: &BitWriter) -> &mut Self {
-        for i in 0..other.len {
-            self.bit(other.data[i / 8] >> (7 - i % 8) & 1 == 1);
+        let full_bytes = other.len / 8;
+        if full_bytes > 0 {
+            self.bytes(&other.data[..full_bytes]);
+        }
+        let rem = other.len & 7;
+        if rem > 0 {
+            let last = other.data[full_bytes];
+            for j in 0..rem {
+                self.bit((last >> (7 - j)) & 1 == 1);
+            }
         }
         self
     }

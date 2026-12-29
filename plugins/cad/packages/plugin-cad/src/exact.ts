@@ -27,6 +27,41 @@ function assertVerifiedMeta(meta: Record<string, unknown> | undefined) {
   }
 }
 
+export interface HostTier2Probe {
+  readonly available: boolean;
+  readonly sha256?: string;
+}
+
+const hostTier2ProbeCache = new WeakMap<object, Promise<HostTier2Probe>>();
+
+/**
+ * Probe the host's isolated Tier-2 OCCT companion once per host API object.
+ * Readiness requires an actual verified kernel evaluation (`1x1x1` box = `1 mm³`),
+ * never just a registered RPC method. Transient errors are not cached.
+ */
+export async function probeHostTier2(host: BiubiuHostApi | undefined): Promise<HostTier2Probe> {
+  if (!host?.invokeCompanion) return { available: false };
+  const cached = hostTier2ProbeCache.get(host);
+  if (cached) return cached;
+  const pending = (async (): Promise<HostTier2Probe> => {
+    const probe = await exactJob(host, () => ({
+      op: "build",
+      recipe: { size: [1, 1, 1], center: [0, 0, 0], finishes: [] },
+    }));
+    if (probe && Math.abs(probe.solid.volumeMm3 - 1) < 1e-9) {
+      return { available: true, sha256: probe.meta.wasmSha256 };
+    }
+    return { available: false };
+  })();
+  hostTier2ProbeCache.set(host, pending);
+  try {
+    return await pending;
+  } catch {
+    hostTier2ProbeCache.delete(host);
+    return { available: false };
+  }
+}
+
 export async function exactJob(host: BiubiuHostApi | undefined, job: () => Record<string, unknown>) {
   if (!host?.invokeCompanion) return null;
   const request = job();

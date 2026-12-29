@@ -1,5 +1,5 @@
 import { drawingEntities } from "./sheet-source.js";
-import { resolveNodeMesh } from "./wasm-bridge.js";
+import { resolveNodeMeshForFold } from "./wasm-bridge.js";
 import { tCad } from "./i18n.js";
 import type { PluginJsxProjection } from "@biubiu/plugin-sdk";
 
@@ -20,7 +20,13 @@ export function foldCadNodeToJsx(ctx: {
     ? sourceCode.split(/\r?\n/).length
     : 0;
 
-  const mesh = (resolveNodeMesh(props) ?? (props.features === undefined ? props.metrics : undefined)) as Record<string, unknown> | undefined;
+  const compactedTier2 =
+    Array.isArray(props.features) && props.features.length > 0 &&
+    props.metrics && typeof props.metrics === "object" &&
+    (props.metrics as Record<string, unknown>).tier === "tier2-occt"
+      ? props.metrics
+      : undefined;
+  const mesh = (resolveNodeMeshForFold(props) ?? (props.features === undefined || compactedTier2 ? props.metrics : undefined)) as Record<string, unknown> | undefined;
   const volume = typeof mesh?.volumeMm3 === "number" ? { volumeMm3: Math.round(mesh.volumeMm3 * 100) / 100 } : {};
   if (nodeType === "cad_sheet") {
     return {

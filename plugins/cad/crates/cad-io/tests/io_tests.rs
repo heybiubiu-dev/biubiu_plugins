@@ -375,3 +375,147 @@ fn r11_step_enumeration_cannot_swallow_the_next_entity() {
         assert_eq!(parsed, Err("malformed STEP enumeration token".into()));
     }
 }
+
+fn build_cdwg_sample(layers: &[&str], entity_count: usize, include_mixed: bool) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"CDWG");
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.push(4); // mm
+    b.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+    for l in layers {
+        let lb = l.as_bytes();
+        b.extend_from_slice(&(lb.len() as u16).to_le_bytes());
+        b.extend_from_slice(lb);
+    }
+    b.extend_from_slice(&(entity_count as u32).to_le_bytes());
+    for i in 0..entity_count {
+        let li = (i % layers.len()) as u16;
+        let x = (i as f64) * 2.5;
+        let y = (i % 50) as f64 * 1.5;
+        match if include_mixed { i % 4 } else { 0 } {
+            0 => {
+                b.push(1);
+                b.extend_from_slice(&li.to_le_bytes());
+                for v in [x, y, x + 10.0, y + 4.25] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            1 => {
+                b.push(2);
+                b.extend_from_slice(&li.to_le_bytes());
+                for v in [x + 5.0, y + 3.0, 2.25] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            2 => {
+                b.push(3);
+                b.extend_from_slice(&li.to_le_bytes());
+                for v in [x + 2.0, y + 1.0, 3.0, 0.25, 1.75] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            _ => {
+                b.push(4);
+                b.extend_from_slice(&li.to_le_bytes());
+                let closed = u8::from((i / 4) % 2 == 0);
+                b.push(closed);
+                b.extend_from_slice(&3u32.to_le_bytes());
+                let verts: [[f64; 3]; 3] = [
+                    [x, y, if closed == 1 { 0.25 } else { 0.0 }],
+                    [x + 6.0, y, 0.0],
+                    [x + 6.0, y + 4.0, 0.0],
+                ];
+                for v in verts {
+                    for c in v {
+                        b.extend_from_slice(&c.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    b
+}
+
+#[test]
+fn export_dwg_packed_roundtrips_mixed_entities_and_layers() {
+    let packed = build_cdwg_sample(&["0", "WALLS", "DIMS"], 1_000, true);
+    for ver in [2000u32, 2004, 2007, 2010, 2013, 2018] {
+        let dwg = cad_io::export_dwg_packed_bytes(&packed, ver)
+            .unwrap_or_else(|e| panic!("ver={ver} failed: {e}"));
+        if ver == 2018 && std::env::var("CAD_DUMP_FAST_DWG").as_deref() == Ok("1") {
+            let dir = std::path::PathBuf::from("../../.temp/cad/fast-dwg-audit");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("fast-mixed-1k-r2018.dwg"), &dwg).unwrap();
+            let big = build_cdwg_sample(&["0", "WALLS", "DIMS"], 100_000, true);
+            let big_dwg = cad_io::export_dwg_packed_bytes(&big, 2018).unwrap();
+            std::fs::write(dir.join("fast-mixed-100k-r2018.dwg"), &big_dwg).unwrap();
+        }
+        let parsed = import_dwg_bytes(&dwg)
+            .unwrap_or_else(|e| panic!("reimport ver={ver} failed: {e}"));
+        assert_eq!(parsed.units, "millimeters", "ver={ver}");
+        assert_eq!(parsed.entities.len(), 1_000, "ver={ver}");
+        assert_eq!(parsed.entity_counts.get("LINE").copied().unwrap_or(0), 250, "ver={ver}");
+        assert_eq!(parsed.entity_counts.get("CIRCLE").copied().unwrap_or(0), 250, "ver={ver}");
+        assert_eq!(parsed.entity_counts.get("ARC").copied().unwrap_or(0), 250, "ver={ver}");
+        assert_eq!(parsed.entity_counts.get("LWPOLYLINE").copied().unwrap_or(0), 250, "ver={ver}");
+        assert!(parsed.layers.iter().any(|l| l.name == "WALLS"), "ver={ver}");
+        assert!(parsed.layers.iter().any(|l| l.name == "DIMS"), "ver={ver}");
+        match &parsed.entities[0] {
+            CadEntity::Line { layer, start, end, .. } => {
+                assert_eq!(layer, "0");
+                assert!((start[0] - 0.0).abs() < 1e-9 && (start[1] - 0.0).abs() < 1e-9);
+                assert!((end[0] - 10.0).abs() < 1e-9 && (end[1] - 4.25).abs() < 1e-9);
+            }
+            other => panic!("expected Line at 0 for ver={ver}, got {other:?}"),
+        }
+        match &parsed.entities[1] {
+            CadEntity::Circle { layer, center, radius, .. } => {
+                assert_eq!(layer, "WALLS");
+                assert!((center[0] - 7.5).abs() < 1e-9 && (center[1] - 4.5).abs() < 1e-9);
+                assert!((radius - 2.25).abs() < 1e-9);
+            }
+            other => panic!("expected Circle at 1 for ver={ver}, got {other:?}"),
+        }
+        match &parsed.entities[2] {
+            CadEntity::Arc { layer, center, radius, start_angle, end_angle, .. } => {
+                assert_eq!(layer, "DIMS");
+                assert!((center[0] - 7.0).abs() < 1e-9 && (center[1] - 4.0).abs() < 1e-9);
+                assert!((radius - 3.0).abs() < 1e-9);
+                assert!((start_angle - 0.25).abs() < 1e-9 && (end_angle - 1.75).abs() < 1e-9);
+            }
+            other => panic!("expected Arc at 2 for ver={ver}, got {other:?}"),
+        }
+        match &parsed.entities[3] {
+            CadEntity::LwPolyline { layer, closed, vertices, .. } => {
+                assert_eq!(layer, "0");
+                assert!(*closed);
+                assert_eq!(vertices.len(), 3);
+                assert!((vertices[0].bulge - 0.25).abs() < 1e-9);
+                assert!((vertices[2].x - 13.5).abs() < 1e-9 && (vertices[2].y - 8.5).abs() < 1e-9);
+            }
+            other => panic!("expected LwPolyline at 3 for ver={ver}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn export_dwg_packed_rejects_malformed_inputs() {
+    assert!(cad_io::export_dwg_packed_bytes(b"NOPE", 2018).is_err());
+    let mut bad_ver = build_cdwg_sample(&["0"], 1, false);
+    bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert!(cad_io::export_dwg_packed_bytes(&bad_ver, 2018).is_err());
+    let mut trailing = build_cdwg_sample(&["0"], 1, false);
+    trailing.push(0xAA);
+    assert!(cad_io::export_dwg_packed_bytes(&trailing, 2018).is_err());
+    let mut truncated = build_cdwg_sample(&["0"], 1, false);
+    truncated.pop();
+    assert!(cad_io::export_dwg_packed_bytes(&truncated, 2018).is_err());
+    let mut bad_layer = build_cdwg_sample(&["0"], 1, false);
+    let layer_off = 4 + 4 + 1 + 4 + 2 + 1 + 4 + 1;
+    bad_layer[layer_off..layer_off + 2].copy_from_slice(&5u16.to_le_bytes());
+    assert!(cad_io::export_dwg_packed_bytes(&bad_layer, 2018).is_err());
+    let mut nan_coord = build_cdwg_sample(&["0"], 1, false);
+    let x1_off = 4 + 4 + 1 + 4 + 2 + 1 + 4 + 3;
+    nan_coord[x1_off..x1_off + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert!(cad_io::export_dwg_packed_bytes(&nan_coord, 2018).is_err());
+}

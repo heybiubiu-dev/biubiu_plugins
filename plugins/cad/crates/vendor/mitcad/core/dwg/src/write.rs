@@ -2154,8 +2154,12 @@ pub(crate) fn data_sections(
 /// A system page of R2004 on (the section map, the page map): its type,
 /// sizes, compression and checksum, then its compressed data, padded to 32
 /// bytes.
-fn r2004_system_page(kind: u32, data: &[u8]) -> Vec<u8> {
-    let compressed = crate::lz::compress(data);
+fn r2004_system_page_with(kind: u32, data: &[u8], literal_only: bool) -> Vec<u8> {
+    let compressed = if literal_only {
+        crate::lz::encode_literal(data)
+    } else {
+        crate::lz::compress(data)
+    };
     let mut out = Vec::new();
     for x in [kind, data.len() as u32, compressed.len() as u32, 2, 0] {
         le32(&mut out, x);
@@ -2165,6 +2169,10 @@ fn r2004_system_page(kind: u32, data: &[u8]) -> Vec<u8> {
     out.extend(compressed);
     out.resize(out.len().div_ceil(0x20) * 0x20, 0);
     out
+}
+
+fn r2004_system_page(kind: u32, data: &[u8]) -> Vec<u8> {
+    r2004_system_page_with(kind, data, false)
 }
 
 /// The R2004 and later file but R2007's (the specification's chapter 4):
@@ -2181,25 +2189,106 @@ pub(crate) fn assemble_r2004(
     metric: bool,
     seed: u64,
 ) -> Vec<u8> {
+    let sections = data_sections(v, header, content, date, metric, seed);
+    assemble_r2004_sections(v, sections)
+}
+
+/// Assembles an R2004/R2010/R2013/R2018 file from a pre-streamed `AcDb:Objects` buffer,
+/// pre-sorted `(handle, offset)` object map pairs, and pre-encoded classes section bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_r2004_stream(
+    v: Version,
+    header: Vec<u8>,
+    classes_bytes: Vec<u8>,
+    object_data: Vec<u8>,
+    map: &[(u64, u64)],
+    bodies: &[(u64, Vec<u8>)],
+    date: (i32, i32),
+    metric: bool,
+    seed: u64,
+) -> Vec<u8> {
+    use crate::container as c;
+    let mut deps = Vec::new();
+    le32(&mut deps, 0);
+    le32(&mut deps, 0);
+    let mut revisions = Vec::new();
+    let history: &[u32] = if v >= Version::R2007 {
+        &[0, 0, 1, 0]
+    } else {
+        &[0, 0, 0]
+    };
+    for x in history {
+        le32(&mut revisions, *x);
+    }
+    let mut template = Vec::new();
+    if v >= Version::R2007 {
+        small_text(&mut template, v, "");
+    } else {
+        le16(&mut template, 0);
+    }
+    le16(&mut template, u16::from(metric));
+    let mut sections = Vec::new();
+    let mut id = 8;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let summary = (v >= Version::R2007)
+        .then(|| DataSection::plain("AcDb:SummaryInfo", summary_info(v, date), next(), 0));
+    let preview = DataSection::plain("AcDb:Preview", empty_preview(), next(), 0);
+    let app =
+        (v >= Version::R2007).then(|| DataSection::plain("AcDb:AppInfo", app_info(v), next(), 0));
+    let storage = (v >= Version::R2013)
+        .then(|| DataSection::packed(c::DATA_STORAGE, crate::datastore::write(bodies), next()));
+    let deps = DataSection::plain("AcDb:FileDepList", deps, next(), 2);
+    sections.extend(summary);
+    sections.push(preview);
+    sections.extend(app);
+    sections.push(deps);
+    sections.extend(storage);
+    sections.extend([
+        DataSection::packed("AcDb:RevHistory", revisions, 8),
+        DataSection::packed(c::OBJECTS, object_data, 7),
+        DataSection::packed(
+            "AcDb:ObjFreeSpace",
+            object_free_space(v, map.len(), date),
+            6,
+        ),
+        DataSection::packed("AcDb:Template", template, 5),
+        DataSection::packed(c::HANDLES, crate::objmap::write_pairs(map), 4),
+        DataSection::packed(c::CLASSES, classes_bytes, 3),
+        DataSection::packed("AcDb:AuxHeader", aux_header(v, date, seed), 2),
+        DataSection::packed(c::HEADER, header, 1),
+    ]);
+    assemble_r2004_sections(v, sections)
+}
+
+fn assemble_r2004_sections(v: Version, sections: Vec<DataSection>) -> Vec<u8> {
     use crate::container as c;
     let maintenance = crate::header::maintenance_of(v);
     let number = version_number(v);
-    let sections = data_sections(v, header, content, date, metric, seed);
     // The data pages, numbered from 1, from 0x100 on.
     let mut pages: Vec<Vec<u8>> = Vec::new();
     let mut address = 0x100u64;
     let mut listed: Vec<Vec<(u32, u32, u64)>> = Vec::new();
     let mut first_page: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut pad_buf = Vec::new();
     for section in &sections {
         let mut list = Vec::new();
         for (k, chunk) in section.data.chunks(section.page).enumerate() {
             let number = pages.len() as u32 + 1;
-            let mut raw = chunk.to_vec();
-            raw.resize(section.page, 0);
-            let stored = if section.compressed {
-                crate::lz::compress(&raw)
+            let raw: &[u8] = if chunk.len() == section.page {
+                chunk
             } else {
-                raw
+                pad_buf.clear();
+                pad_buf.extend_from_slice(chunk);
+                pad_buf.resize(section.page, 0);
+                &pad_buf
+            };
+            let stored = if section.compressed {
+                crate::lz::compress(raw)
+            } else {
+                raw.to_vec()
             };
             let start = (k * section.page) as u64;
             let mut head = [0u32; 8];
@@ -2214,11 +2303,11 @@ pub(crate) fn assemble_r2004(
             let plain_head: Vec<u8> = head.iter().flat_map(|h| h.to_le_bytes()).collect();
             head[6] = page_checksum(head[7], &plain_head);
             let mask = 0x4164_536b_u32 ^ address as u32;
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity((32 + stored.len()).div_ceil(0x20) * 0x20);
             for h in head {
                 le32(&mut bytes, h ^ mask);
             }
-            bytes.extend(stored);
+            bytes.extend_from_slice(&stored);
             bytes.resize(bytes.len().div_ceil(0x20) * 0x20, 0);
             list.push((number, head[2], start));
             first_page.entry(section.name).or_insert(address);
@@ -2269,7 +2358,7 @@ pub(crate) fn assemble_r2004(
     let page_map_id = section_map_id + 1;
     // The page map lists every page with its size, itself too; its size
     // depends on its own length, so it is made until it settles.
-    let page_map = |own: u32| {
+    let page_map = |own: u32, literal_only: bool| {
         let mut m = Vec::new();
         for (k, bytes) in pages.iter().enumerate() {
             le32(&mut m, k as u32 + 1);
@@ -2282,11 +2371,33 @@ pub(crate) fn assemble_r2004(
             le32(&mut m, n);
             le32(&mut m, size);
         }
-        r2004_system_page(c::PAGE_MAP_TYPE, &m)
+        r2004_system_page_with(c::PAGE_MAP_TYPE, &m, literal_only)
     };
-    let mut pm = page_map(0);
-    for _ in 0..3 {
-        pm = page_map(pm.len() as u32);
+    let mut own = 0u32;
+    let mut pm = page_map(own, false);
+    let mut converged = false;
+    for _ in 0..8 {
+        let next = pm.len() as u32;
+        if next == own {
+            converged = true;
+            break;
+        }
+        own = next;
+        pm = page_map(own, false);
+    }
+    if !converged {
+        // Greedy LZ77 can 2-cycle across a 32-byte boundary (e.g. 320 <-> 352);
+        // fall back to a canonical literal-only LZ77 stream whose size is constant.
+        own = 0;
+        pm = page_map(own, true);
+        for _ in 0..4 {
+            let next = pm.len() as u32;
+            if next == own {
+                break;
+            }
+            own = next;
+            pm = page_map(own, true);
+        }
     }
     let section_map_at = address;
     let page_map_at = section_map_at + section_map.len() as u64;
@@ -2805,5 +2916,57 @@ mod tests {
         for index in [24, 29, 30, 31] {
             assert_eq!(line_weight_of_index(index), None);
         }
+    }
+
+    #[test]
+    fn page_map_self_size_converges_without_oscillation() {
+        // Sweep across R2018 page counts (especially near 0x20-byte page_map boundaries)
+        // and verify the encoded page_map entry for itself always matches the header's
+        // padded end offset.
+        let mut mask = vec![0u8; 0x100];
+        let mut r = 1u32;
+        for b in &mut mask {
+            r = r.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+            *b = (r >> 16) as u8;
+        }
+        let mut saw_literal_or_converged = 0usize;
+        for count in [17_810usize, 17_816, 17_817, 17_818, 17_822] {
+            let mut d = Drawing::new(Units::Millimeters);
+            d.layers.push(Layer::new("VISIBLE"));
+            for i in 0..count {
+                let x = (i as f64) * 0.1;
+                d.push(
+                    "VISIBLE",
+                    Geometry::Line {
+                        start: Point2::new(x, 0.0),
+                        end: Point2::new(x, 10.0),
+                    },
+                );
+            }
+            let bytes = drawing(&d, &options()).unwrap();
+            let mut h = [0u8; 0x6c];
+            for i in 0..0x6c {
+                h[i] = bytes[0x80 + i] ^ mask[i];
+            }
+            let last_page_end = u64::from_le_bytes(h[0x2c..0x34].try_into().unwrap());
+            let page_map_id = u32::from_le_bytes(h[0x50..0x54].try_into().unwrap());
+            let page_map_at = u64::from_le_bytes(h[0x54..0x5c].try_into().unwrap()) as usize + 0x100;
+            let pm_decomp = u32::from_le_bytes(bytes[page_map_at + 4..page_map_at + 8].try_into().unwrap()) as usize;
+            let pm_comp = u32::from_le_bytes(bytes[page_map_at + 8..page_map_at + 12].try_into().unwrap()) as usize;
+            let pm_data = crate::lz::decompress(&bytes[page_map_at + 20..page_map_at + 20 + pm_comp], pm_decomp).unwrap();
+            let mut self_size = None;
+            for chunk in pm_data.chunks_exact(8) {
+                let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+                let sz = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                if id == page_map_id {
+                    self_size = Some(u64::from(sz));
+                }
+            }
+            let expected_padded = last_page_end - (page_map_at as u64 - 0x100);
+            assert_eq!(self_size, Some(expected_padded), "page_map self size mismatch at count={count}");
+            assert_eq!((0x14 + pm_comp).div_ceil(0x20) * 0x20, expected_padded as usize, "page_map padded size mismatch at count={count}");
+            saw_literal_or_converged += 1;
+        }
+        assert_eq!(saw_literal_or_converged, 5);
     }
 }

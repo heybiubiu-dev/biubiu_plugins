@@ -60,6 +60,8 @@ pub mod to_dxf;
 // The 2D content written from DXF's groups as a drawing of any version
 // the reader reads from R2000 on: the reader's inverse (mitcad#4877).
 pub mod from_dxf;
+// High-throughput binary 2D drawing writer sharing from_dxf boilerplate (for 100k-1M+ entities).
+pub mod fast_write;
 // A damaged drawing read as far as it can be (Recover, mitcad#5229).
 pub mod recover;
 

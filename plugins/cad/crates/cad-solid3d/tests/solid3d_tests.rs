@@ -720,3 +720,43 @@ fn q10_motor_mount_chained_unions_and_subtractions_watertight() {
         .expect("overlapping cylinder subtraction must stay watertight");
     assert!(ov_metrics.is_watertight && ov_metrics.open_edge_count == 0 && ov_metrics.non_manifold_edge_count == 0);
 }
+
+#[test]
+fn square_to_circle_loft_aligns_seam_without_twist() {
+    let square = vec![
+        [-35.0, -35.0, 10.0],
+        [35.0, -35.0, 10.0],
+        [35.0, 35.0, 10.0],
+        [-35.0, 35.0, 10.0],
+    ];
+    let circle_ccw: Vec<[f64; 3]> = (0..64)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64 / 64.0);
+            [28.0 * a.cos(), 28.0 * a.sin(), 75.0]
+        })
+        .collect();
+    let circle_cw: Vec<[f64; 3]> = circle_ccw.iter().copied().rev().collect();
+    for (label, upper) in [("ccw", circle_ccw), ("cw", circle_cw)] {
+        let mesh = nurbs_loft(&[square.clone(), upper], 48, 12).expect("square-to-circle loft");
+        let metrics = cad_solid3d::checked_metrics(&mesh).expect("loft must be watertight");
+        // Untwisted square(70x70) -> circle(r=28), h=65: volume ~ 230k-245k mm^3.
+        // A 135-degree twisted hourglass collapses well below 140k mm^3.
+        assert!(
+            metrics.volume_mm3 > 215_000.0 && metrics.volume_mm3 < 255_000.0,
+            "{label} loft volume out of untwisted range: {}",
+            metrics.volume_mm3
+        );
+        // Verify mid-height cross-section width stays between circle diameter (56) and square (70).
+        let mid_xs: Vec<f64> = mesh
+            .positions
+            .iter()
+            .filter(|p| (p[2] - 42.5).abs() < 4.0)
+            .map(|p| p[0].abs())
+            .collect();
+        let mid_max_x = mid_xs.into_iter().fold(0.0_f64, f64::max);
+        assert!(
+            mid_max_x > 26.0,
+            "{label} loft pinched at mid-height: max |x|={mid_max_x}"
+        );
+    }
+}

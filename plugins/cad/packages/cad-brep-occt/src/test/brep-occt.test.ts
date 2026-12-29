@@ -208,6 +208,43 @@ test("real OCCT rolling-ball Fillet, Chamfer, and Shell produce exact analytical
     assert.equal(checkMeshWatertight(back), true);
     const mMetrics = computeTriangleMeshMetrics(back);
     assert.ok(Math.abs(mMetrics.volumeMm3 - 7152) < 1.0);
+
+    // Wave 2: fillet -> shell(normal [0,0,1]) -> chamfer succeeds as hollow housing (~97,947 mm³)
+    const filBox = {
+      kind: "fillet" as const,
+      radiusMm: 10,
+      edges: { kind: "vertical" as const },
+      shape: { kind: "box" as const, widthMm: 120, depthMm: 80, heightMm: 45, centered: true },
+    };
+    const hollowHousing = await engine.buildSolid({
+      kind: "chamfer",
+      distanceMm: 1.5,
+      edges: { kind: "atZ", zMm: 22.5 },
+      shape: {
+        kind: "shell",
+        thicknessMm: 4,
+        openFaces: { kind: "normal", direction: [0, 0, 1] },
+        shape: filBox,
+      },
+    });
+    assert.equal(hollowHousing.ok, true, hollowHousing.ok ? "" : JSON.stringify(hollowHousing.diagnostics));
+    assert.ok(hollowHousing.metrics.volumeMm3 < 105_000 && hollowHousing.metrics.volumeMm3 > 90_000,
+      `expected hollow volume ~97,947 mm³, got ${hollowHousing.metrics.volumeMm3}`);
+
+    // Wave 2: fillet -> chamfer -> shell(normal [0,0,1]) MUST fail closed instead of silent no-op (~426,622 mm³)
+    const badOrder = await engine.buildSolid({
+      kind: "shell",
+      thicknessMm: 4,
+      openFaces: { kind: "normal", direction: [0, 0, 1] },
+      shape: {
+        kind: "chamfer",
+        distanceMm: 2,
+        edges: { kind: "horizontal" },
+        shape: filBox,
+      },
+    });
+    assert.equal(badOrder.ok, false);
+    assert.equal(badOrder.diagnostics[0]?.code, "BREP_SHELL_FAILED");
   } finally {
     engine.dispose();
   }

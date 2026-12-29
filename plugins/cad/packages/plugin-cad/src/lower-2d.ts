@@ -192,7 +192,17 @@ export function lowerSketchWithSolve(
   if (!points.size) throw new Error("Sketch has no solvable points: " + sk.id);
   const solved = resolveSketchGeometry({ name:sk.id, points:[...points.values()], entities:refs, constraints,
     units:"mm", offsetMm:0, dofStatus:"under_constrained" });
-  if (solved.solvedStatus === "over_constrained") throw new Error("Over-constrained sketch " + sk.id);
+  if (solved.solvedStatus === "over_constrained") {
+    const conflicts = solved.conflictingConstraintIds?.length
+      ? ` conflicting=[${solved.conflictingConstraintIds.join(", ")}]`
+      : "";
+    const redundant = solved.redundantConstraintIds?.length
+      ? ` redundant=[${solved.redundantConstraintIds.join(", ")}]`
+      : "";
+    throw new Error(
+      `Over-constrained sketch ${sk.id} (dof=${solved.remainingDof ?? 0}, constraints=${constraints.length}${conflicts}${redundant})`,
+    );
+  }
   const coords = new Map(solved.points.map((p) => [p.id,p]));
   const lowered = solved.entities.map(e => {
     if (e.kind === "polyline" && e.points) return { ...e, points:e.points.map((v,i) => {

@@ -105,6 +105,7 @@ export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
         showHiddenLines: obj.showHiddenLines !== false,
         showCenterlines: (obj.showCenterlines ?? obj.showCenterLines) !== false,
         ...(typeof obj.material === "string" && obj.material.trim() ? { material: obj.material.trim() } : {}),
+        ...(typeof obj.revision === "string" && obj.revision.trim() ? { revision: obj.revision.trim() } : {}),
         ...(typeof obj.verificationSummary === "string" && obj.verificationSummary.trim()
           ? { verificationSummary: obj.verificationSummary.trim() }
           : {}),
@@ -128,7 +129,10 @@ export const cadSheetCompiler: ParametricNodeCompiler<CadSheetProps> = {
         ...(Array.isArray(obj.entities) ? { entities: obj.entities as CadEntity2D[] } : {}),
         ...(stored && { solid: stored }),
         ...(viewFeatureBodies && { viewFeatureBodies }),
-        ...(obj.features === undefined && !stored && obj.metrics && typeof obj.metrics === "object" ? { metrics: obj.metrics } : {}),
+        ...(!stored && obj.metrics && typeof obj.metrics === "object" &&
+          (obj.features === undefined ||
+            (Array.isArray(obj.features) && obj.features.length > 0 && (obj.metrics as Record<string, unknown>).tier === "tier2-occt"))
+          ? { metrics: obj.metrics } : {}),
         ...(Array.isArray(obj.features) ? { features: obj.features as Array<Record<string, unknown>> } : {}),
         ...(Array.isArray(obj.diagnostics) ? { diagnostics: obj.diagnostics as CadSheetProps["diagnostics"] } : {}),
         ...(Array.isArray(obj.sketchSolves) ? { sketchSolves: obj.sketchSolves as CadSketchSolveSummary[] } : {}),
@@ -323,6 +327,7 @@ export function compileSheetToResult(
         title: props.title,
         sheetNumber: props.sheetNumber,
         ...(props.material ? { material: props.material } : {}),
+        ...(props.revision ? { revision: props.revision } : {}),
         ...(props.verificationSummary ? { verificationSummary: props.verificationSummary } : {}),
         showHiddenLines: props.showHiddenLines,
         showCenterlines: props.showCenterlines,
@@ -344,6 +349,7 @@ export function compileSheetToResult(
       title: props.title,
       sheetNumber: props.sheetNumber,
       ...(props.material ? { material: props.material } : {}),
+      ...(props.revision ? { revision: props.revision } : {}),
       ...(props.verificationSummary ? { verificationSummary: props.verificationSummary } : {}),
       entities: props.entities ?? [],
       showHiddenLines: props.showHiddenLines,
@@ -505,7 +511,10 @@ export const cadSolidViewCompiler: ParametricNodeCompiler<CadSolidViewProps> = {
         projection: obj.projection === "orthographic" ? "orthographic" : "perspective",
         showEdges: obj.showEdges !== false,
         tierPreference,
-        ...(obj.features === undefined && !stored && obj.metrics && typeof obj.metrics === "object" ? { metrics: obj.metrics } : {}),
+        ...(!stored && obj.metrics && typeof obj.metrics === "object" &&
+          (obj.features === undefined ||
+            (Array.isArray(obj.features) && obj.features.length > 0 && (obj.metrics as Record<string, unknown>).tier === "tier2-occt"))
+          ? { metrics: obj.metrics } : {}),
         ...(Array.isArray(obj.features) ? { features: obj.features as Array<Record<string, unknown>> } : {}),
         ...(obj.variables && typeof obj.variables === "object" ? { variables: obj.variables as Record<string, number> } : {}),
         ...(stored && { mesh: stored }),

@@ -4594,3 +4594,169 @@ test("Item 4: compact <path> tile SVG, TILE1 delta round-trip, 100-tile canvas b
     assert.equal(drawing.entities.length, 8000);
   }
 });
+
+test("Wave 1.5: >48 KiB tier2-occt props compact safely and replay via companion without Tier-1 fallback", async (t) => {
+  withKernel(t);
+  const sphereMesh = cadMod.buildSolidViaWasm({ features: [{ kind: "sphere", radius: 12, segments: 64 }] });
+  assert.ok(Buffer.byteLength(JSON.stringify(sphereMesh)) > 64 * 1024);
+  const OCCT_SHA = "a9335919fa64bfeaee3e241d3139ad134022682429c6688e20d8ca12093d33d9";
+  const stepText = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+  const opsSeen = [];
+  const host = {
+    async invokeCompanion({ request }) {
+      const req = JSON.parse(request);
+      opsSeen.push(req.op);
+      return JSON.stringify({
+        meta: {
+          tier: "tier2-occt",
+          kernel: "replicad-opencascadejs",
+          wasmVerified: true,
+          wasmSha256: OCCT_SHA,
+          license: "LGPL-2.1-only WITH OCCT-exception-1.0",
+        },
+        metrics: {
+          isValid: true,
+          isWatertight: true,
+          solidCount: 1,
+          volumeMm3: sphereMesh.volumeMm3,
+          surfaceAreaMm2: sphereMesh.surfaceAreaMm2,
+          centroidMm: sphereMesh.centroid,
+          bboxMinMm: sphereMesh.bbox.min,
+          bboxMaxMm: sphereMesh.bbox.max,
+        },
+        vertices: sphereMesh.vertices,
+        indices: sphereMesh.indices,
+        ...(req.op === "export" ? { schema: "AP242", step: stepText } : {}),
+      });
+    },
+  };
+  const features = [{ kind: "box", width: 20, height: 20, depth: 10 }, { kind: "fillet", radius: 2 }];
+  const build = await cadMod.cadBuildSolidTool.execute({ features, tierPreference: "tier2-occt" }, { host });
+  assert.equal(build.result.ok, true, JSON.stringify(build.result));
+  const solidNode = JSON.parse(JSON.stringify(asNode(build.ops[0])));
+  assert.ok(Buffer.byteLength(JSON.stringify(solidNode.props)) < 48 * 1024);
+  assert.equal(solidNode.props.mesh, undefined);
+  assert.equal(solidNode.props.metrics.tier, "tier2-occt");
+  assert.equal(typeof solidNode.props.metrics.exactRecipe, "string");
+  assert.equal(solidNode.props.metrics.triangleCount, sphereMesh.indices.length / 3);
+
+  // Never fall through to Tier-1 for compacted tier2-occt nodes
+  assert.equal(cadMod.resolveNodeMesh(solidNode.props), undefined);
+  assert.equal(cadMod.resolveNodeMeshForFold(solidNode.props), undefined);
+  const mutated = structuredClone(solidNode.props);
+  mutated.features[1].radius = 3;
+  assert.throws(() => cadMod.resolveNodeMesh(mutated), /BREP_STALE_PREVIEW/);
+  assert.throws(() => cadMod.resolveNodeMeshForFold(mutated), /BREP_STALE_PREVIEW/);
+
+  // Compiler validateProps preserves compacted tier2-occt metrics
+  const vSolid = cadMod.cadSolidViewCompiler.validateProps(solidNode.props);
+  assert.equal(vSolid.ok, true, vSolid.error);
+  assert.equal(vSolid.value.metrics.tier, "tier2-occt");
+  assert.equal(vSolid.value.metrics.exactRecipe, solidNode.props.metrics.exactRecipe);
+
+  // foldToJsx and lint preserve compacted tier2-occt metadata with zero false tier2 warning
+  const jsx = cadMod.foldCadNodeToJsx(solidNode);
+  assert.equal(jsx.summaryProps.tier, "tier2-occt");
+  assert.equal(jsx.summaryProps.watertight, true);
+  assert.equal(jsx.summaryProps.triangles, sphereMesh.indices.length / 3);
+  const lint = await cadMod.cadLint.runLint(
+    { children: [solidNode] },
+    { unit: "mm", scaleRatio: 1 },
+  );
+  assert.equal(lint.findings.length, 0, JSON.stringify(lint.findings));
+
+  const document = { children: [solidNode] };
+  // Offline BOM falls back to props.metrics without invoking companion
+  opsSeen.length = 0;
+  const bom = await cadMod.cadBomCsvExporter.exportDocument({ document });
+  assert.equal(opsSeen.length, 0);
+  assert.match(bom.content, new RegExp(sphereMesh.volumeMm3.toFixed(2)));
+
+  // STEP & STL fail closed when companion absent
+  await assert.rejects(cadMod.cadStepExporter.exportDocument({ document }), /Tier-2|OCCT/i);
+  await assert.rejects(cadMod.cadStlExporter.exportDocument({ document }), /Tier-2|OCCT/i);
+
+  // STEP replays exactly once with op="export"
+  opsSeen.length = 0;
+  const stepOut = await cadMod.cadStepExporter.exportDocument({ document, host });
+  assert.deepEqual(opsSeen, ["export"]);
+  assert.equal(stepOut.content, stepText);
+
+  // STL replays via companion with op="build"
+  opsSeen.length = 0;
+  const stlOut = await cadMod.cadStlExporter.exportDocument({ document, host });
+  assert.deepEqual(opsSeen, ["build"]);
+  assert.equal(stlOut.content.length, 84 + sphereMesh.indices.length / 3 * 50);
+
+  // Multi-sketch summary must NOT claim fully_constrained when remaining DOF > 0
+  const mixedSk = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "sketch s_full plane=XY {",
+      "  line a (0,0) (40,0)",
+      "  constrain fixed a.start",
+      "  constrain horizontal a",
+      "  constrain distance a value=40",
+      "}",
+      "sketch s_under plane=XY {",
+      "  circle pin (0,100) r=3",
+      "  constrain diameter pin value=6",
+      "}",
+      "sheet sh1 size=A3 orientation=landscape views=[front]",
+    ].join("\n"),
+    nodeId: "mixed_sk_test",
+  });
+  assert.equal(mixedSk.result.ok, true, JSON.stringify(mixedSk.result));
+  const mixedSvg = asNode(mixedSk.ops[0]).fallback[0].vectorPayload;
+  assert.match(mixedSvg, /SKETCHES\(2\): under_constrained \| DOF: 2/);
+});
+
+test("Wave 2: 1:50 pure-2D strokeScale, clean orbit crease edges, and RADIUS_SINGLE_ANCHOR warning", async (t) => {
+  withKernel(t);
+  // 1. 1:50 pure-2D architectural sheet keeps paper-space strokes/text legible and passes ISO 5455 scale check
+  const arch = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard GB",
+      'title "Arch Test"',
+      "sketch s1 plane=XY {",
+      "  line w1 (0,0) (12600,0)",
+      "  line w2 (12600,0) (12600,8400)",
+      "}",
+      "sheet sh1 size=A2 orientation=landscape standard=GB scale=0.02 views=[]",
+      "dimension d_span linear anchors=[(0,0),(12600,0)] textAt=(6300,-600) axis=x",
+    ].join("\n"),
+    nodeId: "wave2_arch_scale",
+  });
+  assert.equal(arch.result.ok, true, JSON.stringify(arch.result));
+  assert.equal(arch.result.draftingWarnings?.some((w) => w.code === "NON_STANDARD_SCALE"), false);
+  const archSvg = asNode(arch.ops[0]).fallback[0].vectorPayload;
+  assert.match(archSvg, /stroke-width="25"/, "0.5 mm paper stroke at 1:50 must be 25 model mm");
+  assert.match(archSvg, /font-size="175"/, "3.5 mm paper text at 1:50 must be 175 model mm");
+
+  // 2. Orbit 3D box preview suppresses coplanar triangulation diagonals (<=12 real cube edges, no triangle stroke)
+  const buildBox = await cadMod.cadBuildSolidTool.execute({ features: [{ kind: "box", width: 20, height: 10, depth: 15 }] });
+  assert.equal(buildBox.result.ok, true, JSON.stringify(buildBox.result));
+  const orbitSvg = asNode(buildBox.ops[0]).fallback[0].vectorPayload;
+  const edgeLines = (orbitSvg.match(/<line [^>]*stroke="#1E293B"/g) ?? []).length;
+  assert.ok(edgeLines > 0 && edgeLines <= 12, `expected <=12 cube crease edges (no diagonals), got ${edgeLines}`);
+  assert.doesNotMatch(orbitSvg, /<polygon [^>]*stroke="#1E293B"/);
+
+  // 3. Single-anchor radius without value/textOverride emits RADIUS_SINGLE_ANCHOR
+  const radWarn = await cadMod.cadEvalTool.execute({
+    sourceCode: [
+      "unit mm",
+      "standard ISO",
+      "box blk width=40 depth=30 height=20 center=[0,0,0]",
+      "sheet sh1 size=A3 orientation=landscape standard=ISO scale=1 views=[front,top]",
+      "dimension d_bad radius anchors=[(250,140)] textAt=(223,128)",
+    ].join("\n"),
+    nodeId: "wave2_rad_warn",
+  });
+  assert.equal(radWarn.result.ok, true, JSON.stringify(radWarn.result));
+  assert.ok(
+    radWarn.result.draftingWarnings?.some((w) => w.code === "RADIUS_SINGLE_ANCHOR"),
+    JSON.stringify(radWarn.result.draftingWarnings),
+  );
+});

@@ -198,6 +198,7 @@ export interface CadSheetProps extends Record<string, unknown> {
   title: string;
   sheetNumber: string;
   material?: string;
+  revision?: string;
   verificationSummary?: string;
   sheetSize: CadSheetSize;
   orientation: CadOrientation;

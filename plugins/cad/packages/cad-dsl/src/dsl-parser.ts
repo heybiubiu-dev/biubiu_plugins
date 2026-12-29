@@ -810,7 +810,11 @@ export function parseCadDsl(source: string, docId?: string): DslParseResult {
         const plusMm = deviation("plus","tolPlus"), minusMm = deviation("minus","tolMinus");
         if ((plusMm ?? 0) < -(minusMm ?? 0)) throw new SyntaxError("Inverted dimension tolerance");
         const fitClass = kv.fit?.trim();
-        if (fitClass === "") throw new SyntaxError("Invalid dimension fit");
+        if (fitClass !== undefined && !/^[A-Za-z]{1,2}\d{1,2}(?:\/[A-Za-z]{1,2}\d{1,2})?$/.test(fitClass)) {
+          throw new SyntaxError(
+            `Invalid ISO 286 fit class "${fitClass}"; use notation like H7 or H7/g6, or use textOverride="..." for custom labels`,
+          );
+        }
         dimensions.push({
           ...((fitClass !== undefined || plusMm !== undefined || minusMm !== undefined) && { tolerance: {
             ...(fitClass !== undefined && {fitClass}), ...(plusMm !== undefined && {plusMm}), ...(minusMm !== undefined && {minusMm}),

@@ -1479,6 +1479,11 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("UNSPECIFIED");
+    let rev_label = req
+        .title_block_fields
+        .get("revision")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let size_label = req
         .title_block_fields
         .get("sheetSize")
@@ -1486,7 +1491,12 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
         .filter(|s| !s.trim().is_empty());
     let angle_label = if is_third_angle { "3rd Angle" } else { "1st Angle" };
     let sym_attr = if is_third_angle { "third-angle" } else { "first-angle" };
-    let title_text = if number.is_empty() {
+    let title_text = if number.is_empty()
+        || req
+            .title
+            .to_ascii_lowercase()
+            .contains(&number.trim().to_ascii_lowercase())
+    {
         req.title.clone()
     } else {
         format!("{}  {}", req.title, number)
@@ -1494,9 +1504,12 @@ pub fn emit_sheet_svg(req: &SheetSvgRequest) -> SheetSvgResult {
     let size_part = size_label
         .map(|s| format!("  SIZE: {s}"))
         .unwrap_or_default();
+    let rev_part = rev_label
+        .map(|r| format!("  REV: {r}"))
+        .unwrap_or_default();
     let meta_text = format!(
-        "STD: {} ({})  SCALE: {}{}  MAT: {}  UNIT: mm",
-        req.standard, angle_label, scale_label, size_part, mat_label
+        "STD: {} ({})  SCALE: {}{}{}  MAT: {}  UNIT: mm",
+        req.standard, angle_label, scale_label, size_part, rev_part, mat_label
     );
     let verify_raw = req
         .title_block_fields

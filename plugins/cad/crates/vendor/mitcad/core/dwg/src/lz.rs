@@ -279,11 +279,18 @@ fn push_copy(out: &mut Vec<u8>, copy: &Copy, literals: usize) {
     }
 }
 
-/// Compresses `data` (greedy matches over a hash of three bytes).
+/// Compresses `data` (greedy matches over a fixed direct-mapped 3-byte hash table).
 pub fn compress(data: &[u8]) -> Vec<u8> {
     const MAX_DISTANCE: usize = 0x3fff + 0x3fff + 1;
-    let mut out = Vec::new();
-    let mut heads: std::collections::HashMap<[u8; 3], usize> = std::collections::HashMap::new();
+    const HASH_BITS: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    #[inline(always)]
+    fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
+        let v = u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16);
+        (v.wrapping_mul(0x1e35_a7bd) >> (32 - HASH_BITS)) as usize
+    }
+    let mut out = Vec::with_capacity(data.len() / 2 + 64);
+    let mut heads = [u32::MAX; HASH_SIZE];
     let mut i = 0;
     let mut literal_start = 0;
     let mut last_copy: Option<Copy> = None;
@@ -301,33 +308,49 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
         out.extend_from_slice(lits);
     };
     while i + 3 <= data.len() {
-        let key = [data[i], data[i + 1], data[i + 2]];
-        let found = heads.insert(key, i);
-        let copy = found.and_then(|j| {
+        let b0 = data[i];
+        let b1 = data[i + 1];
+        let b2 = data[i + 2];
+        let h = hash3(b0, b1, b2);
+        let prev = heads[h];
+        heads[h] = i as u32;
+        let copy = if prev != u32::MAX {
+            let j = prev as usize;
             let distance = i - j;
-            if distance == 0 || distance > MAX_DISTANCE {
-                return None;
+            if distance == 0
+                || distance > MAX_DISTANCE
+                || data[j] != b0
+                || data[j + 1] != b1
+                || data[j + 2] != b2
+            {
+                None
+            } else {
+                let mut n = 3;
+                let max_n = (data.len() - i).min(0x1000);
+                while n < max_n && data[j + n] == data[i + n] {
+                    n += 1;
+                }
+                let far = distance - 1 > 0x3fff;
+                // A copy needs at least three bytes, four from far away; the
+                // first literal run must be none or at least four bytes.
+                let first = last_copy.is_none() && (1..4).contains(&(i - literal_start));
+                (!(far && n < 4) && !first).then_some(Copy {
+                    count: n,
+                    offset: distance - 1,
+                })
             }
-            let mut n = 0;
-            while i + n < data.len() && data[j + n] == data[i + n] && n < 0x1000 {
-                n += 1;
-            }
-            let far = distance - 1 > 0x3fff;
-            // A copy needs at least three bytes, four from far away; the
-            // first literal run must be none or at least four bytes.
-            let first = last_copy.is_none() && (1..4).contains(&(i - literal_start));
-            (n >= 3 && !(far && n < 4) && !first).then_some(Copy {
-                count: n,
-                offset: distance - 1,
-            })
-        });
+        } else {
+            None
+        };
         match copy {
             Some(c) => {
                 let count = c.count;
                 flush(&mut out, last_copy.take(), &data[literal_start..i]);
                 last_copy = Some(c);
-                for k in i + 1..(i + count).min(data.len().saturating_sub(2)) {
-                    heads.insert([data[k], data[k + 1], data[k + 2]], k);
+                let end = (i + count).min(data.len().saturating_sub(2));
+                for k in i + 1..end {
+                    let hk = hash3(data[k], data[k + 1], data[k + 2]);
+                    heads[hk] = k as u32;
                 }
                 i += count;
                 literal_start = i;
@@ -345,6 +368,27 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
         out.resize(out.len() + 4 - rest.len(), 0);
     } else {
         flush(&mut out, last_copy, rest);
+    }
+    out.push(0x11);
+    out.push(0);
+    out.push(0);
+    out
+}
+
+/// Encodes `data` as a single canonical literal run (no back-references),
+/// guaranteeing constant compressed length when a system page's own padded
+/// size oscillates across a 32-byte boundary during greedy compression.
+pub fn encode_literal(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 32);
+    if data.len() < 4 {
+        if !data.is_empty() {
+            push_literal_length(&mut out, 4);
+            out.extend_from_slice(data);
+            out.resize(out.len() + 4 - data.len(), 0);
+        }
+    } else {
+        push_literal_length(&mut out, data.len());
+        out.extend_from_slice(data);
     }
     out.push(0x11);
     out.push(0);

@@ -1,6 +1,6 @@
 import {linkedEditTool} from "./linked-sheets.js";
 import { cadPatchDwgTool } from "./dwg-source.js";
-import {assembleExact,exactJob,exactRecipe} from "./exact.js";
+import {assembleExact,exactJob,exactRecipe,probeHostTier2} from "./exact.js";
 import {
   base64ToBytes,
   decodeTileSource,
@@ -83,10 +83,18 @@ const PROPS_BUDGET = 48 * 1024;
 function compactProps(base: Record<string, unknown>, field: "solid" | "mesh", mesh: CadMesh3D | null) {
   const full = mesh ? { ...base, [field]: mesh } : base;
   if (utf8ByteLength(JSON.stringify(full)) <= PROPS_BUDGET) return full;
-  if (!mesh || mesh.tier !== "tier1-mit") return null; // never approximate an exact B-Rep
+  if (!mesh) return null;
+  const canCompactTier2 =
+    mesh.tier === "tier2-occt" &&
+    typeof mesh.exactRecipe === "string" &&
+    mesh.exactRecipe.length > 0 &&
+    Array.isArray(base.features) &&
+    base.features.length > 0;
+  if (mesh.tier !== "tier1-mit" && !canCompactTier2) return null; // never approximate an exact B-Rep
   const metrics = {
     volumeMm3: mesh.volumeMm3, surfaceAreaMm2: mesh.surfaceAreaMm2, centroid: mesh.centroid,
     bbox: mesh.bbox, isWatertight: mesh.isWatertight, tier: mesh.tier,
+    ...(canCompactTier2 ? { exactRecipe: mesh.exactRecipe } : {}),
     vertexCount: mesh.vertices.length / 3, triangleCount: mesh.indices.length / 3,
   };
   const compact = { ...base, metrics };
@@ -125,7 +133,7 @@ function invalidTimeline(features: Feature[]) {
     : invalidInput();
 }
 
-const ISO_5455_SCALES = [5, 2, 1, 0.5, 0.2, 0.1, 0.05] as const;
+const ISO_5455_SCALES = [5, 2, 1, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005] as const;
 
 export interface DraftingBox {
   minX: number;
@@ -157,6 +165,7 @@ export interface DraftingWarning {
     | "VIEW_OVERLAP"
     | "UNCONSTRAINED_SKETCH"
     | "DIAMETER_ANCHOR_HALF_SPAN"
+    | "RADIUS_SINGLE_ANCHOR"
     | "ANNOTATION_OUT_OF_BOUNDS"
     | "AUTO_SCALED_TO_FIT";
   severity: "warn";
@@ -295,8 +304,17 @@ export function auditDraftingLayout(input: {
   sheetWidthMm?: number;
   sheetHeightMm?: number;
   docUnit?: string;
+  singleAnchorRadiusIds?: ReadonlyArray<string>;
 }): DraftingWarning[] {
   const warnings: DraftingWarning[] = [];
+  for (const id of input.singleAnchorRadiusIds ?? []) {
+    warnings.push({
+      code: "RADIUS_SINGLE_ANCHOR",
+      severity: "warn",
+      message: `Radius dimension "${id}" has fewer than 2 anchors and no value=/textOverride=, so the printed R value measures anchor-to-textAt instead of the arc radius. Pass anchors=[(arcCenterX,arcCenterY),(arcRimX,arcRimY)] or value=/textOverride=.`,
+      ids: [id],
+    });
+  }
   if (input.sketchCount > 0 && input.sketchSolveCount === 0) {
     warnings.push({
       code: "UNCONSTRAINED_SKETCH",
@@ -886,6 +904,7 @@ export const cadEvalTool: PluginMcpToolHandler = {
                 entities: lowered,
                 showHiddenLines,
                 showCenterlines,
+                strokeScale: scaleRatio,
               });
               const entityIds = new Set<string>(subEntities.map((e) => e.id));
               const cachedEntry = setChunkCacheEntry(chunkKeys[d.ci]!, ctx, {
@@ -937,7 +956,7 @@ export const cadEvalTool: PluginMcpToolHandler = {
             extraEntities = lowerDrawing(extraDoc, numericVars, undefined, verifiedDoc.sheets[0]?.id);
             if (extraEntities.length > 0) {
               allBounds.push(computeChunkBounds(extraEntities));
-              extraSvg = renderEntityPrimitives({ entities: extraEntities, showHiddenLines, showCenterlines });
+              extraSvg = renderEntityPrimitives({ entities: extraEntities, showHiddenLines, showCenterlines, strokeScale: scaleRatio });
               totalLoweredCount += extraEntities.length;
             }
           }
@@ -954,8 +973,10 @@ export const cadEvalTool: PluginMcpToolHandler = {
             tCad("sheet.title_default", undefined, locale);
           const sheetNumber = sheet.titleBlock?.partNumber ?? "CAD-001";
           const material = sheet.titleBlock?.material?.trim() || undefined;
+          const revision = sheet.titleBlock?.revision?.trim() || undefined;
           const tier2Status = getTier2Status(locale);
-          const t2Label = tier2Status.available ? "T2 OCCT: ready" : "T2 OCCT: absent";
+          const hostTier2 = tier2Status.available ? { available: true } : await probeHostTier2(context?.host);
+          const t2Label = hostTier2.available ? "T2 OCCT: ready" : "T2 OCCT: absent";
           const verificationSummary = `2D PARAMETRIC SKETCH | ENTITIES: ${totalLoweredCount} | CONSTRAINTS: 0 | CONFLICTS: 0\nEXPORT: DXF/DWG ready | T1: MIT (${t2Label}) | DIAG: 0`;
           const baseId = typeof input.nodeId === "string" && input.nodeId.trim() ? input.nodeId.trim() : `cad_sheet_${Date.now()}`;
           const evalPartId = `${baseId}#${++evalPartCounter}`;
@@ -970,6 +991,7 @@ export const cadEvalTool: PluginMcpToolHandler = {
             scaleRatio,
             sheetNumber,
             ...(material ? { material } : {}),
+            ...(revision ? { revision } : {}),
             variables: numericVars,
             showHiddenLines,
             showCenterlines,
@@ -1288,6 +1310,7 @@ export const cadEvalTool: PluginMcpToolHandler = {
         tCad("sheet.title_default", undefined, locale);
       const sheetNumber = sheet.titleBlock?.partNumber ?? "CAD-" + String(index+1).padStart(3,"0");
       const material = sheet.titleBlock?.material?.trim() || undefined;
+      const revision = sheet.titleBlock?.revision?.trim() || undefined;
       for (const { sourceFeatureId: id } of viewSpecs ?? []) {
         if (id === undefined) continue;
         if (!featureBodies?.[id] || verificationInput !== ast) {
@@ -1295,9 +1318,14 @@ export const cadEvalTool: PluginMcpToolHandler = {
         }
       }
       const tier2Status = getTier2Status(locale);
-      const t2Label = solid?.tier==="tier2-occt" || tier2Status.available ? "T2 OCCT: ready" : "T2 OCCT: absent";
+      const hostTier2 =
+        solid?.tier === "tier2-occt" || tier2Status.available
+          ? { available: true }
+          : await probeHostTier2(context?.host);
+      const t2Label = hostTier2.available ? "T2 OCCT: ready" : "T2 OCCT: absent";
       let paramsBase = { ...options, standard, title, scaleRatio, sheetNumber,
         ...(material ? { material } : {}),
+        ...(revision ? { revision } : {}),
         variables:numericVars,
         showHiddenLines:sheet.showHiddenLines !== false,
         showCenterlines:(sheet.showCenterlines ?? sheet.showCenterLines) !== false };
@@ -1308,12 +1336,13 @@ export const cadEvalTool: PluginMcpToolHandler = {
         const totalDof = sketchSolves.reduce((s, sk) => s + sk.dof, 0);
         const maxRes = sketchSolves.reduce((m, sk) => Math.max(m, sk.maxResidual), 0);
         const conflicts = sketchSolves.reduce((s, sk) => s + (sk.conflictingConstraintIds?.length ?? 0), 0);
-        const allFull = sketchSolves.every((sk) => sk.status === "fully_constrained");
-        const status = conflicts > 0
+        const hasOver = conflicts > 0 || sketchSolves.some((sk) => sk.status === "over_constrained" || sk.dof < 0);
+        const allFull = sketchSolves.every((sk) => sk.status === "fully_constrained" && sk.dof === 0);
+        const status = hasOver
           ? "over_constrained"
-          : allFull
+          : allFull && totalDof === 0
             ? "fully_constrained"
-            : sketchSolves[0]!.status;
+            : "under_constrained";
         return { status, totalDof, maxRes, conflicts };
       };
       const buildVerifySummary = (diagCount: number) => {
@@ -1442,6 +1471,9 @@ export const cadEvalTool: PluginMcpToolHandler = {
         primaryViewLayouts = sheetViewLayouts;
         primaryTitleBlockBox = sheetTitleBlockBox;
       }
+      const singleAnchorRadiusIds = (doc.dimensions ?? [])
+        .filter((d) => (!sheet.id || !d.sheetId || d.sheetId === sheet.id) && d.kind === "radius" && d.anchorPoints.length < 2 && d.value === undefined && !d.textOverride)
+        .map((d) => d.id);
       draftingWarnings.push(
         ...auditDraftingLayout({
           entities,
@@ -1455,6 +1487,7 @@ export const cadEvalTool: PluginMcpToolHandler = {
           sheetWidthMm: sheetW,
           sheetHeightMm: sheetH,
           docUnit: String(ast.unit ?? "mm"),
+          singleAnchorRadiusIds,
         }),
       );
       const nodeId = index ? baseId + "_" + (index + 1) : baseId;
@@ -1924,11 +1957,17 @@ export const cadInspectBrepTool: PluginMcpToolHandler = {
     const locale = typeof input.locale === "string" ? input.locale : context?.locale;
     let tier2Status = getTier2Status(locale);
     try {
-      if(input.checkTier2===true){
+      if (input.checkTier2 !== false && !tier2Status.available) {
         // Readiness means an actual verified kernel evaluation, not a registered RPC method.
-        const probe=await exactJob(context?.host,()=>({op:"build",recipe:{size:[1,1,1],center:[0,0,0],finishes:[]}}));
-        if(probe && Math.abs(probe.solid.volumeMm3-1)<1e-9)tier2Status={
-          available:true,license:tier2Status.license,packageName:tier2Status.packageName,sha256:probe.meta.wasmSha256};
+        const probe = await probeHostTier2(context?.host);
+        if (probe.available) {
+          tier2Status = {
+            available: true,
+            license: tier2Status.license,
+            packageName: tier2Status.packageName,
+            ...(probe.sha256 ? { sha256: probe.sha256 } : {}),
+          };
+        }
       }
       let metrics;
       if (input.solid !== undefined) {

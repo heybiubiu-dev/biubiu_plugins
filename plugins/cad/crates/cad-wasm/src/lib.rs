@@ -30,7 +30,8 @@ use cad_geom2d::{
 use cad_hlr_drafting::{ProjectionView, SheetSvgRequest, emit_sheet_svg, project_hlr_view};
 use cad_io::{
     CadDrawing, ShxOutlineRequest, decode_tch_from_dxf_bytes, dwg_edit, export_dwg_bytes,
-    export_dxf_string, import_dwg_bytes, import_dxf_bytes, outline_shx_text, parse_step_ast,
+    export_dwg_packed_bytes, export_dxf_string, import_dwg_bytes, import_dxf_bytes,
+    outline_shx_text, parse_step_ast,
 };
 use cad_solid3d::{
     CsgOp, SolidBuildRequest, SolidFeature, SolidMesh, build_solid, compute_metrics, csg_boolean,
@@ -570,6 +571,18 @@ pub extern "C" fn cad_export_dwg_bin(req_ptr: u32, req_len: u32, ver_code: u32) 
         Err(e) => return store_err("invalid_drawing_json", &e.to_string()),
     };
     match export_dwg_bytes(&drawing, ver_code) {
+        Ok(bytes) => store_bytes(bytes),
+        Err(e) => store_err("dwg_export_failed", &e),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cad_export_dwg_packed_bin(req_ptr: u32, req_len: u32, ver_code: u32) -> i32 {
+    let packed = match unsafe { read_slice(req_ptr, req_len) } {
+        Ok(b) => b,
+        Err(e) => return store_err("invalid_dwg_packed_buffer", &e),
+    };
+    match export_dwg_packed_bytes(packed, ver_code) {
         Ok(bytes) => store_bytes(bytes),
         Err(e) => store_err("dwg_export_failed", &e),
     }

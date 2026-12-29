@@ -3,18 +3,20 @@ import { utf8Encode } from "./utf8.js";
 import {exactJob,exactRecipe} from "./exact.js";
 import { authoredRoots } from "./document-roots.js";
 import { drawingEntities } from "./sheet-source.js";
-import type { ExporterContribution } from "@biubiu/plugin-sdk";
+import type { BiubiuHostApi, ExporterContribution } from "@biubiu/plugin-sdk";
 import { tCad } from "./i18n.js";
 import { getTier2AdapterIfVerified } from "./tier2-bridge.js";
 import { resolveSketchGeometry } from "./sketch-geometry.js";
 import { entityIsVisible, sheetDimensions, sheetOptions, type CadEntity2D, type CadMesh3D, type CadSketchProps, type CadSheetProps, type CadStandard } from "./types.js";
 import { compose, IDENTITY, transformEntity, type Matrix } from "./transform-2d.js";
 import {
+  canExportDwgPackedViaWasm,
   poseToRustPartPose,
   resolveAssembly,resolveNodeMesh, projectViewsViaWasm, type RustPartPose, type RustSolidMesh,
   cadMeshToRustMesh,
   entitiesToRustDrawing,
   export3mfViaWasm,
+  exportDwgPackedViaWasm,
   exportDwgViaWasm,
   exportStlViaWasm,
   invokeCadWasmJson,
@@ -90,7 +92,42 @@ function collectCadNodes(doc: unknown): CollectedNode[] {
   return out;
 }
 
-function extractEntities(nodes: readonly CollectedNode[]): CadEntity2D[] {
+function compactedTier2Metrics(props: Readonly<Record<string, unknown>> | undefined): (Record<string, unknown> & { tier: "tier2-occt"; exactRecipe?: string }) | undefined {
+  if (!props || props.mesh !== undefined || props.solid !== undefined) return undefined;
+  if (!Array.isArray(props.features) || props.features.length === 0) return undefined;
+  const m = props.metrics as Record<string, unknown> | undefined;
+  if (!m || typeof m !== "object" || m.tier !== "tier2-occt") return undefined;
+  return m as Record<string, unknown> & { tier: "tier2-occt"; exactRecipe?: string };
+}
+
+async function replayCompactedTier2(
+  props: Readonly<Record<string, unknown>>,
+  host: BiubiuHostApi | undefined,
+  op: "build" | "export",
+) {
+  const recipe = exactRecipe(props.features, props.variables);
+  const metrics = compactedTier2Metrics(props);
+  if (typeof metrics?.exactRecipe === "string" && JSON.stringify(recipe) !== metrics.exactRecipe) {
+    throw Error("BREP_STALE_PREVIEW");
+  }
+  const exact = await exactJob(host, () => ({ op, recipe }));
+  if (!exact) {
+    throw new Error(tCad("tier2.absent", { feature: "tier2-occt" }));
+  }
+  return exact;
+}
+
+async function resolveExportMesh(props: Readonly<Record<string, unknown>> | undefined, host: BiubiuHostApi | undefined): Promise<CadMesh3D | undefined> {
+  if (!props) return undefined;
+  const resolved = resolveNodeMesh(props);
+  if (resolved) return resolved;
+  if (compactedTier2Metrics(props)) {
+    return (await replayCompactedTier2(props, host, "build")).solid;
+  }
+  return undefined;
+}
+
+async function extractEntities(nodes: readonly CollectedNode[], host?: BiubiuHostApi): Promise<CadEntity2D[]> {
   const entities: CadEntity2D[] = [];
   for (const n of nodes) {
     if (n.type === "plugin_node" && isCadOwnedNode(n)) {
@@ -99,7 +136,7 @@ function extractEntities(nodes: readonly CollectedNode[]): CadEntity2D[] {
         : n.nodeType === "cad_sheet" && n.props ? drawingEntities(n.props,n.sourceCode) : n.props?.entities;
       const isTile = n.props?.tileId !== undefined || n.props?.compactPaths === true;
       if (!isTile && n.props && (n.nodeType === "cad_sheet" || n.props.features !== undefined || n.props.mesh !== undefined || n.props.solid !== undefined)) {
-        const solid = resolveNodeMesh(n.props);
+        const solid = await resolveExportMesh(n.props, host);
         if (solid && n.nodeType === "cad_sheet") {
           const projected: CadEntity2D[] = [];
           projectViewsViaWasm({
@@ -130,53 +167,79 @@ function extractEntities(nodes: readonly CollectedNode[]): CadEntity2D[] {
 
 // Repeated sheets describe one part only while their replayed solids agree.
 // Use the exact geometry key so even a hash collision cannot drop an edited copy.
-function* physicalParts(nodes: readonly CollectedNode[], mode:"placed"|"definitions"|"bom"="placed") {
-  const includeIslands=mode==="bom";
+async function physicalPartsAsync(
+  nodes: readonly CollectedNode[],
+  mode: "placed" | "definitions" | "bom" = "placed",
+  host?: BiubiuHostApi,
+  opts?: { readonly skipCompactedReplay?: boolean },
+): Promise<Array<{ node: CollectedNode; mesh: CadMesh3D | undefined; quantity: number; placements?: RustPartPose[] | any[]; compacted?: boolean }>> {
+  const includeIslands = mode === "bom";
+  const skipReplay = opts?.skipCompactedReplay === true;
   const seen = new Set<string>();
   const sheetGeomKeys = new Set<string>();
+  const sheetRecipeKeys = new Set<string>();
+  const out: Array<{ node: CollectedNode; mesh: CadMesh3D | undefined; quantity: number; placements?: any[]; compacted?: boolean }> = [];
   for (const n of nodes) {
     if (!isCadOwnedNode(n) || n.nodeType !== "cad_sheet") continue;
-    const mesh = n.props && resolveNodeMesh(n.props);
-    if (mesh) sheetGeomKeys.add(JSON.stringify([mesh.vertices, mesh.indices]));
-  }
-  for (const n of nodes) {
-    if (!isCadOwnedNode(n) || (!includeIslands && n.type === "vector_island")) continue;
-    if(n.props?.assembly!==undefined && n.nodeType==="cad_solid_view"){
-      const {instances,bom}=resolveAssembly(n.props);
-      if(mode!=="placed"){
-        for(const {ref,mesh,quantity,placements} of bom)yield {node:{...n,id:n.id+"/"+ref},mesh,quantity,placements};
-      }else{
-        for(const {path,mesh} of instances)yield {node:{...n,id:n.id+"/"+path},mesh,quantity:1};
+    const compacted = compactedTier2Metrics(n.props);
+    if (compacted) {
+      if (skipReplay) {
+        if (typeof compacted.exactRecipe === "string") sheetRecipeKeys.add(compacted.exactRecipe);
+        continue;
+      }
+      const mesh = await resolveExportMesh(n.props, host);
+      if (mesh) {
+        sheetGeomKeys.add(JSON.stringify([mesh.vertices, mesh.indices]));
+        if (mesh.exactRecipe) sheetRecipeKeys.add(mesh.exactRecipe);
       }
       continue;
     }
     const mesh = n.props && resolveNodeMesh(n.props);
-    if (!mesh && !includeIslands) continue;
-    if (!mesh && n.type === "plugin_node" && n.props?.features !== undefined &&
+    if (mesh) {
+      sheetGeomKeys.add(JSON.stringify([mesh.vertices, mesh.indices]));
+      if (mesh.exactRecipe) sheetRecipeKeys.add(mesh.exactRecipe);
+    }
+  }
+  for (const n of nodes) {
+    if (!isCadOwnedNode(n) || (!includeIslands && n.type === "vector_island")) continue;
+    if (n.props?.assembly !== undefined && n.nodeType === "cad_solid_view") {
+      const { instances, bom } = resolveAssembly(n.props);
+      if (mode !== "placed") {
+        for (const { ref, mesh, quantity, placements } of bom) out.push({ node: { ...n, id: n.id + "/" + ref }, mesh, quantity, placements });
+      } else {
+        for (const { path, mesh } of instances) out.push({ node: { ...n, id: n.id + "/" + path }, mesh, quantity: 1 });
+      }
+      continue;
+    }
+    const compacted = compactedTier2Metrics(n.props);
+    const mesh = skipReplay
+      ? (n.props && resolveNodeMesh(n.props))
+      : await resolveExportMesh(n.props, host);
+    if (!mesh && !(skipReplay && compacted) && !includeIslands) continue;
+    if (!mesh && !(skipReplay && compacted) && n.type === "plugin_node" && n.props?.features !== undefined &&
         n.props.sourceSheet === undefined && (!Array.isArray(n.props.entities) || !n.props.entities.length)) continue;
     const id = n.props?.partId;
     const partId = typeof id === "string" && id ? id : undefined;
     const geomKey = mesh ? JSON.stringify([mesh.vertices, mesh.indices]) : undefined;
+    const recipeKey = mesh?.exactRecipe ?? (compacted && typeof compacted.exactRecipe === "string" ? compacted.exactRecipe : undefined);
     // An unlabelled standalone preview (e.g. cad_solid_view without partId) showing the exact
     // same geometry as an existing cad_sheet must not double-export into STL/3MF/BOM.
-    if (geomKey && !partId && n.nodeType !== "cad_sheet" && sheetGeomKeys.has(geomKey)) continue;
+    if (!partId && n.nodeType !== "cad_sheet" && ((geomKey && sheetGeomKeys.has(geomKey)) || (recipeKey && sheetRecipeKeys.has(recipeKey)))) continue;
     const key = mesh && (partId || n.nodeType === "cad_sheet")
       ? JSON.stringify([partId, mesh.vertices, mesh.indices])
-      : partId && "part:" + partId;
+      : recipeKey && (partId || n.nodeType === "cad_sheet")
+        ? JSON.stringify([partId, "recipe", recipeKey])
+        : partId && "part:" + partId;
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
-    yield { node:n, mesh, quantity:1 };
+    out.push({ node: n, mesh, quantity: 1, compacted: Boolean(compacted && !mesh) });
   }
+  return out;
 }
 
-function extractAllSolids(nodes: readonly CollectedNode[]): CadMesh3D[] {
+async function exportPartsAsync(nodes: readonly CollectedNode[], format: string, host?: BiubiuHostApi): Promise<RustSolidMesh[]> {
   const solids: CadMesh3D[] = [];
-  for (const { mesh } of physicalParts(nodes)) if (mesh) solids.push(mesh);
-  return solids;
-}
-
-function exportParts(nodes: readonly CollectedNode[], format: string): RustSolidMesh[] {
-  const solids = extractAllSolids(nodes);
+  for (const { mesh } of await physicalPartsAsync(nodes, "placed", host)) if (mesh) solids.push(mesh);
   if (!solids.length) throw new Error(tCad("exporter.no_solid", { format }));
   return solids.map(cadMeshToRustMesh);
 }
@@ -195,10 +258,13 @@ export const cadDwgExporter: ExporterContribution = {
   id: "cad-dwg",
   get label() { return tCad("exporter.cad-dwg"); },
   ext: "dwg",
-  async exportDocument({ document }) {
+  async exportDocument({ document, host }) {
     const nodes = collectCadNodes(document);
-    const entities = extractEntities(nodes);
-    const dwgBytes = exportDwgViaWasm(entitiesToRustDrawing(entities), 2018);
+    const entities = await extractEntities(nodes, host);
+    const dwgBytes =
+      entities.length >= 1_000 && canExportDwgPackedViaWasm(entities)
+        ? exportDwgPackedViaWasm(entities, 2018, "mm")
+        : exportDwgViaWasm(entitiesToRustDrawing(entities), 2018);
     return {
       mimeType: "application/acad",
       content: dwgBytes,
@@ -288,9 +354,9 @@ export const cadDxfExporter: ExporterContribution = {
   id: "cad-dxf",
   get label() { return tCad("exporter.cad-dxf"); },
   ext: "dxf",
-  async exportDocument({ document }) {
+  async exportDocument({ document, host }) {
     const nodes = collectCadNodes(document);
-    const entities = extractEntities(nodes);
+    const entities = await extractEntities(nodes, host);
     const isDenseTiled =
       entities.length >= 50_000 &&
       nodes.some((n) => n.props?.tileId !== undefined) &&
@@ -310,9 +376,9 @@ export const cadStlExporter: ExporterContribution = {
   id: "cad-stl",
   get label() { return tCad("exporter.cad-stl"); },
   ext: "stl",
-  async exportDocument({ document }) {
+  async exportDocument({ document, host }) {
     const nodes=collectCadNodes(document);
-    const parts = exportParts(nodes, "STL");
+    const parts = await exportPartsAsync(nodes, "STL", host);
     const stlBytes = exportStlViaWasm({ parts, name: docTitleSlug(document) }, false);
     if(nodes.some(n=>isCadOwnedNode(n)&&n.props?.assembly!==undefined) && !(binaryVolumeError(parts,stlBytes)<0.001)){
       throw Error("STL_PRECISION: "+tCad("exporter.stl_precision"));
@@ -329,8 +395,8 @@ export const cadAsciiStlExporter: ExporterContribution = {
   id: "cad-stl-ascii",
   get label() { return tCad("exporter.cad-stl-ascii"); },
   ext: "stl",
-  async exportDocument({document}) {
-    const parts=exportParts(collectCadNodes(document),"STL");
+  async exportDocument({ document, host }) {
+    const parts = await exportPartsAsync(collectCadNodes(document),"STL", host);
     const name=docTitleSlug(document);
     return {mimeType:"model/stl",content:exportStlViaWasm({parts,name},true),suggestedFileName:name+"-ascii.stl"};
   },
@@ -340,10 +406,10 @@ export const cad3mfExporter: ExporterContribution = {
   id: "cad-3mf",
   get label() { return tCad("exporter.cad-3mf"); },
   ext: "3mf",
-  async exportDocument({ document }) {
+  async exportDocument({ document, host }) {
     const parts:RustSolidMesh[]=[];
     const placements:RustPartPose[][]=[];
-    for(const part of physicalParts(collectCadNodes(document),"definitions")){
+    for(const part of await physicalPartsAsync(collectCadNodes(document),"definitions", host)){
       if(!part.mesh)continue;
       parts.push(cadMeshToRustMesh(part.mesh));
       placements.push((part.placements??[{at:[0,0,0],rz:0}]).map(poseToRustPartPose));
@@ -363,15 +429,22 @@ export const cadStepExporter: ExporterContribution = {
   get label() { return tCad("exporter.cad-step"); },
   ext: "step",
   async exportDocument({ document,host }) {
-    const parts=[...physicalParts(collectCadNodes(document))];
-    const solids=parts.map(p=>p.mesh);
-    if (solids.length > 1) throw new Error(tCad("exporter.multiple_solids_unsupported"));
-    const [solid] = solids;
+    const parts = await physicalPartsAsync(collectCadNodes(document), "placed", host, { skipCompactedReplay: true });
+    if (parts.length > 1) throw new Error(tCad("exporter.multiple_solids_unsupported"));
+    const [part] = parts;
+    if (!part) {
+      throw new Error(tCad("exporter.no_solid", { format: "STEP" }));
+    }
+    if (part.compacted && part.node.props) {
+      const exact = await replayCompactedTier2(part.node.props, host, "export");
+      return { mimeType: "application/step", content: exact.step, suggestedFileName: docTitleSlug(document) + ".step" };
+    }
+    const solid = part.mesh;
     if (!solid) {
       throw new Error(tCad("exporter.no_solid", { format: "STEP" }));
     }
     if(solid.tier==="tier2-occt"){
-      const props=parts[0]!.node.props;
+      const props=part.node.props;
       const exact=await exactJob(host,()=>({op:"export",recipe:exactRecipe(props?.features,props?.variables)}));
       if(exact){
         if(JSON.stringify(solid.vertices)!==JSON.stringify(exact.solid.vertices) ||
@@ -412,8 +485,9 @@ export const cadBomCsvExporter: ExporterContribution = {
 
     const rows: string[] = [header];
     let itemIdx = 1;
-    for (const {node:n, mesh:resolved,quantity} of physicalParts(nodes,"bom")) {
-      const mesh = resolved ?? (n.props?.features === undefined ? n.props?.metrics as CadMesh3D | undefined : undefined);
+    for (const {node:n, mesh:resolved,quantity} of await physicalPartsAsync(nodes,"bom", undefined, { skipCompactedReplay: true })) {
+      const compacted = compactedTier2Metrics(n.props);
+      const mesh = resolved ?? (n.props?.features === undefined || compacted ? n.props?.metrics as CadMesh3D | undefined : undefined);
       const dims = mesh
         ? `${(mesh.bbox.max[0] - mesh.bbox.min[0]).toFixed(1)}×${(mesh.bbox.max[1] - mesh.bbox.min[1]).toFixed(1)}×${(mesh.bbox.max[2] - mesh.bbox.min[2]).toFixed(1)}`
         : `${Number(n.width ?? 0).toFixed(1)}×${Number(n.height ?? 0).toFixed(1)}`;

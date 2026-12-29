@@ -320,6 +320,298 @@ fn write_with(pairs: &[Pair], options: &Options, beyond: Beyond) -> Result<Writt
     })
 }
 
+/// Writes a [`crate::fast_write::FastDrawing2D`] using a 0-entity DXF skeleton for exact
+/// boilerplate parity with `from_dxf::write`.
+pub(crate) fn write_fast_with_skeleton(
+    skeleton_pairs: &[Pair],
+    drawing: &crate::fast_write::FastDrawing2D,
+    v: Version,
+    extents: Option<([f64; 3], [f64; 3])>,
+    time: f64,
+) -> Result<Vec<u8>, DwgError> {
+    use crate::fast_write::FastEntity2D;
+    let mut doc = Doc::parse(skeleton_pairs)?;
+    let mut cx = Cx::new(v, v, &doc);
+    cx.bodies = std::mem::take(&mut doc.bodies);
+    cx.plan(&doc);
+    cx.write_all(&doc);
+    belongings::settle(&mut cx, &doc);
+
+    let model_handle = cx.model;
+    if model_handle == 0 {
+        return Err(DwgError::Corrupt("skeleton missing *Model_Space block record".into()));
+    }
+    let layer_zero = cx.name("LAYER", "0");
+    let layer_handles: Vec<u64> = drawing
+        .layers
+        .iter()
+        .map(|name| match cx.name("LAYER", name) {
+            0 => layer_zero,
+            h => h,
+        })
+        .collect();
+
+    let first_entity = cx
+        .out
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .max(cx.seed)
+        + 1;
+    let entity_count = drawing.entities.len();
+    let owned: Vec<u64> = (first_entity..first_entity + entity_count as u64).collect();
+
+    // Rewrite *Model_Space BLOCK_HEADER with the exact owned entity handle list (R2004+)
+    // or first/last pointers (R2000).
+    let model_rec = doc
+        .table("BLOCK_RECORD")
+        .and_then(|t| {
+            t.entries.iter().enumerate().find_map(|(k, e)| {
+                let h = cx.handle_of(e, (0, 0, k));
+                (h == model_handle).then_some(e.clone())
+            })
+        })
+        .ok_or_else(|| DwgError::Corrupt("skeleton missing *Model_Space record".into()))?;
+    cx.owned.insert(model_handle, owned);
+    tables::again(&mut cx, &doc, 0, &model_rec, model_handle);
+
+    let mut header = cx.header_r2000(&doc, time, &cx.out);
+    header.seed = first_entity + entity_count as u64;
+    if extents.is_some() {
+        header.extents = extents;
+    }
+    let date = (header.day, header.ms);
+
+    // For R2010/R2013/R2018 use the zero-alloc single-BitWriter streaming path directly into
+    // `object_data` + pre-sorted `map: Vec<(u64, u64)>` (skips 1M BTreeMap nodes and Vec allocs).
+    if v >= Version::R2010 {
+        let classes_bytes = crate::classes::write_counted(&cx.classes, &cx.out, v);
+        let boiler_bytes: usize = cx.out.values().map(Vec::len).sum();
+        let mut object_data = Vec::with_capacity(4 + boiler_bytes + entity_count * 64);
+        object_data.extend_from_slice(&0x0dcau32.to_le_bytes());
+        let mut map = Vec::with_capacity(cx.out.len() + entity_count);
+        for (&h, bytes) in &cx.out {
+            map.push((h, object_data.len() as u64));
+            object_data.extend_from_slice(bytes);
+        }
+        let mut bw = BitWriter::new(v);
+        for (idx, ent) in drawing.entities.iter().enumerate() {
+            let handle = first_entity + idx as u64;
+            let layer_idx = match ent {
+                FastEntity2D::Line { layer_idx, .. }
+                | FastEntity2D::Circle { layer_idx, .. }
+                | FastEntity2D::Arc { layer_idx, .. }
+                | FastEntity2D::LwPolyline { layer_idx, .. } => *layer_idx,
+            };
+            let layer_handle = layer_handles[usize::from(layer_idx)];
+            bw.clear();
+            let type_code = match ent {
+                FastEntity2D::Arc { .. } => 0x11,
+                FastEntity2D::Circle { .. } => 0x12,
+                FastEntity2D::Line { .. } => 0x13,
+                FastEntity2D::LwPolyline { .. } => 0x4D,
+            };
+            bw.ot(type_code);
+            bw.handle(0, handle);
+            bw.bs(0); // no EED
+            bw.bit(false); // no graphics
+            // R2010+ entity_common: mode=0, 0 reactors, no xdic, (R2013+ has_ds=false), ByLayer defaults
+            bw.bb(0);
+            bw.bl(0);
+            bw.bit(true);
+            if v >= Version::R2013 {
+                bw.bit(false);
+            }
+            bw.bs(256); // ByLayer color
+            bw.bd(1.0); // ltscale
+            bw.bb(0).bb(0); // lt_flags, ps_flags ByLayer
+            bw.bb(0).rc(0); // material_flags ByLayer, shadow_flags 0
+            bw.bit(false).bit(false).bit(false);
+            bw.bs(0); // visible
+            bw.rc(29); // lineweight ByLayer
+            match ent {
+                FastEntity2D::Line { x1, y1, x2, y2, .. } => {
+                    bw.bit(true); // z_is_zero
+                    bw.rd(*x1).dd(*x2, *x1).rd(*y1).dd(*y2, *y1);
+                    bw.bt(0.0).be([0.0, 0.0, 1.0]);
+                }
+                FastEntity2D::Circle { cx, cy, r, .. } => {
+                    bw.bd3([*cx, *cy, 0.0]).bd(*r).bt(0.0).be([0.0, 0.0, 1.0]);
+                }
+                FastEntity2D::Arc { cx, cy, r, start_rad, end_rad, .. } => {
+                    bw.bd3([*cx, *cy, 0.0])
+                        .bd(*r)
+                        .bt(0.0)
+                        .be([0.0, 0.0, 1.0])
+                        .bd(*start_rad)
+                        .bd(*end_rad);
+                }
+                FastEntity2D::LwPolyline { closed, vertices, .. } => {
+                    let bulges = vertices.iter().any(|p| p[2] != 0.0);
+                    let mut flags: i16 = 0;
+                    if bulges {
+                        flags |= 16;
+                    }
+                    if *closed {
+                        flags |= 512;
+                    }
+                    bw.bs(flags);
+                    bw.bl(vertices.len() as i32);
+                    if bulges {
+                        bw.bl(vertices.len() as i32);
+                    }
+                    let mut prev = [0.0f64; 2];
+                    for (k, p) in vertices.iter().enumerate() {
+                        if k == 0 {
+                            bw.rd(p[0]).rd(p[1]);
+                        } else {
+                            bw.dd(p[0], prev[0]).dd(p[1], prev[1]);
+                        }
+                        prev = [p[0], p[1]];
+                    }
+                    if bulges {
+                        for p in vertices {
+                            bw.bd(p[2]);
+                        }
+                    }
+                }
+            }
+            bw.bit(false); // empty string stream
+            let endbit = bw.len;
+            bw.handle(4, model_handle);
+            bw.handle(5, layer_handle);
+            bw.align();
+            let handle_bits = bw.len - endbit;
+            map.push((handle, object_data.len() as u64));
+            let obj_start = object_data.len();
+            write_modular_short(&mut object_data, bw.data.len() as u64);
+            write_modular_char(&mut object_data, handle_bits as u64);
+            object_data.extend_from_slice(&bw.data);
+            let crc = crate::crc::crc16(0xC0C1, &object_data[obj_start..]);
+            object_data.extend_from_slice(&crc.to_le_bytes());
+        }
+        let vars = crate::write::header_vars(&header, v);
+        let bodies: Vec<(u64, Vec<u8>)> = std::mem::take(&mut cx.bodies_out).into_iter().collect();
+        return Ok(crate::write::assemble_r2004_stream(
+            v,
+            vars,
+            classes_bytes,
+            object_data,
+            &map,
+            &bodies,
+            date,
+            doc.metric(),
+            header.seed,
+        ));
+    }
+
+    // R2000/R2004/R2007 fallback via ObjectWriter into cx.out
+    for (idx, ent) in drawing.entities.iter().enumerate() {
+        let handle = first_entity + idx as u64;
+        let layer_idx = match ent {
+            FastEntity2D::Line { layer_idx, .. }
+            | FastEntity2D::Circle { layer_idx, .. }
+            | FastEntity2D::Arc { layer_idx, .. }
+            | FastEntity2D::LwPolyline { layer_idx, .. } => *layer_idx,
+        };
+        let layer_handle = layer_handles[usize::from(layer_idx)];
+        let type_code = match ent {
+            FastEntity2D::Arc { .. } => 0x11,
+            FastEntity2D::Circle { .. } => 0x12,
+            FastEntity2D::Line { .. } => 0x13,
+            FastEntity2D::LwPolyline { .. } => 0x4D,
+        };
+        let mut w = ObjectWriter::new(v, type_code, handle, true);
+        let mode = if v >= Version::R2004 { 0 } else { 2 };
+        w.data.bb(mode).bl(0);
+        if v >= Version::R2004 {
+            w.data.bit(true);
+        } else {
+            w.data.bit(false);
+        }
+        w.data.bs(256).bd(1.0).bb(0).bb(0);
+        if v >= Version::R2007 {
+            w.data.bb(0).rc(0);
+        }
+        w.data.bs(0).rc(29);
+        if mode == 0 {
+            w.h(4, model_handle);
+        }
+        if v < Version::R2004 {
+            w.h(3, 0);
+            let prev = if idx == 0 { 0 } else { handle - 1 };
+            let next = if idx + 1 == entity_count { 0 } else { handle + 1 };
+            w.h(4, prev);
+            w.h(4, next);
+        }
+        w.h(5, layer_handle);
+        match ent {
+            FastEntity2D::Line { x1, y1, x2, y2, .. } => {
+                w.data.bit(true).rd(*x1).dd(*x2, *x1).rd(*y1).dd(*y2, *y1).bt(0.0).be([0.0, 0.0, 1.0]);
+            }
+            FastEntity2D::Circle { cx, cy, r, .. } => {
+                w.data.bd3([*cx, *cy, 0.0]).bd(*r).bt(0.0).be([0.0, 0.0, 1.0]);
+            }
+            FastEntity2D::Arc { cx, cy, r, start_rad, end_rad, .. } => {
+                w.data.bd3([*cx, *cy, 0.0]).bd(*r).bt(0.0).be([0.0, 0.0, 1.0]).bd(*start_rad).bd(*end_rad);
+            }
+            FastEntity2D::LwPolyline { closed, vertices, .. } => {
+                let bulges = vertices.iter().any(|p| p[2] != 0.0);
+                let mut flags: i16 = 0;
+                if bulges {
+                    flags |= 16;
+                }
+                if *closed {
+                    flags |= 512;
+                }
+                w.data.bs(flags).bl(vertices.len() as i32);
+                if bulges {
+                    w.data.bl(vertices.len() as i32);
+                }
+                let mut prev = [0.0f64; 2];
+                for (k, p) in vertices.iter().enumerate() {
+                    if k == 0 {
+                        w.data.rd(p[0]).rd(p[1]);
+                    } else {
+                        w.data.dd(p[0], prev[0]).dd(p[1], prev[1]);
+                    }
+                    prev = [p[0], p[1]];
+                }
+                if bulges {
+                    for p in vertices {
+                        w.data.bd(p[2]);
+                    }
+                }
+            }
+        }
+        cx.put(w);
+    }
+
+    let objects = std::mem::take(&mut cx.out);
+    if v == COMPLETE {
+        Ok(crate::write::assemble_r2000(
+            crate::write::header_r2000(&header),
+            &cx.classes,
+            &objects,
+            date,
+            doc.metric(),
+        ))
+    } else if v == Version::R2007 {
+        let vars = crate::write::header_vars(&header, v);
+        Ok(crate::r2007::assemble(vars, &cx.classes, &objects, date, doc.metric(), header.seed))
+    } else {
+        let vars = crate::write::header_vars(&header, v);
+        let bodies: Vec<(u64, Vec<u8>)> = std::mem::take(&mut cx.bodies_out).into_iter().collect();
+        let content = crate::write::Content {
+            classes: &cx.classes,
+            objects: &objects,
+            bodies: &bodies,
+        };
+        Ok(crate::write::assemble_r2004(v, vars, &content, date, doc.metric(), header.seed))
+    }
+}
+
 // --- Records ----------------------------------------------------------------------
 
 /// An object kept as stored: its type, its handle stream's size in bits
