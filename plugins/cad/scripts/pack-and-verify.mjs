@@ -132,6 +132,25 @@ try {
   assert.ok(dto && dto.status === "ready", `Plugin status not ready: ${dto?.status} (${dto?.lastError ?? ""})`);
   console.log(`[pack-and-verify] NodeWorkerTransport boot: ${bootMs.toFixed(1)} ms, status=ready`);
 
+  const expectedToolIcons = [
+    ["cad-line", "slash"],
+    ["cad-polyline", "waypoints"],
+    ["cad-arc", "spline"],
+    ["cad-circle", "circle-dot"],
+    ["cad-dim", "ruler-dimension-line"],
+    ["cad-constrain", "lock"],
+    ["cad-orbit-3d", "rotate-3d"],
+  ];
+  const nodeTools = await nodeHost.getCanvasTools("heybiubiu.cad");
+  assert.equal(nodeTools.length, 7, `Expected 7 CAD canvas tools, got ${nodeTools.length}`);
+  assert.deepEqual(
+    nodeTools.map((t) => [t.id, t.icon]),
+    expectedToolIcons,
+    "NodeWorkerTransport listTools must surface all 7 distinct CAD tool icons",
+  );
+  assert.equal(new Set(nodeTools.map((t) => t.icon)).size, 7, "CAD tool icons must be unique");
+  console.log(`[pack-and-verify] NodeWorkerTransport listTools: 7 tools with distinct icons OK`);
+
   // Test 2D Sketch constraint solve via real Rust mitcad-solver in WASM
   const sketchRes = await nodeHost.invokePluginMcpTool("heybiubiu.cad", "cad_solve_sketch", {
     sketch: {
@@ -430,6 +449,7 @@ try {
         const worker = new Worker(url, { type: "module" });
         const reqs = [
           { method: "ping", params: {} },
+          { method: "listTools", params: {} },
           {
             method: "compileGeometry",
             params: {
@@ -533,19 +553,25 @@ try {
       { src: bootstrapSrc, wasmB64: wasmB64ForTransfer },
     );
 
-    assert.equal(workerRes.length, 4, `Unexpected Chromium Worker RPC count: ${JSON.stringify(workerRes)}`);
+    assert.equal(workerRes.length, 5, `Unexpected Chromium Worker RPC count: ${JSON.stringify(workerRes)}`);
     assert.equal(workerRes[0].ok, true, `Chromium ping failed: ${workerRes[0].error}`);
-    assert.equal(workerRes[1].ok, true, `Chromium compileGeometry failed: ${workerRes[1].error}`);
-    assert.equal(workerRes[1].result?.island?.kind, "vector_island");
-    assert.equal(workerRes[1].result?.island?.engine, "heybiubiu.cad:sheet");
-    assert.equal(workerRes[2].ok, true, `Chromium cad_solve_sketch failed: ${workerRes[2].error}`);
-    assert.equal(workerRes[2].result?.result?.status, "fully_constrained");
-    assert.ok(workerRes[2].result?.result?.maxResidual < 1e-6);
-    assert.equal(workerRes[3].ok, true, `Chromium cad_build_solid failed: ${workerRes[3].error}`);
-    assert.equal(workerRes[3].result?.result?.solid?.isWatertight, true);
-    assert.ok(Math.abs(workerRes[3].result?.result?.solid?.volumeMm3 - 8000) < 1e-3);
+    assert.equal(workerRes[1].ok, true, `Chromium listTools failed: ${workerRes[1].error}`);
+    assert.deepEqual(
+      workerRes[1].result.map((t) => [t.id, t.icon]),
+      expectedToolIcons,
+      "Chromium Web Worker listTools must match NodeWorkerTransport CAD tool icons",
+    );
+    assert.equal(workerRes[2].ok, true, `Chromium compileGeometry failed: ${workerRes[2].error}`);
+    assert.equal(workerRes[2].result?.island?.kind, "vector_island");
+    assert.equal(workerRes[2].result?.island?.engine, "heybiubiu.cad:sheet");
+    assert.equal(workerRes[3].ok, true, `Chromium cad_solve_sketch failed: ${workerRes[3].error}`);
+    assert.equal(workerRes[3].result?.result?.status, "fully_constrained");
+    assert.ok(workerRes[3].result?.result?.maxResidual < 1e-6);
+    assert.equal(workerRes[4].ok, true, `Chromium cad_build_solid failed: ${workerRes[4].error}`);
+    assert.equal(workerRes[4].result?.result?.solid?.isWatertight, true);
+    assert.ok(Math.abs(workerRes[4].result?.result?.solid?.volumeMm3 - 8000) < 1e-3);
     console.log(
-      `[pack-and-verify] Real Chromium module Web Worker PASS (deferBinaryFiles WASM, solver res=${workerRes[2].result.result.maxResidual}, solid V=${workerRes[3].result.result.solid.volumeMm3} mm³)`,
+      `[pack-and-verify] Real Chromium module Web Worker PASS (listTools icons=7, deferBinaryFiles WASM, solver res=${workerRes[3].result.result.maxResidual}, solid V=${workerRes[4].result.result.solid.volumeMm3} mm³)`,
     );
     if (process.argv.includes("--engineering")) {
       const { engineeringCases } = await import("./cad-engineering-cases.mjs");

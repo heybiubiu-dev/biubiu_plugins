@@ -432,6 +432,24 @@ test("two-point tools commit preview geometry and preserve the selected entity t
   assert.equal(cadMod.entitiesToRustDrawing(dim.props.entities).entities[0].measurement, 50);
 });
 
+test("CAD_TOOLS declares 7 unique Lucide icon slugs", () => {
+  const expected = [
+    ["cad-line", "slash"],
+    ["cad-polyline", "waypoints"],
+    ["cad-arc", "spline"],
+    ["cad-circle", "circle-dot"],
+    ["cad-dim", "ruler-dimension-line"],
+    ["cad-constrain", "lock"],
+    ["cad-orbit-3d", "rotate-3d"],
+  ];
+  assert.equal(cadMod.CAD_TOOLS.length, 7);
+  assert.deepEqual(
+    cadMod.CAD_TOOLS.map((t) => [t.id, t.icon]),
+    expected,
+  );
+  assert.equal(new Set(cadMod.CAD_TOOLS.map((t) => t.icon)).size, 7);
+});
+
 test("library color tokens are bound and localized export failures follow the active locale", async () => {
   for (const file of ["title-blocks", "gdt-symbols"]) {
     const doc = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "libraries", file + ".lib.json"), "utf8"));

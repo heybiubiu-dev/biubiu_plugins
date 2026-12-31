@@ -98,12 +98,13 @@ function snapOrtho(startX: number, startY: number, x: number, y: number, shift: 
   return Math.abs(x - startX) >= Math.abs(y - startY) ? { x, y: startY } : { x: startX, y };
 }
 
-function createTwoPointTool(id: string, shortcut: string, kind: string): CanvasToolContribution {
+function createTwoPointTool(id: string, shortcut: string, kind: string, icon: string): CanvasToolContribution {
   let start: { x: number; y: number } | null = null;
   let ortho = false;
   return {
     id,
     get label() { return tCad(`tool.${id}`); },
+    icon,
     shortcut,
     cursor: "crosshair",
     onPointerDown(ev): ToolStepResult {
@@ -182,6 +183,7 @@ function createOrbit3dTool(): CanvasToolContribution {
   return {
     id: "cad-orbit-3d",
     get label() { return tCad("tool.cad-orbit-3d"); },
+    icon: "rotate-3d",
     shortcut: "O",
     cursor: "move",
     onPointerDown(ev): ToolStepResult {
@@ -209,11 +211,11 @@ function createOrbit3dTool(): CanvasToolContribution {
 }
 
 export const CAD_TOOLS: ReadonlyArray<CanvasToolContribution> = [
-  createTwoPointTool("cad-line", "L", "line"),
-  createTwoPointTool("cad-polyline", "P", "polyline"),
-  createTwoPointTool("cad-arc", "A", "arc"),
-  createTwoPointTool("cad-circle", "C", "circle"),
-  createTwoPointTool("cad-dim", "D", "dimension"),
-  createTwoPointTool("cad-constrain", "K", "constraint"),
+  createTwoPointTool("cad-line", "L", "line", "slash"),
+  createTwoPointTool("cad-polyline", "P", "polyline", "waypoints"),
+  createTwoPointTool("cad-arc", "A", "arc", "spline"),
+  createTwoPointTool("cad-circle", "C", "circle", "circle-dot"),
+  createTwoPointTool("cad-dim", "D", "dimension", "ruler-dimension-line"),
+  createTwoPointTool("cad-constrain", "K", "constraint", "lock"),
   createOrbit3dTool(),
 ];
