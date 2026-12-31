@@ -12,6 +12,7 @@
   "tool.cad-dim": "Cota associativa",
   "tool.cad-constrain": "Restrição de esboço",
   "tool.cad-orbit-3d": "Órbita 3D",
+  "hud.orbit3d": "Órbita 3D · Guinada {yaw}° Arfagem {pitch}°",
   "snap.endpoint": "Extremidade",
   "snap.midpoint": "Ponto médio",
   "snap.center": "Centro",

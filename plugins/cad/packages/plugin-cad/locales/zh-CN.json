@@ -12,6 +12,7 @@
   "tool.cad-dim": "关联标注",
   "tool.cad-constrain": "草图约束",
   "tool.cad-orbit-3d": "3D 轨道旋转",
+  "hud.orbit3d": "3D 轨道旋转 · 偏航 {yaw}° 俯仰 {pitch}°",
   "snap.endpoint": "端点",
   "snap.midpoint": "中点",
   "snap.center": "圆心",

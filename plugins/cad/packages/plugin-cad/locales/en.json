@@ -12,6 +12,7 @@
   "tool.cad-dim": "Associative Dimension",
   "tool.cad-constrain": "Sketch Constraint",
   "tool.cad-orbit-3d": "3D Orbit",
+  "hud.orbit3d": "3D Orbit · Yaw {yaw}° Pitch {pitch}°",
   "snap.endpoint": "Endpoint",
   "snap.midpoint": "Midpoint",
   "snap.center": "Center",

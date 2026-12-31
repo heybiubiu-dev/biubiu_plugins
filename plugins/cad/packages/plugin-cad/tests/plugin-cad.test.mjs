@@ -456,6 +456,16 @@ test("CAD_TOOLS declares 7 unique Lucide icon slugs, conflict-free Alt+Shift sho
   assert.equal(move.overlayPrimitives?.[0]?.kind, "label");
   assert.match(String(move.overlayPrimitives?.[0]?.text ?? ""), /3D Orbit/);
   orbit.onCancel();
+
+  try {
+    cadMod.setCadLocale("zh-CN");
+    orbit.onPointerDown({ x: 10, y: 10, snapped: { x: 10, y: 10 } });
+    const zhMove = orbit.onPointerMove({ x: 30, y: 20, snapped: { x: 30, y: 20 } });
+    assert.match(String(zhMove.overlayPrimitives?.[0]?.text ?? ""), /3D 轨道旋转/);
+    orbit.onCancel();
+  } finally {
+    cadMod.setCadLocale("en");
+  }
 });
 
 test("library color tokens are bound and localized export failures follow the active locale", async () => {

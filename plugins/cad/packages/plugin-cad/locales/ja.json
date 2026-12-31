@@ -12,6 +12,7 @@
   "tool.cad-dim": "連動寸法",
   "tool.cad-constrain": "スケッチ拘束",
   "tool.cad-orbit-3d": "3D オービット",
+  "hud.orbit3d": "3D オービット · ヨー {yaw}° ピッチ {pitch}°",
   "snap.endpoint": "端点",
   "snap.midpoint": "中点",
   "snap.center": "中心",

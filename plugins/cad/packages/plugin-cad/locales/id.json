@@ -12,6 +12,7 @@
   "tool.cad-dim": "Dimensi Asosiatif",
   "tool.cad-constrain": "Kendala Sketsa",
   "tool.cad-orbit-3d": "Orbit 3D",
+  "hud.orbit3d": "Orbit 3D · Yaw {yaw}° Pitch {pitch}°",
   "snap.endpoint": "Titik Akhir",
   "snap.midpoint": "Titik Tengah",
   "snap.center": "Pusat",

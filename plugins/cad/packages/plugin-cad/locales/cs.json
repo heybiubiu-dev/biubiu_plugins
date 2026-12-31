@@ -12,6 +12,7 @@
   "tool.cad-dim": "Asociativní kóta",
   "tool.cad-constrain": "Vazba náčrtu",
   "tool.cad-orbit-3d": "3D rotace",
+  "hud.orbit3d": "3D rotace · Stáčení {yaw}° Klopení {pitch}°",
   "snap.endpoint": "Koncový bod",
   "snap.midpoint": "Střed úsečky",
   "snap.center": "Střed",

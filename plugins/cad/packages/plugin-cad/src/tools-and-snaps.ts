@@ -201,7 +201,7 @@ function createOrbit3dTool(): CanvasToolContribution {
             kind: "label",
             x: ev.x,
             y: ev.y,
-            text: `3D Orbit · Yaw ${Math.round(yaw)}° Pitch ${Math.round(pitch)}°`,
+            text: tCad("hud.orbit3d", { yaw: Math.round(yaw), pitch: Math.round(pitch) }),
             color: "#2563EB",
           },
         ],

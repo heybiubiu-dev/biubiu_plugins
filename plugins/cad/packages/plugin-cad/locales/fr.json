@@ -12,6 +12,7 @@
   "tool.cad-dim": "Cote associative",
   "tool.cad-constrain": "Contrainte d'esquisse",
   "tool.cad-orbit-3d": "Orbite 3D",
+  "hud.orbit3d": "Orbite 3D · Lacet {yaw}° Tangage {pitch}°",
   "snap.endpoint": "Extrémité",
   "snap.midpoint": "Milieu",
   "snap.center": "Centre",
