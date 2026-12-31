@@ -1,6 +1,6 @@
 # Tier-2 OpenCASCADE B-Rep WASM Companion — License & Provenance (`LGPL-2.1-only WITH OCCT-exception-1.0`)
 
-This package (`@heybiubiu/cad-brep-occt`) is **physically isolated** from the MIT-licensed root repository (`biubiu-cad-plugin`) and is **explicitly excluded** from the main MIT plugin archive (`heybiubiu-cad-0.1.0.biupkg`) via `.biupkgignore` (Decision D2 Option A).
+This package (`@heybiubiu/cad-brep-occt`) is **physically isolated** from the MIT-licensed root repository (`biubiu-cad-plugin`) and is **explicitly excluded** from the main MIT plugin archive (`heybiubiu-cad-0.1.1.biupkg`) via `.biupkgignore` (Decision D2 Option A).
 
 ## 1. Applicable License
 

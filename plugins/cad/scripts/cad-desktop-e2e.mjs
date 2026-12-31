@@ -25,7 +25,7 @@ const workspace = path.join(root, "workspace");
 fs.mkdirSync(workspace);
 const file = path.join(workspace, "assembly.biu");
 fs.copyFileSync(sample, file);
-const pkg = path.join(cad, "heybiubiu-cad-0.1.0.biupkg");
+const pkg = path.join(cad, "heybiubiu-cad-0.1.1.biupkg");
 const sha = fs
   .readFileSync(pkg + ".sha256", "utf8")
   .trim()

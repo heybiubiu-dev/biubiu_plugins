@@ -48,7 +48,7 @@ if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 180) {
 }
 const minOps = Number(getFlag("--min-ops", "0"));
 const continueOnSnapTimeout = argv.includes("--continue-on-snap-timeout");
-const pkgPath = path.resolve(getFlag("--biupkg", path.join(CAD_ROOT, "heybiubiu-cad-0.1.0.biupkg")));
+const pkgPath = path.resolve(getFlag("--biupkg", path.join(CAD_ROOT, "heybiubiu-cad-0.1.1.biupkg")));
 const shaPath = `${pkgPath}.sha256`;
 const expectedSha = fs.readFileSync(shaPath, "utf8").trim().split(/\s/)[0];
 assert.equal(createHash("sha256").update(fs.readFileSync(pkgPath)).digest("hex"), expectedSha, "biupkg SHA-256 mismatch");

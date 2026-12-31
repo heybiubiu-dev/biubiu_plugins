@@ -10,7 +10,7 @@ const HOST_ROOT = resolveBiubiuHostRoot(path.dirname(fileURLToPath(import.meta.u
 const { unpackBiupkgFromBytes } = await import(
   pathToFileURL(path.join(HOST_ROOT, "packages/plugin-sdk/dist/biupkg-core.js"))
 );
-const pkg = "heybiubiu-cad-0.1.0.biupkg";
+const pkg = "heybiubiu-cad-0.1.1.biupkg";
 const expectedSha256 = fs
   .readFileSync(pkg + ".sha256", "utf8")
   .trim()

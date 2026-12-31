@@ -1,6 +1,6 @@
 {
   "name": "@heybiubiu/plugin-cad",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "type": "module",
   "description": "4-runtime dual-tier WASM CAD worker plugin for Biubiu (MIT Tier-1 DWG/DXF/SHX/Solver/CSG/HLR + optional lazy Tier-2 OCCT B-Rep/STEP).",

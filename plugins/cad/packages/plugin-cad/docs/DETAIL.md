@@ -5,7 +5,7 @@
 ## Dual-Tier Licensing & Isolation
 
 - **Tier-1 Core (Bundled, 100% MIT-Permissive)**: `cad_core_wasm.wasm` (Rust `mitcad-dwg`, `mitcad-dxf`, `mitcad-geom2d`, `mitcad-drafting`, `mitcad-solver`, clean-room SHX & `TCH_*` group-code decoder, watertight 3D CSG, HLR projection, `ruststep` STEP AST), clean-room SHX font tables, and `@heybiubiu/cad-dsl`.
-- **Tier-2 Exact B-Rep (Optional Lazy External Payload, `LGPL-2.1-only WITH OCCT-exception-1.0`)**: Analytical rolling-ball `Fillet`, `Chamfer`, `Shell`, and ISO 10303-21 `STEP`/`IGES` solid round-trip are physically isolated in `@heybiubiu/cad-brep-occt` outside `heybiubiu-cad-0.1.0.biupkg`. When absent, the plugin emits explicit localized diagnostics without faking geometry.
+- **Tier-2 Exact B-Rep (Optional Lazy External Payload, `LGPL-2.1-only WITH OCCT-exception-1.0`)**: Analytical rolling-ball `Fillet`, `Chamfer`, `Shell`, and ISO 10303-21 `STEP`/`IGES` solid round-trip are physically isolated in `@heybiubiu/cad-brep-occt` outside `heybiubiu-cad-0.1.1.biupkg`. When absent, the plugin emits explicit localized diagnostics without faking geometry.
 
 ## Elements & Fidelity Islands
 

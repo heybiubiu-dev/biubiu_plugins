@@ -5,7 +5,7 @@ import { tCad } from "./i18n.js";
  * Optional lazy Tier-2 B-Rep provider interface (`@heybiubiu/cad-brep-occt`,
  * physically isolated LGPL-2.1-only WITH OCCT-exception-1.0 companion package).
  *
- * The main MIT `.biupkg` (`heybiubiu-cad-0.1.0.biupkg`) NEVER bundles OCCT code or WASM.
+ * The main MIT `.biupkg` (`heybiubiu-cad-0.1.1.biupkg`) NEVER bundles OCCT code or WASM.
  * A host or integration harness may register a SHA-256-verified Tier-2 adapter at runtime.
  */
 export interface Tier2BrepAdapter {

@@ -18,7 +18,7 @@ import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, "..");
 const BIUBIU_ROOT = resolveBiubiuHostRoot(PLUGIN_ROOT);
-const BIUPKG_PATH = path.join(PLUGIN_ROOT, "heybiubiu-cad-0.1.0.biupkg");
+const BIUPKG_PATH = path.join(PLUGIN_ROOT, "heybiubiu-cad-0.1.1.biupkg");
 const SHA_PATH = `${BIUPKG_PATH}.sha256`;
 const SCREENSHOT_PATH = path.join(PLUGIN_ROOT, ".temp", "desktop-cad-e2e.png");
 
@@ -86,7 +86,7 @@ async function main() {
       { timeout: 30_000 },
     );
 
-    // 1. Install heybiubiu-cad-0.1.0.biupkg with verified SHA-256
+    // 1. Install heybiubiu-cad-0.1.1.biupkg with verified SHA-256
     const installed = await page.evaluate(
       async ({ archivePath, sha256 }) => {
         const res = await window.biubiu.plugins.installBiupkg(archivePath, sha256);

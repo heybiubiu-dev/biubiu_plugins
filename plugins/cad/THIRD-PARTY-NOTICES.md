@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This main repository (`biubiu-cad-plugin`) and the Tier-1 core package (`heybiubiu-cad-0.1.0.biupkg`) are licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
+This main repository (`biubiu-cad-plugin`) and the Tier-1 core package (`heybiubiu-cad-0.1.1.biupkg`) are licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
 
 All Tier-1 Rust, TypeScript, and font dependencies comply strictly with MIT-Permissive licenses (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `BSL-1.0`, `CC0-1.0`, `ISC`, `Unicode-3.0`, `Zlib`).
 

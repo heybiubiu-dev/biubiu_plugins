@@ -10,7 +10,7 @@ const { PluginHost } = await import(
 );
 const stateDir = fs.mkdtempSync(path.resolve(".temp/cad/installed-"));
 const host = new PluginHost({ stateDir });
-const pkg = path.resolve("heybiubiu-cad-0.1.0.biupkg");
+const pkg = path.resolve("heybiubiu-cad-0.1.1.biupkg");
 console.log("state", stateDir);
 try {
   await host.init();

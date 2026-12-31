@@ -1,19 +1,19 @@
 # `biubiu-cad-plugin` (`heybiubiu.cad`)
 
 > **Repository**: `https://github.com/heybiubiu-dev/biubiu_plugins/tree/main/plugins/cad`
-> **Main License**: **`MIT`** (Tier-1 core & `heybiubiu-cad-0.1.0.biupkg`: 100% MIT-Permissive; optional isolated Tier-2 `@heybiubiu/cad-brep-occt`: `LGPL-2.1-only WITH OCCT-exception-1.0` — see [`packages/cad-brep-occt/LICENSE.OCCT.md`](packages/cad-brep-occt/LICENSE.OCCT.md))
+> **Main License**: **`MIT`** (Tier-1 core & `heybiubiu-cad-0.1.1.biupkg`: 100% MIT-Permissive; optional isolated Tier-2 `@heybiubiu/cad-brep-occt`: `LGPL-2.1-only WITH OCCT-exception-1.0` — see [`packages/cad-brep-occt/LICENSE.OCCT.md`](packages/cad-brep-occt/LICENSE.OCCT.md))
 > **Plugin Format**: `manifestVersion: "1.0"`, `kind: "worker-plugin"`, `id: "heybiubiu.cad"`, 4-runtime isomorphic (**Desktop / Web / Headless CLI / MCP**)
 
 ## Dual-Tier WASM Architecture
 
-1. **Tier-1 Pure MIT Core (`crates/*` + `packages/cad-dsl` + `packages/plugin-cad`)** — bundled in `heybiubiu-cad-0.1.0.biupkg`:
+1. **Tier-1 Pure MIT Core (`crates/*` + `packages/cad-dsl` + `packages/plugin-cad`)** — bundled in `heybiubiu-cad-0.1.1.biupkg`:
    - `cad-io`: `mitcad-dwg` (R13–R2018 read, R2000–R2018 write), `mitcad-dxf`, clean-room SHX vector glyph engine (`assets/fonts-shx/`), clean-room `TCH_*` group-code decoder, structured `CadImportDiagnostic[]`, and pure-Rust ISO 10303-21 STEP AST parser.
    - `cad-geom2d`: R-Tree OSNAP queries, arc-preserving (`bulge`) polyline offsets, robust 2D polygon booleans, self-intersection repair.
    - `cad-solver`: Nonlinear 2D sketch constraint solver (`mitcad-solver`, sparse LDL^T) with DOF diagnostics and conflicting constraint IDs.
    - `cad-solid3d`: Parametric watertight 3D CSG booleans (`Union`/`Subtract`/`Intersect`), Extrude/Revolve, pure-Rust rational NURBS Loft/Sweep, exact volume/area/centroid/bbox metrics, binary/ASCII `.stl`, OPC-ZIP `.3mf` (`mitcad-3mf`), and `.obj` exporters.
    - `cad-hlr-drafting`: 3D-to-2D Hidden-Line Removal (HLR) projections (`front`/`top`/`right`/`left`/`back`/`bottom`/`iso`/`section`) across `A4`–`A0` landscape/portrait sheets, ISO/GB/ASME associative dimensions & GD&T frames, R-Tree label anti-overlap, and millimeter `viewBox` self-contained SVG with CTB/CMYK/Spot `colorMappings` for `pdf-cmyk-x4.ts`.
    - `@heybiubiu/cad-dsl`: Zero-Node-dep Code-Mode parametric CAD AST, mm unit normalizer, DAG + Tier-2 promotion detector, and 3-layer deterministic verification gate.
-2. **Tier-2 Optional Lazy Exact B-Rep (`packages/cad-brep-occt`)** — physically excluded from `heybiubiu-cad-0.1.0.biupkg`:
+2. **Tier-2 Optional Lazy Exact B-Rep (`packages/cad-brep-occt`)** — physically excluded from `heybiubiu-cad-0.1.1.biupkg`:
    - Headless OpenCASCADE (`replicad-opencascadejs@1.2.1` OCCT 8.0 + `occt-import-js@0.0.23` OCCT 7.6.1) for analytical rolling-ball `Fillet`, `Chamfer`, `Shell`, and ISO 10303-21 `STEP` (AP214/AP242) / `IGES` import.
    - When absent or SHA-256 mismatched, the plugin emits explicit localized diagnostics (`tier2.absent` / `tier2.checksum_mismatch`) and never fabricates fillets or fake STEP files.
 
@@ -25,8 +25,8 @@
 | `cad_core_wasm.wasm` Brotli (`q=6` harness / `q=11` max) | `1,160,793 B` / `1,012,084 B` |
 | `cad_core_wasm.wasm` SHA-256 | `d099b0adb409399b7e3d0f681feb043fd9a245c05f20fa1a0fdff4976c3485e9` |
 | Clean-room SHX fonts (`assets/fonts-shx/`, 3 files incl. `PROVENANCE.json`) | `34,559 B` raw / `7,375 B` Brotli |
-| `heybiubiu-cad-0.1.0.biupkg` (49 payload files + 1 integrity manifest = 50 ZIP entries, MIT-only) | **`1,504,228 B`** (`1.43 MiB`, uncompressed `3,908,107 B`) |
-| `heybiubiu-cad-0.1.0.biupkg` SHA-256 | `60eeeaf992b13c515b03aa0be34beeb5fcffdbc89191bab527d5f152cc09db97` |
+| `heybiubiu-cad-0.1.1.biupkg` (63 payload files + 1 integrity manifest = 64 ZIP entries, MIT-only) | **`1,787,819 B`** (`1.70 MiB`, uncompressed `4,774,116 B`) |
+| `heybiubiu-cad-0.1.1.biupkg` SHA-256 | `4b651d6c73d38f9cd94986412a11685f9bcae0568bf18302c09cd520d1d13551` |
 | `NodeWorkerTransport` boot / cold-start (`pack-and-verify.mjs` / `bench-spi-harness.mjs`) | `880.7 ms` / `1,018.56 ms` (`+62.93 MiB` RSS, `+17.04 MiB` heap delta) |
 | Real Chromium module Web Worker (`deferBinaryFiles` transferable WASM) | PASS (`solver res=3.12e-12 mm`, `solid V=8,000 mm³`) |
 | 10,000-entity R-Tree OSNAP (JS `CadSnapRTree`, 200 queries) | `treeBuildMs=91.313 ms`, `p50=0.461 ms`, **`p95=0.712 ms`** (`<= 50 ms`) |

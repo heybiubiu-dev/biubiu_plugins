@@ -10,7 +10,7 @@ import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR = path.join(REPO_ROOT, "packages/plugin-cad");
 const BIUBIU_ROOT = resolveBiubiuHostRoot(REPO_ROOT);
-const OUT_BIUPKG = path.join(REPO_ROOT, "heybiubiu-cad-0.1.0.biupkg");
+const OUT_BIUPKG = path.join(REPO_ROOT, "heybiubiu-cad-0.1.1.biupkg");
 
 const importHost = (rel) => import(pathToFileURL(path.join(BIUBIU_ROOT, rel)).href);
 

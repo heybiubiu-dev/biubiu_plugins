@@ -8,7 +8,7 @@ import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_DIR = path.join(REPO_ROOT, "packages/plugin-cad");
 const BIUBIU_ROOT = resolveBiubiuHostRoot(REPO_ROOT);
-const BIUPKG_PATH = path.join(REPO_ROOT, "heybiubiu-cad-0.1.0.biupkg");
+const BIUPKG_PATH = path.join(REPO_ROOT, "heybiubiu-cad-0.1.1.biupkg");
 const OUT_JSON = path.join(REPO_ROOT, ".temp/bench-spi-report.json");
 
 function brotliSize(bytes) {

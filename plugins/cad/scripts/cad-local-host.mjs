@@ -7,7 +7,7 @@ import { resolveBiubiuHostRoot } from "../../../scripts/resolve-host-root.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 export const sdk = resolveBiubiuHostRoot(root);
-const pkg = path.join(root, "heybiubiu-cad-0.1.0.biupkg");
+const pkg = path.join(root, "heybiubiu-cad-0.1.1.biupkg");
 const tmp = path.join(root, ".temp", "cad");
 
 export async function withInstalledCad(companions, run, { stdio = false } = {}) {
