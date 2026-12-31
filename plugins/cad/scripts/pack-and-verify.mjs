@@ -133,23 +133,24 @@ try {
   console.log(`[pack-and-verify] NodeWorkerTransport boot: ${bootMs.toFixed(1)} ms, status=ready`);
 
   const expectedToolIcons = [
-    ["cad-line", "slash"],
-    ["cad-polyline", "waypoints"],
-    ["cad-arc", "spline"],
-    ["cad-circle", "circle-dot"],
-    ["cad-dim", "ruler-dimension-line"],
-    ["cad-constrain", "lock"],
-    ["cad-orbit-3d", "rotate-3d"],
+    ["cad-line", "slash", "Alt+Shift+L"],
+    ["cad-polyline", "waypoints", "Alt+Shift+P"],
+    ["cad-arc", "spline", "Alt+Shift+U"],
+    ["cad-circle", "circle-dot", "Alt+Shift+C"],
+    ["cad-dim", "ruler-dimension-line", "Alt+Shift+D"],
+    ["cad-constrain", "lock", "Alt+Shift+K"],
+    ["cad-orbit-3d", "rotate-3d", "Alt+Shift+O"],
   ];
   const nodeTools = await nodeHost.getCanvasTools("heybiubiu.cad");
   assert.equal(nodeTools.length, 7, `Expected 7 CAD canvas tools, got ${nodeTools.length}`);
   assert.deepEqual(
-    nodeTools.map((t) => [t.id, t.icon]),
+    nodeTools.map((t) => [t.id, t.icon, t.shortcut]),
     expectedToolIcons,
-    "NodeWorkerTransport listTools must surface all 7 distinct CAD tool icons",
+    "NodeWorkerTransport listTools must surface all 7 distinct CAD tool icons and conflict-free shortcuts",
   );
   assert.equal(new Set(nodeTools.map((t) => t.icon)).size, 7, "CAD tool icons must be unique");
-  console.log(`[pack-and-verify] NodeWorkerTransport listTools: 7 tools with distinct icons OK`);
+  assert.equal(new Set(nodeTools.map((t) => t.shortcut)).size, 7, "CAD tool shortcuts must be unique");
+  console.log(`[pack-and-verify] NodeWorkerTransport listTools: 7 tools with distinct icons & shortcuts OK`);
 
   // Test 2D Sketch constraint solve via real Rust mitcad-solver in WASM
   const sketchRes = await nodeHost.invokePluginMcpTool("heybiubiu.cad", "cad_solve_sketch", {
@@ -557,9 +558,9 @@ try {
     assert.equal(workerRes[0].ok, true, `Chromium ping failed: ${workerRes[0].error}`);
     assert.equal(workerRes[1].ok, true, `Chromium listTools failed: ${workerRes[1].error}`);
     assert.deepEqual(
-      workerRes[1].result.map((t) => [t.id, t.icon]),
+      workerRes[1].result.map((t) => [t.id, t.icon, t.shortcut]),
       expectedToolIcons,
-      "Chromium Web Worker listTools must match NodeWorkerTransport CAD tool icons",
+      "Chromium Web Worker listTools must match NodeWorkerTransport CAD tool icons and shortcuts",
     );
     assert.equal(workerRes[2].ok, true, `Chromium compileGeometry failed: ${workerRes[2].error}`);
     assert.equal(workerRes[2].result?.island?.kind, "vector_island");

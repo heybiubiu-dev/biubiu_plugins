@@ -184,7 +184,7 @@ function createOrbit3dTool(): CanvasToolContribution {
     id: "cad-orbit-3d",
     get label() { return tCad("tool.cad-orbit-3d"); },
     icon: "rotate-3d",
-    shortcut: "O",
+    shortcut: "Alt+Shift+O",
     cursor: "move",
     onPointerDown(ev): ToolStepResult {
       prev = { x: ev.x, y: ev.y };
@@ -196,7 +196,15 @@ function createOrbit3dTool(): CanvasToolContribution {
       pitch = Math.max(-89, Math.min(89, pitch + (ev.y - prev.y) * 0.35));
       prev = { x: ev.x, y: ev.y };
       return {
-        overlayPrimitives: [{ kind: "orbit-camera", yawDeg: yaw, pitchDeg: pitch }],
+        overlayPrimitives: [
+          {
+            kind: "label",
+            x: ev.x,
+            y: ev.y,
+            text: `3D Orbit · Yaw ${Math.round(yaw)}° Pitch ${Math.round(pitch)}°`,
+            color: "#2563EB",
+          },
+        ],
         done: false,
       };
     },
@@ -211,11 +219,11 @@ function createOrbit3dTool(): CanvasToolContribution {
 }
 
 export const CAD_TOOLS: ReadonlyArray<CanvasToolContribution> = [
-  createTwoPointTool("cad-line", "L", "line", "slash"),
-  createTwoPointTool("cad-polyline", "P", "polyline", "waypoints"),
-  createTwoPointTool("cad-arc", "A", "arc", "spline"),
-  createTwoPointTool("cad-circle", "C", "circle", "circle-dot"),
-  createTwoPointTool("cad-dim", "D", "dimension", "ruler-dimension-line"),
-  createTwoPointTool("cad-constrain", "K", "constraint", "lock"),
+  createTwoPointTool("cad-line", "Alt+Shift+L", "line", "slash"),
+  createTwoPointTool("cad-polyline", "Alt+Shift+P", "polyline", "waypoints"),
+  createTwoPointTool("cad-arc", "Alt+Shift+U", "arc", "spline"),
+  createTwoPointTool("cad-circle", "Alt+Shift+C", "circle", "circle-dot"),
+  createTwoPointTool("cad-dim", "Alt+Shift+D", "dimension", "ruler-dimension-line"),
+  createTwoPointTool("cad-constrain", "Alt+Shift+K", "constraint", "lock"),
   createOrbit3dTool(),
 ];

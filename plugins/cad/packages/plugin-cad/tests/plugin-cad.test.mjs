@@ -432,22 +432,30 @@ test("two-point tools commit preview geometry and preserve the selected entity t
   assert.equal(cadMod.entitiesToRustDrawing(dim.props.entities).entities[0].measurement, 50);
 });
 
-test("CAD_TOOLS declares 7 unique Lucide icon slugs", () => {
+test("CAD_TOOLS declares 7 unique Lucide icon slugs, conflict-free Alt+Shift shortcuts, and valid orbit overlay", () => {
   const expected = [
-    ["cad-line", "slash"],
-    ["cad-polyline", "waypoints"],
-    ["cad-arc", "spline"],
-    ["cad-circle", "circle-dot"],
-    ["cad-dim", "ruler-dimension-line"],
-    ["cad-constrain", "lock"],
-    ["cad-orbit-3d", "rotate-3d"],
+    ["cad-line", "slash", "Alt+Shift+L"],
+    ["cad-polyline", "waypoints", "Alt+Shift+P"],
+    ["cad-arc", "spline", "Alt+Shift+U"],
+    ["cad-circle", "circle-dot", "Alt+Shift+C"],
+    ["cad-dim", "ruler-dimension-line", "Alt+Shift+D"],
+    ["cad-constrain", "lock", "Alt+Shift+K"],
+    ["cad-orbit-3d", "rotate-3d", "Alt+Shift+O"],
   ];
   assert.equal(cadMod.CAD_TOOLS.length, 7);
   assert.deepEqual(
-    cadMod.CAD_TOOLS.map((t) => [t.id, t.icon]),
+    cadMod.CAD_TOOLS.map((t) => [t.id, t.icon, t.shortcut]),
     expected,
   );
   assert.equal(new Set(cadMod.CAD_TOOLS.map((t) => t.icon)).size, 7);
+  assert.equal(new Set(cadMod.CAD_TOOLS.map((t) => t.shortcut)).size, 7);
+
+  const orbit = cadMod.CAD_TOOLS.find((t) => t.id === "cad-orbit-3d");
+  orbit.onPointerDown({ x: 10, y: 10, snapped: { x: 10, y: 10 } });
+  const move = orbit.onPointerMove({ x: 30, y: 20, snapped: { x: 30, y: 20 } });
+  assert.equal(move.overlayPrimitives?.[0]?.kind, "label");
+  assert.match(String(move.overlayPrimitives?.[0]?.text ?? ""), /3D Orbit/);
+  orbit.onCancel();
 });
 
 test("library color tokens are bound and localized export failures follow the active locale", async () => {
